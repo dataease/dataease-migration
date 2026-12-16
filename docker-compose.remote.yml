@@ -1,0 +1,22 @@
+# Standalone SSH-only deployment. Use this file on its own, not as an override.
+services:
+  migration:
+    image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 45s
+    ports:
+      - "${OPERATIONS_HOST_ADDRESS:-0.0.0.0}:${OPERATIONS_HOST_PORT:-8080}:8080"
+    environment:
+      - OPERATIONS_ADMIN_PASSWORD
+      - OPERATIONS_ALLOWED_ORIGINS
+      - OPERATIONS_LOCAL_HOST=false
+      - SERVER_ADDRESS=0.0.0.0
+      - SERVER_PORT=8080
+    volumes:
+      - operations-data:/opt/apps/data/operations
+
+volumes:
+  operations-data:

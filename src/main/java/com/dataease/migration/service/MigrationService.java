@@ -4,10 +4,13 @@ import com.dataease.migration.model.DatabaseConnection;
 import com.dataease.migration.model.DatabaseInfo;
 import com.dataease.migration.model.MigrationRequest;
 import com.dataease.migration.model.ServerInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
+import com.dataease.migration.operations.media.ArchiveSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.datasource.init.ScriptStatementFailedException;
 import org.springframework.stereotype.Service;
 
 import java.net.InetAddress;
@@ -18,7 +21,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
-import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -100,16 +102,27 @@ public class MigrationService {
         String id = UUID.randomUUID().toString();
         MigrationJob job = new MigrationJob();
         jobs.put(id, job);
-        migrationExecutor.execute(() -> runMigration(request, job, id, phase -> {}, () -> {}));
+        migrationExecutor.execute(() -> runMigration(request, job, id, phase -> {}, () -> {}, false));
         return id;
     }
 
     public void execute(MigrationRequest request, MigrationJob job, Consumer<Phase> progress,
             BeforeResourceCopy beforeResourceCopy) throws Exception {
+        execute(request, job, progress, beforeResourceCopy, false);
+    }
+
+    public void executeWithSchedulingGuard(MigrationRequest request, MigrationJob job, Consumer<Phase> progress,
+            BeforeResourceCopy beforeResourceCopy) throws Exception {
+        execute(request, job, progress, beforeResourceCopy, true);
+    }
+
+    private void execute(MigrationRequest request, MigrationJob job, Consumer<Phase> progress,
+            BeforeResourceCopy beforeResourceCopy, boolean guardedScheduling) throws Exception {
         validateRequest(request);
-        runMigration(request, job, UUID.randomUUID().toString(), progress, beforeResourceCopy);
+        runMigration(request, job, UUID.randomUUID().toString(), progress, beforeResourceCopy, guardedScheduling);
         if (!job.isSucceeded()) {
-            throw new IllegalStateException("迁移引擎执行失败，请查看任务阶段日志；目标可能已发生写入", job.failure());
+            if (job.failure() instanceof Exception failure) throw failure;
+            throw new IllegalStateException("迁移引擎未返回完成结果。", job.failure());
         }
     }
 
@@ -146,7 +159,7 @@ public class MigrationService {
     }
 
     private void runMigration(MigrationRequest request, MigrationJob job, String id, Consumer<Phase> progress,
-            BeforeResourceCopy beforeResourceCopy) {
+            BeforeResourceCopy beforeResourceCopy, boolean guardedScheduling) {
         Path localFiles = null;
         String remoteFiles = FILE_ARCHIVE_PREFIX + id + ".tar.gz";
         String currentStage = "初始化迁移任务";
@@ -185,15 +198,16 @@ public class MigrationService {
             currentStage = Phase.SYNC.title();
             progress.accept(Phase.SYNC);
             stageStartedNanos = System.nanoTime();
-            syncManagementMigrationService.execute(request.targetDatabase(), targetInstallPath, job);
+            syncManagementMigrationService.execute(request.targetDatabase(), targetInstallPath, job, guardedScheduling);
             logElapsed(job, currentStage, stageStartedNanos);
             job.log("完整迁移完成，总耗时：" + formatElapsed(taskStartedNanos) + "。");
             succeeded = true;
         } catch (Exception e) {
-            job.fail(e);
-            // 页面展示失败阶段和根因链，服务端日志保留完整堆栈，便于实施和研发分别定位。
-            job.log("迁移失败，阶段：" + currentStage + "；原因：" + detailedMessage(e));
-            LOGGER.error("迁移任务 {} 在阶段 [{}] 失败", id, currentStage, e);
+            var diagnostic = describeFailure(currentStage, e);
+            // Preserve the cause for interruption handling, but never log SQL, file paths or connection details.
+            job.fail(diagnostic.asFailure(e));
+            job.log(currentStage + " · " + diagnostic.retainedMessage());
+            LOGGER.error("迁移任务 {} 在阶段 [{}] 失败，{}", id, currentStage, diagnostic.retainedMessage());
         } finally {
             cleanup(request.sourceServer(), remoteFiles, job);
             cleanup(request.targetServer(), remoteFiles, job);
@@ -209,6 +223,10 @@ public class MigrationService {
     public void validateSchemas(DatabaseInfo source, DatabaseInfo target) throws SQLException {
         targetDatabaseUpgradeService.validateSourceAndTarget(source, target);
         syncManagementMigrationService.validateSource(source);
+    }
+
+    public void validateSourcePlugins(java.sql.Connection source, String targetInstallPath) throws SQLException {
+        pluginMigrationService.validateSourcePlugins(source, targetInstallPath);
     }
 
     public void validateDependencies(String targetInstallPath) {
@@ -246,7 +264,7 @@ public class MigrationService {
         if (targetLocal) {
             job.log("目标端地址 " + target.host() + " 属于本机，直接写入本地安装目录，不建立 SSH 连接。");
             stepStartedNanos = System.nanoTime();
-            extractArchiveLocally(target, localArchive, job);
+            extractArchiveLocally(target.installPath() + "/data", localArchive, Set.of(DATA_DIRECTORIES), job);
             logElapsed(job, "目标端本地文件解压", stepStartedNanos);
             stepStartedNanos = System.nanoTime();
             copyPluginsLocally(target, job);
@@ -302,9 +320,7 @@ public class MigrationService {
         String targetLogParent = target.installPath() + "/logs/sync-task";
         stepStartedNanos = System.nanoTime();
         if (targetLocal) {
-            executeLocal("mkdir -p " + ShellEscaper.quote(targetLogParent)
-                    + " && tar -C " + ShellEscaper.quote(targetLogParent)
-                    + " -xzf " + ShellEscaper.quote(localArchive.toString()), job);
+            extractArchiveLocally(targetLogParent, localArchive, Set.of("task-handler-log"), job);
         } else {
             ssh.upload(target, localArchive, remoteArchive);
             ssh.execute(target, "mkdir -p " + ShellEscaper.quote(targetLogParent)
@@ -315,11 +331,14 @@ public class MigrationService {
         job.log("同步任务日志迁移完成。");
     }
 
-    private void extractArchiveLocally(ServerInfo target, Path localArchive, MigrationJob job) throws Exception {
-        String targetDataDirectory = target.installPath() + "/data";
-        executeLocal("mkdir -p " + ShellEscaper.quote(targetDataDirectory)
-                + " && tar -C " + ShellEscaper.quote(targetDataDirectory)
-                + " -xzf " + ShellEscaper.quote(localArchive.toString()), job);
+    private void extractArchiveLocally(String directory, Path archive, Set<String> allowed, MigrationJob job)
+            throws Exception {
+        if ("true".equals(System.getenv("OPERATIONS_LOCAL_HOST"))) {
+            ArchiveSupport.mergeResources(archive, Path.of(directory), allowed);
+            return;
+        }
+        executeLocal("mkdir -p " + ShellEscaper.quote(directory) + " && tar -C " + ShellEscaper.quote(directory)
+                + " -xzf " + ShellEscaper.quote(archive.toString()), job);
     }
 
     private void copyPluginsLocally(ServerInfo target, MigrationJob job) throws Exception {
@@ -333,22 +352,24 @@ public class MigrationService {
     }
 
     /**
-     * 本地分支复用与 SSH 分支相同的、已完成 shell 引用的归档命令，并把输出写入任务日志。
+     * 本地分支与 SSH 分支复用同一套归档命令及错误分类。
      * 显式使用 /bin/sh 是为了让命令语法在支持的 macOS/Linux 环境中保持一致。
      */
     private void executeLocal(String command, MigrationJob job) throws Exception {
         Process process = new ProcessBuilder("/bin/sh", "-c", command)
                 .redirectErrorStream(true)
                 .start();
+        var diagnostics = new CommandFailure.Output();
         try (var reader = process.inputReader(StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                job.log(line);
+                if (line.startsWith("跳过不存在的")) job.log(line);
+                else diagnostics.inspect(line);
             }
         }
         int exitCode = process.waitFor();
         if (exitCode != 0) {
-            throw new IllegalStateException("本地文件操作失败，退出码：" + exitCode);
+            throw diagnostics.failure(false, exitCode);
         }
     }
 
@@ -371,7 +392,7 @@ public class MigrationService {
                 + "if [ \"$#\" -eq 0 ]; then "
                 + "echo \"未找到任何可迁移的 DataEase 2.0 数据目录\" >&2; exit 1; fi; "
                 + "tar -czf " + ShellEscaper.quote(remoteArchive) + " \"$@\""
-                + " && du -h " + ShellEscaper.quote(remoteArchive);
+                + " && test -s " + ShellEscaper.quote(remoteArchive);
     }
 
     static String buildSyncTaskLogArchiveCommand(String sourceInstallPath, String archive) {
@@ -380,9 +401,9 @@ public class MigrationService {
         return "if [ -d " + ShellEscaper.quote(sourceLogDirectory) + " ]; then "
                 + "tar -C " + ShellEscaper.quote(sourceLogParent) + " -czf " + ShellEscaper.quote(archive)
                 + " task-handler-log; "
-                + "else echo " + ShellEscaper.quote("跳过不存在的同步任务日志目录：" + sourceLogDirectory) + "; "
+                + "else echo '跳过不存在的同步任务日志目录'; "
                 + "tar -czf " + ShellEscaper.quote(archive) + " -T /dev/null; fi"
-                + " && du -h " + ShellEscaper.quote(archive);
+                + " && test -s " + ShellEscaper.quote(archive);
     }
 
     /**
@@ -491,32 +512,52 @@ public class MigrationService {
         try {
             ssh.execute(server, "rm -f " + ShellEscaper.quote(remoteFiles), job);
         } catch (Exception e) {
-            job.log("清理远端临时文件失败：" + safeMessage(e));
+            var diagnostic = OperationDiagnostic.find(e);
+            job.log("清理远端临时文件失败。" + (diagnostic == null ? "请核对临时目录权限。" : diagnostic.retainedMessage()));
         }
     }
 
-    private String safeMessage(Exception exception) {
-        String message = exception.getMessage();
-        return message == null || message.isBlank() ? exception.getClass().getSimpleName() : message;
-    }
-
-    /**
-     * 将包装异常和底层异常按发生顺序展示，避免页面只能看到“脚本执行失败”等上层通用信息。
-     * 使用有序集合去重，并限制异常链深度，防止驱动产生循环 cause 时日志无限增长。
-     */
-    private String detailedMessage(Throwable exception) {
-        Set<String> reasons = new LinkedHashSet<>();
-        Throwable current = exception;
-        int depth = 0;
-        while (current != null && depth++ < 10) {
-            String message = current.getMessage();
-            String detail = message == null || message.isBlank()
-                    ? current.getClass().getSimpleName()
-                    : current.getClass().getSimpleName() + "：" + message;
-            reasons.add(detail);
-            current = current.getCause();
+    private static OperationDiagnostic describeFailure(String stage, Exception error) {
+        var detail = OperationDiagnostic.find(error);
+        if (error instanceof ScriptStatementFailedException script) {
+            // Do not retain raw SQL or driver messages. Only extract a simple DDL identifier pair.
+            var ordinal = java.util.regex.Pattern.compile("statement #([0-9]{1,8})\\b")
+                    .matcher(java.util.Objects.toString(script.getMessage(), ""));
+            String check = (stage.equals(Phase.SYNC.title()) ? "同步管理转换脚本" : "V3 结构升级脚本")
+                    + (ordinal.find() ? "第 " + ordinal.group(1) + " 条语句" : "");
+            String reason = detail == null ? "目标库执行升级语句失败。" : detail.reason();
+            String advice = detail == null ? "核对目标库表结构、升级记录和执行权限。" : detail.advice();
+            if (script.getCause() instanceof java.sql.SQLException sql && sql.getErrorCode() == 1060) {
+                var column = java.util.regex.Pattern.compile(
+                        "(?i):\\s*ALTER\\s+TABLE\\s+`?([a-z_][a-z0-9_]{0,63})`?\\s+ADD\\s+(?:COLUMN\\s+)?`?([a-z_][a-z0-9_]{0,63})`?\\s+")
+                        .matcher(java.util.Objects.toString(script.getMessage(), ""));
+                if (column.find()) {
+                    reason = "目标表 " + column.group(1) + " 的字段 " + column.group(2) + " 已存在。";
+                    if (stage.equals(Phase.SCHEMA.title())) {
+                        advice = "V3 正在转换从 V2 复制的表。请先核对 V2 中该字段的定义及变更记录，再检查升级脚本是否重复添加。请勿直接删除业务字段。";
+                    }
+                }
+            }
+            return new OperationDiagnostic(stage, reason, advice, detail == null ? "" : detail.code(), true, check);
         }
-        return String.join("；根因：", reasons);
+        if (detail != null) return detail;
+        String message = java.util.Objects.toString(error.getMessage(), "");
+        if (message.startsWith("插件名称或模块存在冲突数据"))
+            return new OperationDiagnostic("迁移插件", "同一插件名称或模块匹配到多条登记记录。",
+                    "核对 V2 插件清单和 xpack_plugin 表中的重复登记。", "");
+        if (message.startsWith("V3升级脚本"))
+            return new OperationDiagnostic(stage, "无法读取或解析内置 V3 升级脚本。",
+                    "检查运维中心发行包是否完整。", "");
+        if (message.equals("dataease最低版本为v2.10.26") || message.equals("源端Compose包含多个DataEase应用"))
+            return new OperationDiagnostic("核对 V2 版本", "未识别到唯一且受支持的 V2 应用镜像。",
+                    "核对源端 Compose 中的 DataEase 应用及镜像标签，最低支持 v2.10.26。", "");
+        String advice = stage.equals(Phase.RESOURCES.title()) ? "按上条进度核对 V2 归档、临时区容量或 V3 解压权限。"
+                : stage.equals(Phase.PLUGINS.title()) ? "检查发行包中的 V3 插件文件和目标库的插件登记。"
+                : stage.equals(Phase.SYNC.title()) ? "核对同步管理表结构和同步任务参数。"
+                : stage.equals(Phase.SCHEMA.title()) ? "对照 V3 升级脚本与目标库结构，查看该时间段的 MySQL 错误日志。"
+                : "检查两端 MySQL 连接、元数据库表结构和读写权限。";
+        return new OperationDiagnostic(stage, "该步骤未完成，未识别到更具体的错误。", advice,
+                error.getClass().getSimpleName());
     }
 
     private void logElapsed(MigrationJob job, String operation, long startedNanos) {

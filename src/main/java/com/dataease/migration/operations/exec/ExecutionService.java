@@ -3,6 +3,7 @@ package com.dataease.migration.operations.exec;
 import static com.dataease.migration.operations.exec.HostCommands.*;
 
 import com.dataease.migration.model.*;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.core.OperationsApiException;
 import com.dataease.migration.operations.media.*;
 import com.dataease.migration.service.*;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
+import java.security.PublicKey;
 import java.sql.*;
 import java.util.*;
 import java.util.function.Consumer;
@@ -21,6 +23,10 @@ import java.util.function.Consumer;
 public class ExecutionService {
     public static final String NO_PLUGIN_REGISTRY_DETAIL = "按本次操作的插件覆盖范围，此环境未启用插件登记模块";
     private static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb",
+            "51160d230ba4201a52eff4ea6a6a9be7f878c032c108c842ad93a389c9922100",
+            "8df914404ee559430e394fd4085b885aea79afe49bc54f3b717a50efaa850cc6",
+            "2546e123d8307c65c7055c3231c8081bc89d53d89053d9a6be3b9c6e070eaa94",
             "7f4fe3a3df3047deb629775eb8c3917041c51e80e93bb8c0b285291ec6153ebe",
             "9ee7407bb3dcdd81e66c546d2e1a52a8e198553c0b4ac12b634731034d0ee11f");
     public record Inspection(Map<String, Object> instance, Map<String, String> credentials) {}
@@ -59,9 +65,47 @@ public class ExecutionService {
 
     public Inspection inspect(Map<String, Object> draft, Map<String, String> credentials)
             throws Exception {
+        requireHostAccess(draft);
         Map<String, String> secrets = new LinkedHashMap<>(credentials);
         Map<String, Object> i = compose.inspect(draft, secrets);
-        return inspectDatabase(i, secrets);
+        return OperationDiagnostic.at("核对 DataEase 元数据库", databaseCheck(i), () -> inspectDatabase(i, secrets));
+    }
+
+    /** A re-adopted installation may still be isolated even though Docker reports Running. */
+    public Inspection inspectForRegistration(Map<String, Object> draft, Map<String, String> credentials)
+            throws Exception {
+        return verifyObservedIsolation(inspect(draft, credentials));
+    }
+
+    private Inspection verifyObservedIsolation(Inspection inspected) throws Exception {
+        var instance = inspected.instance();
+        if (!"运行中".equals(instance.get("status")) || !compose.isolationSupported(instance)) return inspected;
+        var secrets = inspected.credentials();
+        String app = compose.containerId(instance, secrets, text(instance, "applicationService", ""));
+        var actual = compose.container(instance, secrets, app);
+        if (actual.get("NetworkSettings") instanceof Map<?, ?> settings
+                && settings.get("Networks") instanceof Map<?, ?> networks
+                && networks.containsKey(ComposeManager.isolationNetwork(instance))) {
+            OperationDiagnostic.at("核对已有实例的隔离状态", () -> {
+                compose.verifyIsolation(instance, secrets);
+                validateDatabaseAutomation(instance, secrets);
+                compose.verifyGuard(instance, secrets);
+                return true;
+            });
+            instance.put("accessMode", "isolated");
+            instance.put("status", "隔离运行");
+        } else if ("isolated".equals(instance.get("accessMode"))) {
+            throw OperationDiagnostic.failure("核对已有实例的隔离状态", "比较运行网络与已保存的访问策略",
+                    "应用正在运行，但未接入登记的隔离网络，无法确认访问隔离。",
+                    "请核对实例的 Compose 启动配置、网络和已发布端口，再验证连接。");
+        }
+        return inspected;
+    }
+
+    private static String databaseCheck(Map<String, Object> instance) {
+        return ComposeManager.usesPrivateMysql(instance)
+                ? "local".equals(instance.get("connection")) ? "通过本机容器网络访问内置 MySQL" : "通过实例 SSH 转发访问内置 MySQL"
+                : "从运维中心所在主机或容器连接 MySQL 地址和端口";
     }
 
     private Inspection inspectDatabase(Map<String, Object> i, Map<String, String> secrets) throws Exception {
@@ -140,7 +184,8 @@ public class ExecutionService {
             if (stopped) identity = compose.stoppedMigrationDatabaseIdentityFile(i, secrets);
             else {
                 String id = compose.containerId(i, secrets, text(i, "databaseService", ""));
-                identity = host.capture(i, secrets, "docker exec " + quote(id) + " cat /var/lib/mysql/auto.cnf");
+                identity = OperationDiagnostic.at("读取内置 MySQL 标识", "核对 MySQL 容器内的服务标识与已连接的数据库",
+                        () -> host.capture(i, secrets, "docker exec " + quote(id) + " cat /var/lib/mysql/auto.cnf"));
             }
             var matcher =
                     java.util.regex.Pattern.compile(
@@ -173,19 +218,19 @@ public class ExecutionService {
         verifyRestoreDeployment(target, actual.instance());
         if (!Objects.equals(target.get("version"), actual.instance().get("version"))
                 || !Objects.equals(target.get("databaseIdentity"), actual.instance().get("databaseIdentity")))
-            throw new IllegalArgumentException("恢复目标实际版本或数据库身份已变化，请验证并保存连接后重试。");
+            throw new IllegalArgumentException("目标实例的实际版本或数据库身份已变化，请验证并保存连接后重试。");
     }
 
     private void verifyRestoreDeployment(Map<String, Object> expected, Map<String, Object> observed) {
         for (String field : List.of("hostIdentity", "path", "composeProject", "applicationService", "databaseService"))
             if (!Objects.equals(expected.get(field), observed.get(field)))
-                throw new IllegalArgumentException("恢复目标的 Docker 主机或部署已变化，请验证并保存连接后重试。");
+                throw new IllegalArgumentException("目标实例的 Docker 主机或部署已变化，请验证并保存连接后重试。");
     }
 
     public Map<String, Object> backupRecoveryResources(Map<String, Object> target,
             Map<String, String> credentials, Consumer<String> log) throws Exception {
         Inspection actual = inspectRecoveryTarget(target, credentials);
-        return backups.create(actual.instance(), actual.credentials(), "资源备份", false, false,
+        return backups.create(actual.instance(), actual.credentials(), "资源备份", false, BackupService.Mode.PAUSED,
                 redact(actual.credentials(), log));
     }
 
@@ -250,6 +295,11 @@ public class ExecutionService {
                             Objects.equals(actual.get("version"), i.get("version"))
                                     && Objects.equals(actual.get("arch"), i.get("arch")),
                             actual.get("version") + " / " + actual.get("arch")));
+            if (Boolean.TRUE.equals(i.get("isolateWithoutPorts"))
+                    && !text(i, "port", "").equals(text(actual, "port", "")))
+                add.accept(check("migration-port", "V3 业务端口", false,
+                        "迁移确认的端口为 " + text(i, "port", "") + "，当前 Compose 配置为 "
+                                + text(actual, "port", "") + "。请核对并恢复原端口后重新核验。"));
         } catch (Exception e) {
             i.put("status", "待检查");
             add.accept(check("application", "应用与容器状态", false, safe(e)));
@@ -297,9 +347,12 @@ public class ExecutionService {
             try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
                 var response = transport.request("/de2api/dekey", "", null, null);
                 int code = response.status();
+                boolean valid = code == 200 && validPublicKey(response.body());
                 add.accept(
-                        check("entry", "DataEase公共接口", code == 200 && validPublicKey(response.body()),
-                                "实际DataEase公钥接口HTTP状态：" + code));
+                        check("entry", "DataEase公共接口", valid,
+                                code != 200 ? "DataEase 登录公钥接口返回 HTTP " + code + "，请检查应用状态和访问路径。"
+                                        : valid ? "登录公钥接口返回 HTTP 200，已验证 RSA 公钥格式。"
+                                        : "登录公钥接口返回 HTTP 200，但公钥格式无效。请检查应用版本和 /dekey 接口响应。"));
             }
         } catch (Exception unavailable) {
             add.accept(check("entry", "DataEase公共接口", false, "容器内应用入口不可用，请核对启动、端口与部署上下文"));
@@ -325,7 +378,9 @@ public class ExecutionService {
                     : "V3 应用已通过数据引擎读取 " + tables + " 张工作表。");
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-            return check("migration-excel", title, false, "V3 应用无法查询已导入的工作表，或查询结果与引擎表不一致。请核对 V3 数据引擎后重新验收。");
+            var detail = OperationDiagnostic.find(failure);
+            return check("migration-excel", title, false, detail != null ? detail.logMessage()
+                    : "读取 V3 工作表样本失败，请核对数据引擎连接和工作表读取权限。");
         }
     }
 
@@ -335,7 +390,8 @@ public class ExecutionService {
         var sampleSizes = engine.excelSampleSizes(target, credentials);
         if (sampleSizes.isEmpty()) return 0;
         if (!engine.verify(target, credentials))
-            throw new IllegalStateException("V3 数据引擎未指向已核对的目标元数据库。");
+            throw OperationDiagnostic.failure("V3 引擎连接核验", "对比引擎与目标元数据库",
+                    "数据引擎未指向已核对的目标元数据库。", "检查迁移后的引擎连接指向和数据库名称。");
         List<String> tables = new ArrayList<>(sampleSizes.keySet());
         var route = SharedEngineConfiguration.snapshotRoute(credentials);
         try (var transport = new ContainerApplicationHttp(host, compose, target, credentials)) {
@@ -343,12 +399,20 @@ public class ExecutionService {
                 List<String> batch = tables.subList(start, Math.min(start + 32, tables.size()));
                 var response = transport.control(json.writeValueAsString(
                         Map.of("operation", "verifyExcel", "tables", batch, "route", route, "repairMissingPool", start == 0)));
+                String range = "第 " + (start + 1) + " 至 " + (start + batch.size()) + " 张工作表";
+                if (response.status() != 200)
+                    throw new OperationDiagnostic("V3 工作表查询", range + "的查询未成功。",
+                            "检查 V3 应用日志中的数据引擎连接和查询错误。",
+                            response.status() > 0 ? "HTTP " + response.status() : "无有效响应").asFailure();
                 var values = json.readTree(response.body()).path("nonempty");
-                if (response.status() != 200 || !values.isArray() || values.size() != batch.size())
-                    throw new IllegalStateException("V3 应用的 Excel 引擎查询未通过。");
+                if (!values.isArray() || values.size() != batch.size())
+                    throw OperationDiagnostic.failure("V3 工作表查询", range, "返回的工作表数量不符合预期。",
+                            "检查 V3 应用与调度保护组件版本及引擎查询日志。");
                 for (int n = 0; n < batch.size(); n++)
                     if (!values.get(n).isBoolean() || values.get(n).asBoolean() != (sampleSizes.get(batch.get(n)) > 0))
-                        throw new IllegalStateException("V3 应用的 Excel 查询结果与引擎表不一致。");
+                        throw OperationDiagnostic.failure("V3 工作表查询", range,
+                                "第 " + (start + n + 1) + " 张工作表的应用查询结果与引擎表的有无数据状态不一致。",
+                                "核对 V3 应用实际使用的数据引擎、连接池和工作表读取权限。");
             }
         }
         return tables.size();
@@ -378,7 +442,9 @@ public class ExecutionService {
             compose.verifyIsolation(i, c);
             add.accept(check("runtime-isolation", "实际网络与访问隔离", true,
                     ComposeManager.isManagedEnterprise(i) ? "已核对企业版内部网络，应用及 APISIX 均未发布端口"
-                            : "已复核指定internal网络及本机端口绑定策略；浏览器入口需单独核对"));
+                            : Boolean.TRUE.equals(i.get("isolateWithoutPorts"))
+                            ? "已核对内部网络，V3 应用未向宿主机发布端口。"
+                            : "已核对内部网络及应用端口的隔离范围。"));
         } catch (Exception unavailable) {
             add.accept(check("runtime-isolation", "实际网络与访问隔离", false, "当前网络或端口已偏离隔离配置，禁止完成验收"));
         }
@@ -394,7 +460,9 @@ public class ExecutionService {
             compose.verifyGuard(i, c);
             add.accept(check("scheduler-standby", "自动任务强制暂停", true, "已从应用进程核验Quartz待机且无正在执行的任务"));
         } catch (Exception unavailable) {
-            add.accept(check("scheduler-standby", "自动任务强制暂停", false, "无法核验应用内调度隔离组件，禁止开放访问"));
+            var detail = OperationDiagnostic.find(unavailable);
+            add.accept(check("scheduler-standby", "自动任务强制暂停", false, detail != null ? detail.logMessage()
+                    : "未取得应用内的调度暂停状态，请检查应用容器和保护组件启动日志。"));
         }
         progress.start("插件登记与资源文件");
         try (Connection connection = database.connect(i, c);
@@ -405,17 +473,23 @@ public class ExecutionService {
                 throw new IllegalStateException("保护范围要求的插件登记表缺失");
             int count = 0;
             if (present) try (Statement query = connection.createStatement();
-                    ResultSet plugins = query.executeQuery("SELECT name,jar_name FROM xpack_plugin")) {
-            while (plugins.next()) {
-                String name = plugins.getString(2);
-                if (name == null || !Path.of(name).getFileName().toString().equals(name))
-                    throw new IllegalStateException("插件登记文件名无效");
-                host.capture(
-                        i,
-                        c,
-                        "test -r " + quote(path(text(i, "path", "")) + "/data/plugin/" + name));
-                count++;
-            }
+                    ResultSet plugins = query.executeQuery("SELECT name,jar_name,version FROM xpack_plugin ORDER BY id")) {
+                while (plugins.next()) {
+                    String label = PluginMigrationService.pluginLabel(plugins.getString(1), plugins.getString(3));
+                    String name = plugins.getString(2);
+                    if (name == null || !name.endsWith(".jar") || name.contains("/") || name.contains("\\")
+                            || name.chars().anyMatch(Character::isISOControl))
+                        throw OperationDiagnostic.failure("核验插件", "核对插件登记",
+                                label + " 的插件文件名无效。", "请在 DataEase 核对插件登记。");
+                    String file = quote(path(text(i, "path", "")) + "/data/plugin/" + name);
+                    String issue = host.capture(i, c, "f=" + file + "; if [ ! -f \"$f\" ]; then printf missing; "
+                            + "elif [ ! -r \"$f\" ] || [ ! -s \"$f\" ]; then printf unreadable; else printf ok; fi").strip();
+                    if (!"ok".equals(issue))
+                        throw OperationDiagnostic.failure("核验插件", "核对插件文件",
+                                label + ("missing".equals(issue) ? " 已登记但缺少插件文件。" : " 的插件文件为空或不可读。"),
+                                "请核对目标版本对应的插件包和读取权限后重新验收。");
+                    count++;
+                }
             }
             var pluginCheck = new LinkedHashMap<>(check("plugins", "插件登记与资源文件", true,
                     present ? "已核对" + count + "个登记插件文件可读；授权和实际业务使用需管理员核对"
@@ -423,7 +497,9 @@ public class ExecutionService {
             pluginCheck.put("registryPresent", present);
             add.accept(pluginCheck);
         } catch (Exception e) {
-            add.accept(check("plugins", "插件登记与资源文件", false, "插件登记表、文件或读取权限未通过，请修复后重新验收"));
+            var reason = OperationDiagnostic.find(e);
+            add.accept(check("plugins", "插件登记与资源文件", false, reason == null
+                    ? "读取插件登记失败，请核对元数据库中插件登记表和读取权限后重新验收。" : reason.logMessage()));
         }
         progress.start("元数据库结构");
         try (Connection connection = database.connect(i, c);
@@ -438,26 +514,104 @@ public class ExecutionService {
         return checks;
     }
 
+    public boolean containerized() {
+        return Files.exists(Path.of("/.dockerenv")) || Files.exists(Path.of("/run/.containerenv"));
+    }
+
+    public boolean localManagement() {
+        return !HostCommands.REMOTE_ONLY && "Linux".equals(System.getProperty("os.name")) && (!containerized() || HostCommands.HOST_AGENT);
+    }
+
+    public Map<String, String> localInstallPaths() {
+        return Map.of("v2", HostCommands.LOCAL_V2, "v3", HostCommands.LOCAL_V3);
+    }
+
+    public Map<String, Object> localHost(String pinned) throws Exception {
+        var local = new LinkedHashMap<String, Object>();
+        local.put("connection", "local");
+        local.put("host", "127.0.0.1");
+        host.requireLocalAgent(local);
+        if (!pinned.isBlank()) local.put("machineIdentity", pinned);
+        local.putAll(inspectHost(local, Map.of()));
+        if (HostCommands.HOST_AGENT || "yes".equals(host.capture(local, Map.of(), "command -v docker >/dev/null && printf yes || :"))) {
+            local.put("hostIdentity", hostIdentity(local, Map.of()));
+            var installed = HostCommands.LOCAL_ROOTS.stream()
+                    .filter(dir -> ComposeManager.COMPOSE_FILES.stream()
+                            .anyMatch(name -> Files.isRegularFile(Path.of(dir, name)))).toList();
+            if (!installed.isEmpty() || hasDataEase(local, Map.of())) local.put("requiresLocalAdoption", true);
+            if (installed.size() == 1) local.put("adoptionPath", installed.get(0));
+        }
+        return local;
+    }
+
+    private void requireHostAccess(Map<String, Object> config) {
+        if ("local".equals(config.get("connection")) && !localManagement())
+            throw OperationDiagnostic.failure("连接宿主机", "宿主机 SSH 连接",
+                    "运维中心运行在容器内，无法直接操作宿主机的安装目录和 Docker 服务。",
+                    "请使用宿主机的 SSH 连接。已添加的本机可在实例管理中点击「连接宿主机」。");
+    }
+
     public Map<String, Object> inspectHost(Map<String, Object> config, Map<String, String> credentials)
             throws Exception {
-        String[] system = host.capture(config, credentials, """
-                uname -s && uname -m
-                if test -s /etc/machine-id; then sha256sum /etc/machine-id | cut -d' ' -f1; fi
-                """).split("\\R");
+        return inspectHost(config, credentials, Map.of());
+    }
+
+    public Map<String, Object> inspectHost(Map<String, Object> config, Map<String, String> credentials,
+            Map<String, Object> pendingHost) throws Exception {
+        // An older standalone container has no host mounts. Keep its pending records compatible.
+        boolean pending = "local".equals(config.get("connection")) && !localManagement();
+        boolean pairing = !pendingHost.isEmpty();
+        String liveKernel = "identity_hash /proc/sys/kernel/random/boot_id || printf -- '-'";
+        String expected = text(config, "machineIdentity", "");
+        String lookup = expected.isBlank() ? "machine_identity register" : "machine_identity verify " + quote(expected);
+        String[] system = host.capture(config, credentials, LINUX_IDENTITY + "uname -s && uname -m\n"
+                + (pending ? "hardware_identity" : lookup) + " || printf -- '-'\n"
+                + (pairing ? "echo; " + liveKernel : "")).split("\\R");
         if (system.length == 0 || !"Linux".equals(system[0]))
             throw new IllegalArgumentException("已连接到服务器。当前实例管理支持 Linux 服务器。");
-        if (system.length != 3 || !system[2].matches("[a-f0-9]{64}"))
-            throw new IllegalArgumentException("无法识别服务器身份，请检查 /etc/machine-id 是否存在且可读。");
+        if (system.length != (pairing ? 4 : 3) || !system[2].matches("-|[a-f0-9]{64}"))
+            throw OperationDiagnostic.failure("识别服务器环境", "系统与架构", "服务器返回的系统信息不完整或格式异常。",
+                    "请确认连接账号可以读取 Linux 系统与架构信息，且登录脚本没有额外输出。");
         String arch = switch (system[1]) {
             case "x86_64", "amd64" -> "x86_64";
             case "aarch64", "arm64" -> "ARM64";
             default -> throw new IllegalArgumentException("目标服务器架构暂不支持。");
         };
+        if (pending) {
+            var result = new LinkedHashMap<String, Object>();
+            result.put("arch", arch);
+            result.put("needsHostConnection", true);
+            if (!system[2].equals("-")) result.put("machineIdentity", system[2]);
+            return result;
+        }
+        if (!expected.isBlank() && !expected.equals(system[2]))
+            throw OperationDiagnostic.failure("核对服务器身份", "已登记的主机标识",
+                    "主机标识与登记时不一致或已无法读取，未执行变更。",
+                    "请确认连接目标和已保存的主机标识，勿直接更换系统标识。");
+        if (system[2].equals("-"))
+            throw OperationDiagnostic.failure("识别服务器身份", "Linux 主机标识",
+                    "未能读取稳定的主机标识，或已登记的标识不可用。",
+                    "请核对原主机标识和 sha256sum。无系统标识时，首次接入需允许在运维目录保存主机标识。");
+        if (pairing) {
+            // Compare the two live kernels during this handshake only. Never persist a boot ID.
+            // Read DMI locally so a non-root SSH account need not have permission to read it.
+            String pinned = text(pendingHost, "machineIdentity", "");
+            String current = host.capture(pendingHost, Map.of(), LINUX_IDENTITY + liveKernel);
+            boolean unchanged = pinned.isBlank() || (Boolean.TRUE.equals(pendingHost.get("needsHostConnection"))
+                    ? pinned.equals(host.capture(pendingHost, Map.of(), LINUX_IDENTITY + "hardware_identity || :"))
+                    : pinned.equals(system[2]));
+            if (!unchanged || !"ssh".equals(config.get("connection")) || !arch.equals(pendingHost.get("arch"))
+                    || !current.matches("[a-f0-9]{64}") || !current.equals(system[3]))
+                throw OperationDiagnostic.failure("核对宿主机身份", "本机与 SSH 目标",
+                        "无法确认 SSH 连接的是登记的这台宿主机，连接设置未更改。",
+                        "请填写运维中心所在服务器的内网地址，并确认 SSH 账号可以读取主机标识。");
+        }
         return Map.of("arch", arch, "machineIdentity", system[2]);
     }
 
     public String hostIdentity(Map<String, Object> config, Map<String, String> credentials)
             throws Exception {
+        host.requireLocalAgent(config);
         String identity = host.capture(config, credentials,
                 "if ! command -v docker >/dev/null 2>&1; then printf 'docker-missing'; "
                         + "elif ! docker info --format '{{.ID}}' 2>/dev/null; then printf 'docker-unavailable'; fi");
@@ -471,8 +625,14 @@ public class ExecutionService {
     public void precheckTarget(
             Map<String, Object> config, Map<String, String> creds, Map<String, Object> pkg,
             Consumer<String> starting, Consumer<Map<String, Object>> result) throws Exception {
+        requireHostAccess(config);
         String target = path(text(config, "path", ""));
+        if (HostCommands.managedLocal(config)) {
+            String expected = installDirectory(config, text(config, "version", "").matches("v?2[.].*"));
+            if (!target.equals(expected)) throw new IllegalArgumentException("请使用对应版本的本机安装目录 " + expected + "。");
+        }
         starting.accept("Docker 与 Compose");
+        host.requireLocalAgent(config);
         OfflineDockerRuntime.Plan runtime = new OfflineDockerRuntime(host)
                 .probe(config, creds, pkg);
         requireSeparateDockerPaths(config, creds, !runtime.bootstrap());
@@ -492,9 +652,10 @@ public class ExecutionService {
             if (ComposeManager.isVendorEnterprise(config)) {
                 starting.accept("dectl 命令安装位置");
                 boolean sameHost = config.containsKey("sameHostSourceProject");
-                if (!sameHost) compose.checkVendorDectlDestination(config, creds);
+                if (sameHost) checkMigrationDectl(config, creds);
+                else compose.checkVendorDectlDestination(config, creds);
                 result.accept(check("target-dectl", "dectl 命令安装位置", true,
-                        sameHost ? "V3 使用独立目录内的 bin/dectl。" : "可安装主机侧运维命令。"));
+                        sameHost ? "验收前保留原命令，验收通过后将全局 dectl 切换至 V3。" : "可安装主机侧运维命令。"));
             }
             boolean sameHost = config.containsKey("sameHostSourceProject");
             if (sameHost) requireSeparateMigrationDirectories(config, creds);
@@ -530,7 +691,7 @@ public class ExecutionService {
                             !exists.equals("occupied"),
                             exists.equals("occupied") ? "目标目录已有内容，请接入已有环境或选择空目录" : "安装目录可用于新实例"));
             starting.accept("目录权限与可用空间");
-            String parent = Path.of(target).getParent().toString();
+            String parent = HostCommands.managedLocal(config) ? target : Path.of(target).getParent().toString();
             String disk =
                     host.capture(
                             config,
@@ -606,8 +767,7 @@ public class ExecutionService {
     public void validateBuiltinDatabaseAddress(
             Map<String, Object> config, Map<String, String> credentials) throws Exception {
         if (ComposeManager.isVendorEnterprise(config)) {
-            if (!"ssh".equals(text(config, "connection", "")))
-                throw new IllegalArgumentException("原厂企业版内置 MySQL 通过 SSH 访问，请使用远程服务器 · SSH。");
+            requireHostAccess(config);
             return;
         }
         if ("local".equals(config.get("connection"))) return;
@@ -687,10 +847,19 @@ public class ExecutionService {
         return targetSpace + "。";
     }
 
+    private Map<String, Object> verifyReleaseMedia(Map<String, Object> record, String use) throws Exception {
+        try {
+            return media.verifiedPackage(record);
+        } catch (java.io.IOException | IllegalArgumentException | com.dataease.migration.operations.core.OperationsApiException e) {
+            throw new IllegalArgumentException(use + "所需的 " + text(record, "version", "") + " · "
+                    + text(record, "arch", "") + " 企业版离线包无法使用。请在软件包管理中检查文件并重新校验，缺失时补回该版本的完整包。", e);
+        }
+    }
+
     public void validateVendorRelease(Map<String, Object> beforeRecord, Map<String, Object> afterRecord,
             Map<String, Object> target, Map<String, String> credentials, boolean rollback) throws Exception {
-        var before = media.verifiedPackage(beforeRecord);
-        var after = media.verifiedPackage(afterRecord);
+        var before = verifyReleaseMedia(beforeRecord, rollback ? "当前版本" : "升级回退");
+        var after = verifyReleaseMedia(afterRecord, rollback ? "升级回退" : "升级目标");
         if (!text(before, "version", "").matches("v[23]\\.\\d+\\.\\d+")
                 || !text(after, "version", "").matches("v[23]\\.\\d+\\.\\d+")
                 || text(before, "version", "").charAt(1) != text(after, "version", "").charAt(1))
@@ -717,10 +886,7 @@ public class ExecutionService {
             statement.setQueryTimeout(10);
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    String name = Objects.toString(rows.getString(1), "").strip();
-                    if (!name.matches("[\\p{L}\\p{M}\\p{N} ._+()（）-]{1,80}")) name = "未命名插件";
-                    String version = Objects.toString(rows.getString(2), "").strip();
-                    String label = version.matches("[vV]?\\d[0-9A-Za-z.+_-]{0,31}") ? name + " " + version : name;
+                    String label = PluginMigrationService.pluginLabel(rows.getString(1), rows.getString(2));
                     String issue = PluginInstaller.dataEaseVersionIssue(
                             releaseVersion, Objects.toString(rows.getString(3), "").strip());
                     String jar = Objects.toString(rows.getString(4), "");
@@ -868,30 +1034,61 @@ public class ExecutionService {
     public void validateMigrationEndpoints(Map<String, Object> source, Map<String, String> sc,
             Map<String, Object> target, Map<String, String> tc) throws Exception {
         for (var endpoint : List.of(Map.entry(source, sc), Map.entry(target, tc))) {
-            Inspection actual = inspect(endpoint.getKey(), new LinkedHashMap<>(endpoint.getValue()));
-            validateMigrationIdentity(endpoint.getKey(), actual);
+            String side = endpoint.getKey() == source ? "V2 源端" : "V3 目标端";
+            Inspection actual = OperationDiagnostic.at("复核" + side, () ->
+                    inspect(endpoint.getKey(), new LinkedHashMap<>(endpoint.getValue())));
+            validateMigrationIdentity(endpoint.getKey(), actual, side);
+            if (endpoint.getKey() == target && Boolean.TRUE.equals(target.get("isolateWithoutPorts"))
+                    && !text(target, "port", "").equals(text(actual.instance(), "port", "")))
+                throw OperationDiagnostic.failure("复核 V3 目标端", "核对业务端口",
+                        "目标业务端口已从 " + text(target, "port", "") + " 变为 " + text(actual.instance(), "port", "") + "。",
+                        "请核对 V3 的 Compose 配置并重新确认迁移目标。");
             for (String field : List.of("runtimeDbUrl", "runtimeDbUser", "runtimeDbPassword"))
                 if (!Objects.equals(endpoint.getValue().get(field), actual.credentials().get(field)))
-                    throw new IllegalArgumentException("迁移环境应用数据库连接已变化，请维护连接并重新预检查");
+                    throw OperationDiagnostic.failure("复核" + side, "比较应用数据库连接",
+                            side + "的应用数据库连接与接入记录不一致。", "在实例管理中核对该端连接设置并重新验证。");
         }
     }
 
     public void validateMigrationIdentity(Map<String, Object> expected, Inspection actual) {
+        validateMigrationIdentity(expected, actual, "实例");
+    }
+
+    private void validateMigrationIdentity(Map<String, Object> expected, Inspection actual, String side) {
         for (String field : List.of("hostIdentity", "databaseIdentity", "version", "path",
                 "composeProject", "applicationService", "databaseService"))
-            if (!Objects.equals(expected.get(field), actual.instance().get(field)))
-                throw new IllegalArgumentException("迁移环境身份或部署已变化，请维护连接并重新预检查");
+            if (!Objects.equals(expected.get(field), actual.instance().get(field))) {
+                String label = switch (field) {
+                    case "hostIdentity" -> "主机标识";
+                    case "databaseIdentity" -> "数据库标识";
+                    case "version" -> "DataEase 版本";
+                    case "path" -> "安装目录";
+                    case "composeProject" -> "Compose 项目";
+                    case "applicationService" -> "应用服务名";
+                    default -> "数据库服务名";
+                };
+                throw OperationDiagnostic.failure("复核" + side, "核对接入记录与当前环境",
+                        side + "的" + label + "与接入记录不一致。", "确认连接指向预期环境，再到实例管理中验证并保存连接。");
+            }
+    }
+
+    public void validateMigrationPlugins(Map<String, Object> source, Map<String, String> credentials,
+            Map<String, Object> target) throws Exception {
+        try (var connection = database.connect(source, credentials)) {
+            migration.validateSourcePlugins(connection, text(target, "path", ""));
+        }
     }
 
     public void validateMigrationSchemas(Map<String, Object> source, Map<String, String> sc,
             Map<String, Object> target, Map<String, String> tc) throws Exception {
         migration.validateDependencies(text(target, "path", ""));
         try (var sourceRoute = database.route(source, sc); var targetRoute = database.route(target, tc)) {
-            migration.validateSchemas(databaseInfo(sourceRoute.instance(), sc), databaseInfo(targetRoute.instance(), tc));
+            migration.validateSchemas(sourceRoute.databaseInfo(sc), targetRoute.databaseInfo(tc));
         }
         backups.validateMigrationResources(source, sc, target, tc);
         try (Connection a = database.connect(source, sc);
                 Connection b = database.connect(target, tc)) {
+            migration.validateSourcePlugins(a, text(target, "path", ""));
             DatabaseArchive.requireNoEnabledEvents(a);
             DatabaseArchive.requireNoEnabledEvents(b);
             DatabaseRebuildPrivileges.require(b);
@@ -942,27 +1139,45 @@ public class ExecutionService {
         } else compose.stop(i, c, log);
     }
 
-    public Map<String, Object> backup(
-            Map<String, Object> i,
-            Map<String, String> c,
-            String scope,
-            boolean includeImages,
-            Consumer<String> log)
-            throws Exception {
-        return backup(i, c, scope, includeImages, false, log);
-    }
-
     public Map<String, Object> protectionBackup(Map<String, Object> i, Map<String, String> c,
             Consumer<String> log) throws Exception {
-        return backup(i, c, "整体备份", false, true, log);
+        return backup(i, c, "整体备份", false, BackupService.Mode.PROTECTION, log);
     }
 
-    private Map<String, Object> backup(Map<String, Object> i, Map<String, String> c, String scope,
-            boolean includeImages, boolean protection, Consumer<String> log) throws Exception {
+    public Map<String, Object> backup(Map<String, Object> i, Map<String, String> c, String scope,
+            boolean includeImages, BackupService.Mode mode, Consumer<String> log) throws Exception {
         Inspection found = inspectBackupSource(i, c, scope);
         Map<String, Object> actual = found.instance();
+        validateBackupIdentity(i, found, scope);
         requireBackupScope(actual, scope);
-        return backups.create(actual, found.credentials(), scope, includeImages, protection, redact(found.credentials(), log));
+        return backups.create(actual, found.credentials(), scope, includeImages, mode, redact(found.credentials(), log));
+    }
+
+    public void validateBackupIdentity(Map<String, Object> registered, Inspection observed, String scope) {
+        if ("资源备份".equals(scope)) {
+            verifyRestoreDeployment(registered, observed.instance());
+            if (!Objects.equals(registered.get("version"), observed.instance().get("version")))
+                throw new IllegalArgumentException("资源来源的版本已变化，请先验证并保存连接。");
+        } else validateMigrationIdentity(registered, observed, "备份来源");
+        if (ComposeManager.isVendorEnterprise(registered) != ComposeManager.isVendorEnterprise(observed.instance())
+                || registered.containsKey("composeFiles")
+                        && !Objects.equals(registered.get("composeFiles"), observed.instance().get("composeFiles")))
+            throw new IllegalArgumentException("部署方式或 Compose 文件清单已变化，请先在实例管理中验证并保存连接。");
+    }
+
+    public void checkEnterpriseProtection(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        if (!ComposeManager.isVendorEnterprise(instance)) return;
+        OperationDiagnostic.at("核对企业版网关与备份目录", "检查 etcd 容器归属、数据挂载和网关配置", () -> {
+            backups.checkEnterpriseProtection(instance, credentials);
+            return true;
+        });
+    }
+
+    public void resumeBackupServices(Map<String, Object> instance, Map<String, String> credentials,
+            List<String> running, Consumer<String> log) throws Exception {
+        var observed = inspectBackupSource(instance, credentials, "资源备份");
+        validateBackupIdentity(instance, observed, "资源备份");
+        compose.restoreMigrationServices(instance, credentials, running, log);
     }
 
     public Inspection inspectBackupSource(Map<String, Object> i, Map<String, String> c, String scope) throws Exception {
@@ -976,7 +1191,7 @@ public class ExecutionService {
         Map<?, ?> env = actual.get("environmentConfig") instanceof Map<?, ?> e ? e : Map.of();
         if (!"MySQL".equals(actual.get("dbType")))
             throw new IllegalArgumentException("当前元数据库不是 MySQL，可先备份资源文件，数据库需使用对应的备份工具。");
-        if (Set.of("cluster", "multi-node").contains(text(env, "deployment", "")))
+        if (!"single-compose".equals(env.get("deployment")))
             throw new IllegalArgumentException("当前为多节点部署，可归档所选节点的资源。整套部署需同时保护其余节点。");
         if ("external".equals(env.get("engineMode")))
             throw new IllegalArgumentException("已识别到独立数据引擎或无法证明引擎与元数据库共库。可先备份资源，另行备份该引擎。");
@@ -988,6 +1203,10 @@ public class ExecutionService {
             Map<String, Object> record, Map<String, Object> target, Map<String, String> credentials)
             throws Exception {
         return backups.validateRestore(record, target, credentials);
+    }
+
+    public Map<String, Object> reverifyBackup(Map<String, Object> record) throws Exception {
+        return backups.reverify(record);
     }
 
     public Map<String, Object> verifyBackup(Map<String, Object> record) throws Exception {
@@ -1037,9 +1256,9 @@ public class ExecutionService {
         Consumer<String> safeLog = redact(sc, redact(tc, log));
         try (var sourceRoute = database.route(source, sc); var targetRoute = database.route(target, tc)) {
             MigrationRequest request = new MigrationRequest(
-                    host.server(source, sc), databaseInfo(sourceRoute.instance(), sc),
-                    host.server(target, tc), databaseInfo(targetRoute.instance(), tc), copyLogs);
-            migration.execute(request, new MigrationJob(safeLog), progress, () -> {
+                    host.server(source, sc), sourceRoute.databaseInfo(sc),
+                    host.server(target, tc), targetRoute.databaseInfo(tc), copyLogs);
+            migration.executeWithSchedulingGuard(request, new MigrationJob(safeLog), progress, () -> {
                 targetWriteStarted.run();
                 safeLog.accept("开始替换目标资源；从此阶段起目标可能已发生写入。");
                 for (String relative : List.of("i18n", "font", "exportData", "map", "geo", "appearance",
@@ -1079,6 +1298,7 @@ public class ExecutionService {
 
         default void start(String title, int milestone) {}
         default void detail(String result) {}
+        default void directoryClaimed() {}
         default void complete(String result) {}
     }
 
@@ -1278,6 +1498,13 @@ public class ExecutionService {
         return compose.runningMigrationServices(source, credentials);
     }
 
+    public void restoreTargetServices(Map<String, Object> target, Map<String, String> credentials,
+            List<String> previouslyRunning, Consumer<String> log) throws Exception {
+        var actual = inspect(target, credentials);
+        validateRestoreTarget(target, actual);
+        compose.restoreMigrationServices(target, actual.credentials(), previouslyRunning, log);
+    }
+
     public void restoreMigrationSource(Map<String, Object> source, Map<String, String> credentials,
             List<String> previouslyRunning, Consumer<String> log) throws Exception {
         if (!hostIdentity(source, credentials).equals(source.get("hostIdentity")))
@@ -1315,7 +1542,8 @@ public class ExecutionService {
                 return verifyStoppedMigrationSource(instance, actual, actualCredentials);
             actual.put("migrationDatabaseStopped", false);
         }
-        var inspected = inspectDatabase(actual, actualCredentials);
+        var inspected = OperationDiagnostic.at("核对 DataEase 元数据库", databaseCheck(actual),
+                () -> inspectDatabase(actual, actualCredentials));
         if (managed) validateMigrationIdentity(instance, inspected);
         return inspected;
     }
@@ -1325,7 +1553,7 @@ public class ExecutionService {
         var inspected = inspectForService(instance, credentials);
         if (Boolean.TRUE.equals(inspected.instance().get("migrationDatabaseStopped")))
             throw new IllegalStateException("原 MySQL 数据身份已核对。内置 MySQL 已停止，请先启动实例，再验证并保存连接。");
-        return inspected;
+        return verifyObservedIsolation(inspected);
     }
 
     private static boolean canVerifyStoppedDatabase(Map<String, Object> instance) {
@@ -1369,44 +1597,180 @@ public class ExecutionService {
         compose.setMigrationDatabaseRunning(source, credentials, false);
     }
 
-    public void validateUninstall(Map<String, Object> i, Map<String, String> c) throws Exception {
-        validateUninstall(i, c, sha256(uninstallProgram()));
+    public enum DectlChange { CREATED, REPLACED, CURRENT }
+
+    // A retry may reuse the V3 deployment created by an earlier same-host migration.
+    // Never infer ownership of another installation's CLI from the IP address alone.
+    public static boolean migrationDectlPair(Map<String, Object> source, Map<String, Object> target) {
+        return ComposeManager.isVendorEnterprise(target)
+                && text(target, "version", "").matches("v?3[.][0-9]+[.][0-9]+")
+                && text(source, "version", "").matches("v?2[.][0-9]+[.][0-9]+")
+                && !text(source, "hostIdentity", "").isBlank()
+                && source.get("hostIdentity").equals(target.get("hostIdentity"))
+                && !text(source, "composeProject", "").isBlank()
+                && source.get("composeProject").equals(target.get("sameHostSourceProject"))
+                && !text(source, "path", "").isBlank()
+                && source.get("path").equals(target.get("sameHostSourcePath"));
     }
 
-    private void validateUninstall(Map<String, Object> i, Map<String, String> c, String expected) throws Exception {
+    public void checkMigrationDectl(Map<String, Object> target, Map<String, String> credentials) throws Exception {
+        migrationDectl(target, credentials, "check");
+    }
+
+    public DectlChange switchMigrationDectl(Map<String, Object> source, Map<String, Object> target,
+            Map<String, String> credentials) throws Exception {
+        if (!migrationDectlPair(source, target))
+            throw new IllegalStateException("同机迁移的源或目标身份已变化，未切换 dectl。");
+        return switch (migrationDectl(target, credentials, "promote")) {
+            case "created" -> DectlChange.CREATED;
+            case "replaced" -> DectlChange.REPLACED;
+            case "current" -> DectlChange.CURRENT;
+            default -> throw new DectlUnconfirmed();
+        };
+    }
+
+    public static final class DectlUnconfirmed extends IllegalStateException {
+        private DectlUnconfirmed() { this(null); }
+        private DectlUnconfirmed(Exception cause) { super("未能确认全局 dectl 的实际指向。", cause); }
+    }
+
+    public void undoMigrationDectl(Map<String, Object> target, Map<String, String> credentials,
+            DectlChange change) throws Exception {
+        if (change == DectlChange.CURRENT) return;
+        String result = migrationDectl(target, credentials, change == DectlChange.CREATED ? "remove-new" : "restore");
+        if (!"restored".equals(result)) throw new DectlUnconfirmed();
+    }
+
+    public void restoreDectlBeforeUninstall(Map<String, Object> source, Map<String, String> sourceCredentials,
+            Map<String, Object> target, Map<String, String> targetCredentials, Consumer<String> log) throws Exception {
+        if (!migrationDectlPair(source, target))
+            throw new IllegalStateException("同机迁移的源或目标身份已变化，请重新核对后卸载。");
+        // Verify even a V2 whose MySQL was stopped at acceptance, without starting it.
+        validateMigrationIdentity(source, inspectForService(source, sourceCredentials));
+        String result = migrationDectl(target, targetCredentials, "restore");
+        switch (result) {
+            case "restored" -> log.accept("已恢复迁移前的 V2 dectl，保留 V2 原运行状态。");
+            case "occupied" -> log.accept("没有可安全恢复的 V2 命令或全局 dectl 已变更，未覆盖现有命令。");
+            default -> throw new DectlUnconfirmed();
+        }
+    }
+
+    private String migrationDectl(Map<String, Object> config, Map<String, String> credentials,
+            String action) throws Exception {
+        String source = path(text(config, "sameHostSourcePath", ""));
+        String target = path(text(config, "path", ""));
+        boolean check = "check".equals(action);
+        String project = check ? "" : text(config, "composeProject", "");
+        if (!check && (!project.matches("deops-v3-[a-f0-9]{12}")
+                || !hostIdentity(config, credentials).equals(config.get("hostIdentity"))))
+            throw new IllegalStateException("无法确认 V3 所在主机或 Compose 项目，未操作 dectl。");
+        String command;
+        if (HostCommands.managedLocal(config)) {
+            if (!HostCommands.LOCAL_V2.equals(source) || !HostCommands.LOCAL_V3.equals(target))
+                throw new IllegalArgumentException("请核对本机 V2 和 V3 的安装目录。");
+            command = HostCommands.localDectl(target, check ? "check-migration" : action + "?project=" + project);
+        } else {
+            try (var script = ExecutionService.class.getResourceAsStream("/operations/migration-dectl.sh")) {
+                if (script == null) throw new IllegalStateException("缺少 dectl 切换程序。");
+                command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
+                        + " dectl " + quote(action) + " " + quote(source) + " " + quote(target)
+                        + " " + quote(project) + " " + quote(sha256(vendorDectlProgram())) + " /usr/local/bin /usr/bin";
+            }
+        }
+        String result;
+        try {
+            result = host.capture(config, credentials, command).trim();
+        } catch (Exception failure) {
+            // A lost response can follow a successful rename. Do not retry a write blindly.
+            if (check) throw failure;
+            throw new DectlUnconfirmed(failure);
+        }
+        if ("restore".equals(action) && "occupied".equals(result)) return result;
+        return switch (result) {
+            case "occupied" -> throw new IllegalStateException(
+                    "已有 dectl 无法确认属于源 V2，未覆盖。请核对主机上的 dectl 文件和软链接。");
+            case "denied" -> throw new IllegalStateException(
+                    "无法保存原命令或写入全局 dectl，请检查命令目录权限和剩余空间。");
+            case "invalid" -> throw new IllegalStateException(
+                    "V3 的 dectl 或安装标识校验失败，请核对本次迁移创建的 V3 安装目录。");
+            default -> {
+                if (check && !"ready".equals(result)) throw new IllegalStateException("无法核对主机上的 dectl，请检查连接。");
+                yield result;
+            }
+        };
+    }
+
+    public void validateUninstall(Map<String, Object> i, Map<String, String> c) throws Exception {
+        validateUninstall(i, c, sha256(vendorDectlProgram()));
+    }
+
+    public String installedDatabaseContainer(Map<String, Object> i, Map<String, String> c) throws Exception {
+        return requireOwnedContainer(i, c, path(text(i, "path", "")), text(i, "composeProject", ""),
+                text(i, "databaseService", ""));
+    }
+
+    private String validateUninstall(Map<String, Object> i, Map<String, String> c, String expected) throws Exception {
         String root = path(text(i, "path", "")), project = text(i, "composeProject", "");
-        if (!ComposeManager.isVendorEnterprise(i) || !project.matches("[a-z0-9][a-z0-9_-]*")
+        boolean community = ComposeManager.managedCommunity(i);
+        if ((!ComposeManager.isVendorEnterprise(i) && !community) || !project.matches("[a-z0-9][a-z0-9_-]*")
                 || !hostIdentity(i, c).equals(i.get("hostIdentity")))
-            throw new IllegalArgumentException("只能卸载已核对身份的受管企业版单机实例。");
+            throw new IllegalArgumentException("只能卸载已核对身份的受管单机实例。");
         requireSeparateDockerPaths(i, c, true);
-        String script = root + "/bin/dectl";
-        String actual = host.capture(i, c, "test ! -L " + quote(root) + " && test -d "
-                + quote(root + "/.ops-install-claim") + " && test ! -L " + quote(root + "/bin")
-                + " && test ! -L " + quote(root + "/.ops-install-claim")
-                + " && test ! -L " + quote(root + "/.ops-runtime")
-                + " && test ! -L " + quote(root + "/.ops-runtime/compose-project")
-                + " && test ! -L " + quote(script)
-                + " && test -x " + quote(script) + " && test \"$(cat "
-                + quote(root + "/.ops-runtime/compose-project") + ")\" = " + quote(project)
-                + " && sha256sum " + quote(script) + " | cut -d' ' -f1");
-        boolean legacy = actual.equals("6ab24d9ca447b3f517cd4e268dc6a1d2d2f7834b5c6f70803340a2ca30379d9b")
-                && !(i.get("composeFiles") instanceof List<?> files && files.contains(ComposeManager.INSTANCE_OVERRIDE));
-        if (!expected.equals(actual) && !PREVIOUS_DECTL_SHA256.contains(actual) && !legacy)
-            throw new IllegalStateException("目标目录或卸载程序已变化，禁止卸载。");
+        if (community) {
+            String d = quote(root);
+            host.run(i, c, "test ! -L " + d + " && cd " + d
+                    + " && test \"$(pwd -P)\" = " + d
+                    + " && test -d .ops-install-claim && test ! -L .ops-install-claim"
+                    + " && test ! -L .env && test ! -L docker-compose.yml"
+                    + " && grep -qx 'DE_INSTALL_MODE=community' .env", line -> {});
+        } else {
+            String script = root + "/bin/dectl";
+            String actual = host.capture(i, c, "test ! -L " + quote(root) + " && test -d "
+                    + quote(root + "/.ops-install-claim") + " && test ! -L " + quote(root + "/bin")
+                    + " && test ! -L " + quote(root + "/.ops-install-claim")
+                    + " && test ! -L " + quote(root + "/.ops-runtime")
+                    + " && test ! -L " + quote(root + "/.ops-runtime/compose-project")
+                    + " && test ! -L " + quote(script)
+                    + " && test -x " + quote(script) + " && test \"$(cat "
+                    + quote(root + "/.ops-runtime/compose-project") + ")\" = " + quote(project)
+                    + " && sha256sum " + quote(script) + " | cut -d' ' -f1");
+            boolean legacy = actual.equals("6ab24d9ca447b3f517cd4e268dc6a1d2d2f7834b5c6f70803340a2ca30379d9b")
+                    && !(i.get("composeFiles") instanceof List<?> files && files.contains(ComposeManager.INSTANCE_OVERRIDE));
+            if (!expected.equals(actual) && !PREVIOUS_DECTL_SHA256.contains(actual) && !legacy)
+                throw new IllegalStateException("目标目录或卸载程序已变化，禁止卸载。");
+        }
         var cfg = compose.config(i, c);
-        if (!project.equals(cfg.get("name")) || !Boolean.TRUE.equals(cfg.get("_vendorEnterprise")))
+        if (!project.equals(cfg.get("name")) || community == Boolean.TRUE.equals(cfg.get("_vendorEnterprise"))
+                || community && (!(cfg.get("services") instanceof Map<?, ?> services)
+                        || !services.keySet().equals(Set.of("dataease", "mysql"))))
             throw new IllegalStateException("目标 Compose 项目已变化，禁止卸载。");
-        String app = compose.containerId(i, c, text(i, "applicationService", ""));
+        String application = text(i, "applicationService", "");
+        String staged = text(i, "stagedMysqlContainer", "");
+        if (!staged.isBlank()) {
+            if (!staged.equals(installedDatabaseContainer(i, c)))
+                throw new IllegalStateException("安装中断后内置 MySQL 容器已变化，无法确认归属，禁止卸载。");
+            if (compose.containerId(i, c, application).isBlank()) return staged;
+        }
+        requireOwnedContainer(i, c, root, project, application);
+        if (community) requireOwnedContainer(i, c, root, project, "mysql");
+        return "";
+    }
+
+    private String requireOwnedContainer(Map<String, Object> i, Map<String, String> c,
+            String root, String project, String service) throws Exception {
+        String app = compose.containerId(i, c, service);
         if (!app.matches("[a-f0-9]{64}") || !(compose.container(i, c, app).get("Config") instanceof Map<?, ?> container)
                 || !(container.get("Labels") instanceof Map<?, ?> labels)
                 || !root.equals(labels.get("com.docker.compose.project.working_dir"))
-                || !project.equals(labels.get("com.docker.compose.project")))
-            throw new IllegalStateException("应用容器归属无法核对，禁止卸载。");
+                || !project.equals(labels.get("com.docker.compose.project"))
+                || !service.equals(labels.get("com.docker.compose.service")))
+            throw new IllegalStateException("容器归属无法核对，禁止卸载。");
+        return app;
     }
 
-    private static byte[] uninstallProgram() throws java.io.IOException {
+    private static byte[] vendorDectlProgram() throws java.io.IOException {
         try (var resource = ExecutionService.class.getResourceAsStream("/operations/vendor-dectl.sh")) {
-            if (resource == null) throw new IllegalStateException("缺少受管卸载程序。");
+            if (resource == null) throw new IllegalStateException("缺少受管 dectl 程序。");
             return resource.readAllBytes();
         }
     }
@@ -1416,30 +1780,40 @@ public class ExecutionService {
     }
 
     public void uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
-        byte[] program = uninstallProgram();
+        byte[] program = vendorDectlProgram();
         String expected = sha256(program);
-        validateUninstall(i, c, expected);
+        String mysqlOnly = validateUninstall(i, c, expected);
         String root = path(text(i, "path", "")), project = text(i, "composeProject", "");
         String script = root + "/bin/dectl";
-        String staged = root + "/bin/.dectl-" + UUID.randomUUID();
+        boolean community = ComposeManager.managedCommunity(i);
+        String staged = root + (community ? "/.ops-install-claim/" : "/bin/") + ".dectl-" + UUID.randomUUID();
         Path local = Files.createTempFile("deops-uninstall-", ".sh");
         try {
             Files.write(local, program);
             host.run(i, c, "umask 077; set -C; : > " + quote(staged), line -> {});
             host.upload(i, c, local, staged);
             host.run(i, c, "test \"$(sha256sum " + quote(staged) + " | cut -d' ' -f1)\" = " + quote(expected)
-                    + " && chmod 700 " + quote(staged) + " && mv -fT -- " + quote(staged) + " " + quote(script)
-                    + " && printf '%s\\n' " + quote(project) + " | " + quote(script) + " uninstall",
+                    + " && chmod 700 " + quote(staged) + (community ? "" : " && mv -fT -- " + quote(staged) + " " + quote(script))
+                    + " && printf '%s\\n' " + quote(project) + " | " + quote(community ? staged : script) + " uninstall"
+                    + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : ""),
                     line -> { if (line.startsWith("已清理 ")) log.accept(line); });
         } finally {
             Files.deleteIfExists(local);
         }
-        host.run(i, c, "test ! -e " + quote(root) + " && test ! -L " + quote(root)
+        boolean mounted = HostCommands.managedLocal(i);
+        if (mounted) {
+            host.capture(i, c, HostCommands.localFiles(i, "archive"));
+            if (!community) host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
+        }
+        String removed = mounted ? "contents=$(ls -A -- " + quote(root) + ") && test -z \"$contents\""
+                : "test ! -e " + quote(root);
+        host.run(i, c, removed + " && test ! -L " + quote(root)
                 + " && remaining=$(docker ps -aq --filter "
                 + quote("label=com.docker.compose.project=" + project) + ") && test -z \"$remaining\"", line -> {});
         if (!hostIdentity(i, c).equals(i.get("hostIdentity")))
             throw new IllegalStateException("卸载后未能确认原 Docker 服务，请检查目标机。");
         host.run(i, c, COMPOSE + " version --short", line -> {});
+        log.accept("已核对 Docker 与 Compose。仅清理本次卸载容器独占的镜像，历史升级或回退镜像可能仍保留。请确认无其他项目或回退需求后再清理。");
     }
 
     private void requireSeparateDockerPaths(
@@ -1472,21 +1846,6 @@ public class ExecutionService {
         Path realTarget = Path.of(path(parent)).resolve(target.getFileName());
         if (realSource.startsWith(realTarget) || realTarget.startsWith(realSource))
             throw new IllegalArgumentException("新 V3 安装目录与 V2 安装目录重叠，请使用独立目录。");
-    }
-
-    private static DatabaseInfo databaseInfo(Map<String, Object> i, Map<String, String> c) {
-        String h = text(i, "dbHost", text(i, "host", ""));
-        if (h.contains(":")) h = "[" + h + "]";
-        return new DatabaseInfo(
-                "jdbc:mysql://"
-                        + h
-                        + ":"
-                        + text(i, "dbPort", "3306")
-                        + "/"
-                        + text(i, "dbName", "")
-                        + "?connectTimeout=15000&socketTimeout=600000&useSSL=false&allowPublicKeyRetrieval=true",
-                c.getOrDefault("dbUser", text(i, "dbUser", "dataease")),
-                c.getOrDefault("dbPassword", ""));
     }
 
     private static String databaseIdentity(Connection c) throws SQLException {
@@ -1526,8 +1885,12 @@ public class ExecutionService {
     }
 
     private boolean validPublicKey(byte[] response) {
-        String value = publicKeyEnvelope(json, response);
-        return value.length() > 100 && value.matches("[A-Za-z0-9+/=_-]+");
+        try {
+            parseLoginKey(json, response);
+            return true;
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     private static String publicKeyEnvelope(ObjectMapper json, byte[] response) {
@@ -1611,7 +1974,7 @@ public class ExecutionService {
 
     public void resetInstanceAdmin(Map<String, Object> expected, Map<String, String> credentials,
             Map<String, String> candidates, String generated, boolean isolated,
-            Consumer<String> beforeWrite) throws Exception {
+            java.util.function.Function<String, Runnable> stagePassword) throws Exception {
         var secrets = new LinkedHashMap<>(credentials);
         var deployment = adminDeployment(expected, secrets, isolated);
         var actual = deployment.instance();
@@ -1622,21 +1985,27 @@ public class ExecutionService {
                         deployment.applicationContainer(), deployment.composeConfig())) {
             verifyAdminDatabase(expected, actual, secrets, connection);
             var previous = localAdmin(connection);
+            // Confirm we can encrypt the login request before changing the account.
+            PublicKey loginKey = loginKey(transport, json, "/de2api");
             var next = new AdminAccount(adminPasswordDigest(generated), System.currentTimeMillis());
-            beforeWrite.accept(matchingAdminReference(candidates, previous.digest()));
+            Runnable discardReplacement = stagePassword.apply(matchingAdminReference(candidates, previous.digest()));
             try {
-                if (!replaceAdminAccount(connection, previous, next))
+                if (!replaceAdminAccount(connection, previous, next)) {
+                    discardReplacement.run();
                     throw OperationsApiException.conflict("管理员账号已变化，请重新打开实例后重试。");
+                }
             } catch (SQLException uncertain) {
                 throw OperationsApiException.conflict("暂时无法确认密码是否写入。请先尝试查看已验证的密码。");
             }
             try {
-                adminSession(transport, json, "/de2api", generated);
+                loginAdmin(transport, json, "/de2api", generated, loginKey);
             } catch (Exception unverified) {
                 if (unverified instanceof InterruptedException) Thread.currentThread().interrupt();
                 try {
-                    if (replaceAdminAccount(connection, next, previous))
+                    if (replaceAdminAccount(connection, next, previous)) {
+                        discardReplacement.run();
                         throw OperationsApiException.conflict("新密码未通过登录验证，已恢复原密码。");
+                    }
                 } catch (SQLException rollback) {
                     unverified.addSuppressed(rollback);
                 }
@@ -1711,23 +2080,47 @@ public class ExecutionService {
 
     static String adminSession(ContainerApplicationHttp transport, ObjectMapper json, String prefix,
             String password) throws Exception {
+        return loginAdmin(transport, json, prefix, password, loginKey(transport, json, prefix));
+    }
+
+    private static PublicKey loginKey(ContainerApplicationHttp transport, ObjectMapper json, String prefix)
+            throws Exception {
         var key = transport.request(prefix + "/dekey", "", null, null);
-        if (key.status() != 200) throw new IllegalStateException();
+        if (key.status() != 200)
+            throw OperationsApiException.conflict("无法读取 DataEase 登录公钥，接口返回 HTTP " + key.status() + "。请检查应用状态和 API 前缀。");
+        try {
+            return parseLoginKey(json, key.body());
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException invalid) {
+            throw OperationsApiException.conflict("无法解析 DataEase 登录公钥，请检查应用版本和 /dekey 接口响应。");
+        }
+    }
+
+    static PublicKey parseLoginKey(ObjectMapper json, byte[] response) throws java.security.GeneralSecurityException {
+        String value = publicKeyEnvelope(json, response);
+        // Newer DataEase releases return the Base64 X.509 key directly.
         String separator = Base64.getUrlEncoder().encodeToString("-pk_separator-".getBytes(StandardCharsets.UTF_8));
-        String envelope = publicKeyEnvelope(json, key.body());
-        int boundary = envelope.lastIndexOf(separator);
-        if (boundary < 1) throw new IllegalStateException();
+        int boundary = value.lastIndexOf(separator);
+        if (boundary > 0) value = unwrapLegacyKey(value, boundary, separator);
+        return java.security.KeyFactory.getInstance("RSA").generatePublic(
+                new java.security.spec.X509EncodedKeySpec(Base64.getDecoder().decode(value)));
+    }
+
+    private static String unwrapLegacyKey(String envelope, int boundary, String separator)
+            throws java.security.GeneralSecurityException {
         byte[] aesKey = envelope.substring(boundary + separator.length()).getBytes(StandardCharsets.UTF_8);
         var aes = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
         aes.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
                 new javax.crypto.spec.IvParameterSpec(Arrays.copyOf(
                         java.security.MessageDigest.getInstance("SHA-256").digest(aesKey), 16)));
-        String publicKey = new String(aes.doFinal(Base64.getDecoder().decode(envelope.substring(0, boundary))),
+        return new String(aes.doFinal(Base64.getDecoder().decode(envelope.substring(0, boundary))),
                 StandardCharsets.UTF_8).replace("-----BEGIN PUBLIC KEY-----", "")
                         .replace("-----END PUBLIC KEY-----", "").replaceAll("\\s+", "");
+    }
+
+    private static String loginAdmin(ContainerApplicationHttp transport, ObjectMapper json, String prefix,
+            String password, PublicKey publicKey) throws Exception {
         var rsa = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding");
-        rsa.init(javax.crypto.Cipher.ENCRYPT_MODE, java.security.KeyFactory.getInstance("RSA").generatePublic(
-                new java.security.spec.X509EncodedKeySpec(Base64.getDecoder().decode(publicKey))));
+        rsa.init(javax.crypto.Cipher.ENCRYPT_MODE, publicKey);
         var response = transport.login(prefix, json.writeValueAsString(Map.of(
                 "name", Base64.getEncoder().encodeToString(rsa.doFinal("admin".getBytes(StandardCharsets.UTF_8))),
                 "pwd", Base64.getEncoder().encodeToString(rsa.doFinal(password.getBytes(StandardCharsets.UTF_8))))));
@@ -1750,6 +2143,8 @@ public class ExecutionService {
     }
 
     private static String safe(Exception e) {
+        var diagnostic = OperationDiagnostic.find(e);
+        if (diagnostic != null) return diagnostic.logMessage();
         return e instanceof SQLException
                 ? "数据库连接或读取失败，请核对地址、账号与权限"
                 : e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

@@ -11,10 +11,14 @@ import java.util.concurrent.*;
 
 /** Standalone JRE-only helper. Executed inside the managed application container. */
 public final class ContainerHttpBridge {
+    // A JVM started by docker exec can also write diagnostics to stdout.
+    static final String RESPONSE_PREFIX = "DEOPS-HTTP/1:";
+
     private ContainerHttpBridge() {}
 
     public static void main(String[] args) {
         ScheduledExecutorService deadline = Executors.newSingleThreadScheduledExecutor();
+        boolean probing = false;
         try {
             Properties p = new Properties();
             byte[] sealed = Files.readAllBytes(Path.of(args[0])),
@@ -39,9 +43,12 @@ public final class ContainerHttpBridge {
                     || port > 65535
                     || !path.matches("/[A-Za-z0-9_/-]*")
                     || token.chars().anyMatch(Character::isISOControl)) throw new IOException();
+            probing = "/__deops_guard".equals(path) && "true".equals(p.getProperty("probe"))
+                    && !p.containsKey("control") && !p.containsKey("jsonPost") && !p.containsKey("upload");
+            int requestSeconds = probing ? 15 : 180;
             HttpRequest.Builder request =
                     HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                            .timeout(Duration.ofMinutes(3))
+                            .timeout(Duration.ofSeconds(requestSeconds))
                             .header("Accept", "application/json");
             if (!token.isBlank()) request.header("X-DE-TOKEN", token);
             if (p.getProperty("control") != null) {
@@ -96,17 +103,20 @@ public final class ContainerHttpBridge {
                             } catch (IOException ignored) {
                             }
                         },
-                        3,
-                        TimeUnit.MINUTES);
+                        requestSeconds,
+                        TimeUnit.SECONDS);
                 bytes = input.readNBytes(2 * 1024 * 1024 + 1);
             }
             if (bytes.length > 2 * 1024 * 1024) throw new IOException();
-            System.out.println(response.statusCode());
-            System.out.println(Base64.getEncoder().encodeToString(bytes));
+            System.out.println(RESPONSE_PREFIX + response.statusCode() + ":" + Base64.getEncoder().encodeToString(bytes));
         } catch (Exception unavailable) {
             // Never echo request properties, tokens, server bodies or a credential-bearing cause.
-            System.out.println("0");
-            System.out.println("unavailable");
+            String reason = !probing ? "unavailable"
+                    : unavailable instanceof HttpConnectTimeoutException ? "CONNECT_WAIT"
+                    : unavailable instanceof HttpTimeoutException ? "RESPONSE_WAIT"
+                    : unavailable instanceof java.net.ConnectException ? "NO_CONNECTION"
+                    : unavailable instanceof IOException ? "INCOMPLETE_RESPONSE" : "BRIDGE_ERROR";
+            System.out.println(RESPONSE_PREFIX + "0:" + reason);
         } finally {
             deadline.shutdownNow();
         }

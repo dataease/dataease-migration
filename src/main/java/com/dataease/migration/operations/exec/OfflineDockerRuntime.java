@@ -143,7 +143,7 @@ final class OfflineDockerRuntime {
         boolean bundled = Boolean.TRUE.equals(pkg.get("bundledDocker"));
         if (bundled && (!"Linux".equals(system[0]) || !arch.equals(i.get("arch"))))
             throw new IllegalArgumentException("包内 Docker 只能安装在 CPU 架构匹配的 Linux 主机上。");
-        String ready = host.capture(i, c, """
+        String ready = host.capture(i, c, LINUX_IDENTITY + """
                 %s
                 if [ -n "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then printf context-configured
                 elif [ "$(id -u)" != 0 ]; then printf root-required
@@ -153,10 +153,10 @@ final class OfflineDockerRuntime {
                      ! command -v iptables >/dev/null 2>&1; then printf system-required
                 elif ( %s ); then
                     if repair_pid=$(managed_pid 2>/dev/null); then
-                        printf 'repair:%%s:%%s' "$(sha256sum /etc/machine-id | cut -d' ' -f1)" "$repair_pid"
+                        printf 'repair:%%s:%%s' "$(machine_identity)" "$repair_pid"
                     else printf repair-unverified; fi
                 elif conflict=$( %s ) && [ -z "$conflict" ]; then
-                    if test -s /etc/machine-id; then sha256sum /etc/machine-id | cut -d' ' -f1; fi
+                    machine_identity || :
                 else printf '%%s' "$conflict"; fi
                 """.formatted(repairCheck(pkg), MANAGED_LAYOUT, FRESH_CONFLICT));
         if (ready.startsWith("conflict:"))
@@ -214,10 +214,10 @@ final class OfflineDockerRuntime {
                 throw new IllegalStateException("离线包内的 Compose 无法运行或版本低于 V2。");
             boolean repair = expected.mode() == Mode.REPAIR;
             log.accept(repair ? "正在补回 Docker 与 Compose 命令文件。" : "正在安装并启动 Docker 服务。");
-            String activate = repair ? repairCommand(stage, pkg, expected) : LOCK + """
+            String activate = repair ? repairCommand(stage, pkg, expected) : LOCK + LINUX_IDENTITY + """
                     conflict=$( %s )
                     test -z "$conflict"
-                    test "$(sha256sum /etc/machine-id | cut -d' ' -f1)" = %s
+                    test "$(machine_identity)" = %s
                     install -d -m 0755 %s /usr/local/bin
                     install -m 0755 %s/* %s/
                     ln -s %s/docker /usr/local/bin/docker
@@ -248,11 +248,11 @@ final class OfflineDockerRuntime {
     }
 
     private static String repairCommand(String stage, Map<String, Object> pkg, Plan expected) {
-        return LOCK + repairCheck(pkg) + """
+        return LOCK + LINUX_IDENTITY + repairCheck(pkg) + """
 
                 ( %s )
                 repair_pid=$(managed_pid)
-                test "machine:repair:$(sha256sum /etc/machine-id | cut -d' ' -f1):$repair_pid" = %s
+                test "machine:repair:$(machine_identity):$repair_pid" = %s
                 %s --host unix:///run/docker.sock info --format '{{.ID}}' >/dev/null
                 mkdir -p /opt/dataease-operations
                 replacement=$(mktemp -d /opt/dataease-operations/.docker-recovery.XXXXXXXX)

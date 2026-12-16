@@ -1,4 +1,10 @@
 let csrfToken = "";
+function apiError(value, fallback) {
+  const error = new Error(value?.message || fallback);
+  if (value?.diagnostic) error.diagnostic = value.diagnostic;
+  return error;
+}
+
 async function request(path, options = {}) {
   const headers = { ...options.headers };
   if (options.body && !(options.body instanceof FormData))
@@ -19,11 +25,13 @@ async function request(path, options = {}) {
   if (!response.ok) {
     const contentType = response.headers.get("content-type") || "";
     const value = contentType.includes("application/json")
-      ? await response.json()
-      : await response.text();
+      ? await response.json().catch(() => null)
+      : null;
     if (response.status === 401)
       window.dispatchEvent(new Event("session-expired"));
-    throw new Error(value?.message || `请求失败（${response.status}）`);
+    const error = apiError(value, `请求失败（HTTP ${response.status}）`);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -56,7 +64,7 @@ export function uploadFile(path, body, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response) resolve(xhr.response);
       else {
         if (xhr.status === 401) window.dispatchEvent(new Event("session-expired"));
-        reject(new Error(xhr.response?.message || `请求失败（${xhr.status}）`));
+        reject(apiError(xhr.response, `请求失败（HTTP ${xhr.status}）`));
       }
     };
     xhr.onerror = () => reject(new Error("上传连接中断，请核对软件包或备份列表。"));
@@ -76,7 +84,9 @@ export async function pollTaskSubmission(body, onUpdate, signal) {
   for (;;) {
     onUpdate(snapshot);
     if (snapshot.state === "completed") return snapshot.submission;
-    if (snapshot.state === "failed") throw new Error(snapshot.error);
+    if (snapshot.state === "failed") throw apiError({
+      message: snapshot.error, diagnostic: snapshot.diagnostic,
+    }, "检查未完成，请重试。");
     await new Promise((resolve) => setTimeout(resolve, 500));
     if (signal.aborted) return null;
     try {

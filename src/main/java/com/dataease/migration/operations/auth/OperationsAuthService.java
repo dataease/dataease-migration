@@ -8,12 +8,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -38,6 +41,8 @@ public final class OperationsAuthService {
     private static final long ATTEMPT_WINDOW = Duration.ofMinutes(15).toMillis();
     private static final SecureRandom RANDOM = new SecureRandom();
     private final Path accountFile;
+    private final Path setupCodeFile;
+    private byte[] setupCode;
     private final ObjectMapper mapper;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final Map<String, Attempts> attempts = new ConcurrentHashMap<>();
@@ -49,8 +54,9 @@ public final class OperationsAuthService {
             @Value("${operations.admin-password:${OPERATIONS_ADMIN_PASSWORD:}}")
                     String initialPassword) {
         this.accountFile = properties.dataDirectory().resolve("administrator.json");
+        this.setupCodeFile = properties.dataDirectory().resolve("setup-code");
         this.mapper = mapper;
-        if (Files.exists(accountFile)) {
+        if (Files.exists(accountFile, LinkOption.NOFOLLOW_LINKS)) {
             try {
                 if (Files.isSymbolicLink(accountFile))
                     throw new IOException("Administrator file may not be a symbolic link");
@@ -67,26 +73,54 @@ public final class OperationsAuthService {
         } else if (initialPassword != null && !initialPassword.isEmpty()) {
             savePassword(initialPassword);
         }
+        if (account == null) {
+            // Only the server operator can read this code. Never reuse it across restarts.
+            String code = randomToken();
+            setupCode = code.getBytes(StandardCharsets.US_ASCII);
+            OperationsFiles.writePrivate(setupCodeFile, (code + "\n").getBytes(StandardCharsets.US_ASCII));
+        } else {
+            clearSetupCode();
+        }
     }
 
     public boolean setupRequired() {
         return account == null;
     }
 
-    public synchronized Session setup(String password, HttpServletRequest request) {
-        if (!isLoopback(request.getRemoteAddr())
+    public boolean requiresSetupCode(HttpServletRequest request) {
+        return !isLoopback(request.getRemoteAddr())
                 || !isLoopback(request.getServerName())
-                || hasRemoteForwarding(request))
-            throw new OperationsApiException(
-                    HttpStatus.FORBIDDEN, "首次初始化仅允许从运维服务本机的 localhost 地址访问");
+                || hasRemoteForwarding(request);
+    }
+
+    public synchronized Session setup(String password, String code, HttpServletRequest request) {
         if (account != null) throw OperationsApiException.conflict("管理员已初始化，请直接登录");
+        if (requiresSetupCode(request)
+                && (code == null || code.length() > 128 || setupCode == null
+                        || !MessageDigest.isEqual(setupCode, code.strip().getBytes(StandardCharsets.UTF_8))))
+            throw new OperationsApiException(
+                    HttpStatus.FORBIDDEN, "初始化码缺失或不正确，请从服务器重新获取。");
         savePassword(password);
+        clearSetupCode();
         return newSession();
+    }
+
+    private void clearSetupCode() {
+        if (setupCode != null) {
+            Arrays.fill(setupCode, (byte) 0);
+            setupCode = null;
+        }
+        try {
+            Files.deleteIfExists(setupCodeFile);
+        } catch (IOException exception) {
+            // The persisted account already prevents setup. A stale file is never accepted.
+            LoggerFactory.getLogger(OperationsAuthService.class).warn("初始化码已失效，未能清理初始化码文件");
+        }
     }
 
     public synchronized Session login(
             String username, String password, HttpServletRequest request) {
-        if (account == null) throw OperationsApiException.conflict("请先在运维服务本机初始化管理员密码");
+        if (account == null) throw OperationsApiException.conflict("请刷新页面，先设置管理员密码。");
         verifyPassword("admin".equals(username), password, request, HttpStatus.UNAUTHORIZED);
         return newSession();
     }
@@ -142,9 +176,8 @@ public final class OperationsAuthService {
         session(request).ifPresent(session -> sessions.remove(session.token));
     }
 
-    public synchronized Session changePassword(String currentPassword, String newPassword) {
-        if (!matches(currentPassword, account))
-            throw new OperationsApiException(HttpStatus.UNAUTHORIZED, "当前密码不正确");
+    public synchronized Session changePassword(String currentPassword, String newPassword, HttpServletRequest request) {
+        requirePassword(currentPassword, request);
         validatePassword(newPassword);
         if (matches(newPassword, account)) throw OperationsApiException.badRequest("新密码不能与当前密码相同");
         savePassword(newPassword);
@@ -231,22 +264,20 @@ public final class OperationsAuthService {
     private static boolean isLoopback(String address) {
         return address != null
                 && (address.equalsIgnoreCase("localhost")
-                        || address.startsWith("127.")
+                        || address.matches("127(?:\\.[0-9]{1,3}){3}")
                         || address.equals("::1")
+                        || address.equals("[::1]")
+                        || address.equals("[0:0:0:0:0:0:0:1]")
                         || address.equals("0:0:0:0:0:0:0:1"));
     }
 
     private static boolean hasRemoteForwarding(HttpServletRequest request) {
         // Public reverse-proxy access must not become a local first-run bootstrap.
-        String forwarded = request.getHeader("Forwarded");
-        if (forwarded != null && !forwarded.isBlank()) return true;
-        for (String header : new String[] {"X-Forwarded-For", "X-Real-IP"}) {
-            String value = request.getHeader(header);
-            if (value != null
-                    && Arrays.stream(value.split(","))
-                            .anyMatch(address -> !isLoopback(address.trim()))) return true;
-        }
-        return false;
+        return request.getHeader("Forwarded") != null
+                || request.getHeader("X-Forwarded-For") != null
+                || request.getHeader("X-Forwarded-Host") != null
+                || request.getHeader("X-Forwarded-Proto") != null
+                || request.getHeader("X-Real-IP") != null;
     }
 
     public record Account(String username, String salt, String hash, int iterations) {}

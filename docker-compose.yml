@@ -1,14 +1,29 @@
 services:
   migration:
     image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
-    ports:
-      - target: 8080
-        published: "${OPERATIONS_HOST_PORT:-8080}"
-        host_ip: "${OPERATIONS_HOST_ADDRESS:-127.0.0.1}"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 45s
+    network_mode: host
     environment:
       - OPERATIONS_ADMIN_PASSWORD
+      - OPERATIONS_ALLOWED_ORIGINS
+      - SERVER_ADDRESS=${OPERATIONS_HOST_ADDRESS:-0.0.0.0}
+      - SERVER_PORT=${OPERATIONS_HOST_PORT:-8080}
+      - OPERATIONS_LOCAL_HOST=true
+      - OPERATIONS_LOCAL_V2_DIR=${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}
+      - OPERATIONS_LOCAL_V3_DIR=${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}
     volumes:
       - operations-data:/opt/apps/data/operations
+      # Only the supervisor can traverse this directory. Java uses the filtered socket.
+      - /var/run/docker.sock:/run/de-private/engine.sock:ro
+      - /usr/local/bin:/run/de-private/host-bin
+      - /usr/bin:/run/de-private/system-bin:ro
+      - /opt/dataease-operations:/opt/dataease-operations
+      - "${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}:${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}"
+      - "${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}:${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}"
 
 volumes:
   operations-data:

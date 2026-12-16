@@ -5,9 +5,13 @@ import java.net.URISyntaxException;
 
 public record DatabaseConnection(String host, int port, String database) {
 
+    public static boolean isMySqlUrl(String url) {
+        return url != null && (url.startsWith("jdbc:mysql://") || url.startsWith("jdbc:mariadb://"));
+    }
+
     public static DatabaseConnection fromJdbcUrl(String jdbcUrl) {
-        if (jdbcUrl == null || !jdbcUrl.startsWith("jdbc:mysql://")) {
-            throw new IllegalArgumentException("仅支持 jdbc:mysql://host:port/database 格式的 JDBC URL");
+        if (!isMySqlUrl(jdbcUrl)) {
+            throw new IllegalArgumentException("数据库地址应为 jdbc:mysql://host:port/database 或 jdbc:mariadb://host:port/database");
         }
 
         try {

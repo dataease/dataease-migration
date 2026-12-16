@@ -8,6 +8,8 @@ import {
   Field,
   Check,
   Notice,
+  ErrorNotice,
+  OpenPlatformLogs,
   Modal,
   OperationFooter,
   Facts,
@@ -37,25 +39,50 @@ import {
   AutomationDialog,
 } from "./Dialogs";
 import Workflow from "./Workflow";
-import { OnlinePackageDialog, DownloadRows, DownloadDetailDialog } from "./PackageDownloads";
+import { OnlinePackageDialog, DownloadRows, DownloadDetailDialog, downloadFilters, isDownloadActive } from "./PackageDownloads";
 import MigrationOverview from "./MigrationOverview";
 import InstanceTaskProgress from "./InstanceTaskProgress";
+import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { instanceEnvironment } from "./instanceEnvironment";
-import { backupProtection, canRebuildFromBackup } from "./backupProtection";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
+import { backupInstanceId, backupProtection, canRebuildFromBackup, date } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
+function InstanceProtection({ instance, backups }) {
+  const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
+  return (
+    <td>
+      <span className={covered ? "protected" : "protection-incomplete"}>{label}</span>
+      {backup && <small>{backup.restoreMode === "manual" ? "归档于" : "恢复点"} {date(backup.recoveryPoint || backup.createdAt)}</small>}
+      {detail && <small>{detail}</small>}
+    </td>
+  );
+}
+
+const removeLabel = (item) => item.localBuiltin ? "解除本机 DataEase 接入"
+  : uninstalled(item) ? "移除服务器" : "删除实例";
 const taskForInstance = (task, id) => task.instanceId === id || task.targetId === id;
 const openTaskStates = new Set(["queued", "running", "pending_acceptance", "checking_acceptance",
   "accepting", "aborting", "reconciliation_required", "reconciling"]);
 const finishedTaskStatuses = new Set(["成功", "失败", "已中断", "已取消"]);
+function healthExport(item) {
+  const rows = item.healthReport?.checks ?? item.healthReport;
+  const checked = item.lastCheck && Array.isArray(rows) && rows.length > 0;
+  return {
+    instanceId: item.id, name: item.name, host: item.host, version: item.version,
+    health: checked ? item.health : "未检查",
+    checkedAt: checked ? item.lastCheck : null,
+    checks: checked ? rows : [],
+  };
+}
+
 const wholeRecoveryPoint = (backup, instance) => canRebuildFromBackup(backup) && backup.arch === instance.arch
   && (backup.restoreMode !== "original-enterprise"
-    || instance.connection === "ssh" && instance.host !== backup.instanceSnapshot?.host);
+    || instance.host !== backup.instanceSnapshot?.host);
 const canRestoreBackup = (backup, instances) => backup.status === "已校验" && (
   !backup.restoreMode || canRebuildFromBackup(backup) || (backup.restoreMode === "original-enterprise" &&
     backup.currentInstanceDeployment === true && instances.some((instance) =>
-      instance.id === backup.instanceId && instance.status !== "未安装" &&
+      instance.id === backupInstanceId(backup) && instance.status !== "未安装" &&
       instance.version === backup.version && instance.arch === backup.arch &&
       instance.dbType === backup.dbType))
 );
@@ -78,8 +105,7 @@ const empty = {
   healthPlans: [],
   downloads: [],
 };
-const date = (value) =>
-  value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
+
 const operationName = (kind) =>
   ({
     install: "安装实例",
@@ -98,7 +124,7 @@ const operationName = (kind) =>
 function InstanceStatus({ instance, currentTask, lastResult, onTask, onRelease }) {
   const task = currentTask || lastResult;
   const finished = Boolean(task && !currentTask);
-  const status = instance.archivedByMigrationTo ? "已迁移" : instance.status || "未知";
+  const status = instance.archivedByMigrationTo ? "已迁移" : instance.requiresLocalAdoption ? "待接入" : instance.status || "未知";
   const running = currentTask && taskInProgress(currentTask);
   const service = task?.kind === "service"
     ? { "启动应用": "启动实例", "停止应用": "停止实例" }[task.stages?.[0]?.title]
@@ -111,7 +137,7 @@ function InstanceStatus({ instance, currentTask, lastResult, onTask, onRelease }
       <span className="instance-status-fallback" aria-hidden={task ? true : undefined}>
         {onRelease ? (
           <button type="button" className="link" disabled={Boolean(task)} onClick={onRelease}>开放业务访问</button>
-        ) : instance.connection === "local" ? "本机管理" : "SSH 管理"}
+        ) : instance.needsHostConnection ? "待连接宿主机" : instance.connection === "local" ? "本机管理" : "SSH 管理"}
       </span>
       {task && (
         <span className="instance-task-actions">
@@ -131,6 +157,7 @@ function InstanceStatus({ instance, currentTask, lastResult, onTask, onRelease }
 }
 
 export default function App() {
+  const accountTrigger = useRef(null);
   const [session, setSession] = useState(null),
     [state, setState] = useState(empty),
     [page, setPage] = useState(
@@ -143,6 +170,7 @@ export default function App() {
     [tab, setTab] = useState("备份记录"),
     [mediaTab, setMediaTab] = useState("package"),
     [dialog, setDialog] = useState(null),
+    [logReference, setLogReference] = useState(null),
     [flow, setFlow] = useState(null),
     [error, setError] = useState(""),
     [toast, setToast] = useState(""),
@@ -170,7 +198,7 @@ export default function App() {
       setSession(value);
       if (value.authenticated) await refresh();
     } catch (error) {
-      setError(error.message);
+      setError(error);
       setSession({ authenticated: false });
     }
   };
@@ -181,23 +209,25 @@ export default function App() {
       setSession({ authenticated: false });
       setState(empty);
       setDialog(null);
+      setLogReference(null);
       setFlow(null);
     };
     window.addEventListener("session-expired", expire);
     return () => window.removeEventListener("session-expired", expire);
   }, []);
   const activeWork = state.tasks.some(taskInProgress) ||
-    state.downloads.some((item) => ["queued", "checking", "downloading", "pausing", "cancelling", "verifying"].includes(item.state));
+    state.downloads.some(isDownloadActive);
   useEffect(() => {
     if (!session?.authenticated) return;
     const timer = setInterval(
-      () => refresh().catch((error) => setError(error.message)),
+      () => refresh().catch((error) => setError(error)),
       activeWork ? 2000 : 10000,
     );
     return () => clearInterval(timer);
   }, [session?.authenticated, activeWork]);
   const { taskByInstance, lastResultByInstance } = useMemo(() => {
     const active = new Map(), finished = new Map();
+    const deployed = new Set(state.instances.filter((item) => !uninstalled(item)).map((item) => item.id));
     // The state API returns tasks newest first, including tasks associated with two instances.
     for (const task of state.tasks) {
       const open = openTaskStates.has(task.state);
@@ -208,18 +238,20 @@ export default function App() {
           const current = active.get(id);
           if (!current || (taskInProgress(task) && !taskInProgress(current))) active.set(id, task);
         } else if (!finished.has(id)) {
+          const current = id === task.targetId ? task.currentTarget : task.currentSource;
+          if (deployed.has(id) && current === false) continue;
           finished.set(id, task);
         }
       }
     }
     return { taskByInstance: active, lastResultByInstance: finished };
-  }, [state.tasks]);
+  }, [state.instances, state.tasks]);
   const instanceTask = dialog?.type === "instance"
-    ? state.tasks.find((task) => task.id === dialog.taskId)
-      || taskByInstance.get(dialog.id)
+    ? taskByInstance.get(dialog.id)
+      || state.tasks.find((task) => task.id === dialog.taskId && taskForInstance(task, dialog.id))
     : null;
   useEffect(() => {
-    if (!instanceTask || dialog.taskId) return;
+    if (!instanceTask || dialog.taskId === instanceTask.id) return;
     setDialog((current) => current === dialog ? { ...current, taskId: instanceTask.id } : current);
   }, [dialog, instanceTask?.id]);
   useEffect(() => {
@@ -261,7 +293,7 @@ export default function App() {
       await action();
       await refresh();
     } catch (error) {
-      setError(error.message);
+      setError(error);
     }
   };
   const active = (instance) => taskByInstance.has(instance.id);
@@ -304,7 +336,7 @@ export default function App() {
       }
     }
     if (showInInstance && !askToViewTask) showInstance(returnInstanceId, task?.id);
-    refresh().catch((error) => setError(error.message));
+    refresh().catch((error) => setError(error));
     if (!askToViewTask || !task?.id) notify(message || "任务已提交，可查看实际执行阶段与日志。");
   };
   const saved = async () => {
@@ -317,6 +349,37 @@ export default function App() {
     showInstance(id);
     notify("已保存");
   };
+  const connectionSaved = (updated) => {
+    appliedRefresh.current = refreshSequence.current;
+    setState((current) => ({
+      ...current,
+      instances: current.instances.some((item) => item.id === updated.id)
+        ? current.instances.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
+        : [...current.instances, updated],
+    }));
+    if (dialog.returnInstanceId || dialog.type === "register-host") showInstance(updated.id);
+    else setDialog(null);
+    notify(dialog.type === "connection" ? "连接已验证并保存" : dialog.type === "register-host" ? "服务器已添加" : "实例已接入");
+    refresh().catch(setError);
+  };
+  const removeInstance = async (item, name) => {
+    await api(`/instances/${encodeURIComponent(item.id)}`, {
+      method: "DELETE",
+      body: { confirmTargetName: name, instanceRevision: item.revision ?? 0 },
+    });
+    appliedRefresh.current = refreshSequence.current;
+    setState((current) => ({
+      ...current,
+      instances: current.instances.filter((instance) => instance.id !== item.id),
+      plans: current.plans.filter((plan) => plan.instanceId !== item.id),
+      healthPlans: current.healthPlans.filter((plan) => plan.instanceId !== item.id),
+      backups: current.backups.map((backup) => backupInstanceId(backup) === item.id
+        ? { ...backup, currentInstanceDeployment: false } : backup),
+    }));
+    setDialog(null);
+    notify(item.localBuiltin ? "已解除接入，本机仍保留在列表中" : uninstalled(item) ? "服务器已移除" : "实例已删除");
+    refresh().catch(setError);
+  };
   const download = (id) => {
     setDialog({ type: "export-backup", id });
   };
@@ -328,6 +391,7 @@ export default function App() {
       item.host,
       item.instanceName,
       item.fileName,
+      item.version,
     ]
       .filter(Boolean)
       .join(" ")
@@ -369,11 +433,11 @@ export default function App() {
   };
   const instanceRows = (rows, compact = false) => (
     <>
-      <TableRegion label="实例列表">
+      <TableRegion label="服务器与实例">
         <table className="instance-table">
           <thead>
             <tr>
-              <th>实例 / 主机</th>
+              <th>名称 / 服务器</th>
               <th>版本 / 元数据库</th>
               <th>运行状态</th>
               <th>数据保护</th>
@@ -396,7 +460,7 @@ export default function App() {
                     <span>
                       {instance.name}
                       <small>
-                        {instance.host}{" "}
+                        {instance.connection === "local" ? "运维中心所在服务器" : instance.host}{" "}
                         <span className="env-tag">
                           {instanceEnvironment(instance)}
                         </span>
@@ -418,31 +482,19 @@ export default function App() {
                     onRelease={page === "instances" && instance.canOpenAccess
                       ? () => setDialog({ type: "release", item: instance, askToViewTask: true }) : undefined} />
                 </td>
-                <td>
-                  <span
-                    className={
-                      backupProtection(instance, state.backups).protected
-                        ? "protected"
-                        : "protection-incomplete"
-                    }
-                  >
-                    {backupProtection(instance, state.backups).label}
-                  </span>
-                  {backupProtection(instance, state.backups).backup && (
-                    <small>
-                      恢复点{" "}
-                      {date(
-                        backupProtection(instance, state.backups).backup
-                          .recoveryPoint ||
-                          backupProtection(instance, state.backups).backup
-                            .createdAt,
-                      )}
-                    </small>
-                  )}
-                </td>
+                <InstanceProtection instance={instance} backups={state.backups} />
                 <td>
                   <div className="table-actions">
-                    {uninstalled(instance) ? (
+                    {instance.needsHostConnection ? (
+                      <button className="link" disabled={active(instance)}
+                        onClick={() => setDialog({ type: "connection", id: instance.id, returnInstanceId: instance.id })}>
+                        连接宿主机
+                      </button>
+                    ) : instance.requiresLocalAdoption ? (
+                      <button className="link" disabled={active(instance)} onClick={() => setDialog({ type: "connect", local: instance })}>
+                        接入
+                      </button>
+                    ) : uninstalled(instance) ? (
                       <button className="link" disabled={active(instance)} onClick={() => startFromInstanceRow("install", instance)}>
                         安装
                       </button>
@@ -456,6 +508,8 @@ export default function App() {
                     </button>
                     <button
                       className="link"
+                      disabled={active(instance)}
+                      title={active(instance) ? "先处理未完成的任务" : undefined}
                       onClick={() => startFromInstanceRow("check", instance)}
                     >
                       检查
@@ -469,15 +523,23 @@ export default function App() {
                     >
                       管理
                     </button>
+                    {page === "instances" && !(instance.localBuiltin && uninstalled(instance)) && (
+                      <button type="button" className="link instance-remove" disabled={active(instance)}
+                        aria-label={`${removeLabel(instance)} ${instance.name}`}
+                        title={active(instance) ? "先处理未完成的任务" : removeLabel(instance)}
+                        onClick={() => setDialog({ type: "delete-instance", item: instance })}>
+                        {instance.localBuiltin ? "解除" : uninstalled(instance) ? "移除" : "删除"}
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {!rows.length && <Empty text="暂无实例" />}
+        {!rows.length && <Empty text={!compact && (query.trim() || filter !== "全部") ? "没有匹配的服务器或实例，请调整搜索或筛选条件" : "暂无服务器或实例"} />}
       </TableRegion>
-      {!compact && <ListFooter count={rows.length} unit="个实例" />}
+      {!compact && <ListFooter count={rows.length} unit="条记录" />}
     </>
   );
   const taskRows = (rows, compact = false) => (
@@ -553,7 +615,7 @@ export default function App() {
     return (
       <div className="live-loading">
         <Icon name="refresh" />
-        正在连接运维中心…{error && <p>{error}</p>}
+        正在连接运维中心…{error && <p>{error.message}</p>}
       </div>
     );
   if (!session.authenticated)
@@ -562,7 +624,7 @@ export default function App() {
         <Login session={session} onLogin={loadSession} />
         {error && (
           <div className="live-login-error">
-            {error}
+            {error.message}
             <Button onClick={loadSession}>重试连接</Button>
           </div>
         )}
@@ -571,10 +633,13 @@ export default function App() {
   const current = menus.find((item) => item[0] === page) || menus[0];
   const currentInstances = state.instances.filter((item) => !item.archivedByMigrationTo);
   const deployedInstances = currentInstances.filter((item) => !uninstalled(item));
+  const runningCount = deployedInstances.filter((item) => ["运行中", "隔离运行"].includes(item.status)).length;
+  const isolatedCount = deployedInstances.filter((item) => item.status === "隔离运行").length;
+  const serverCount = state.serverCount ?? currentInstances.length;
   const instances = page === "instances"
     ? state.instances.filter((item) => filter === "已迁移"
         ? item.archivedByMigrationTo && matches({ ...item, status: "已迁移" })
-        : !item.archivedByMigrationTo && matches(item))
+        : !item.archivedByMigrationTo && matches(item.requiresLocalAdoption ? { ...item, status: "待接入" } : item))
     : deployedInstances.filter(matches);
   const tasks = state.tasks.filter(matches);
   const backups = state.backups.filter(matches);
@@ -600,7 +665,7 @@ export default function App() {
         )
       : null;
   return (
-    <>
+    <OpenPlatformLogs.Provider value={setLogReference}>
       <header className="topbar">
         <div className="brand">
           <img src="/assets/logo.svg" alt="DataEase" />
@@ -611,6 +676,7 @@ export default function App() {
           <div className="account-control">
             <button
               className="account-trigger"
+              ref={accountTrigger}
               aria-label="管理员菜单"
               aria-haspopup="menu"
               aria-expanded={accountOpen}
@@ -626,6 +692,16 @@ export default function App() {
                   <strong>admin</strong>
                   <span>系统管理员</span>
                 </div>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    accountTrigger.current?.focus({ preventScroll: true });
+                    setAccountOpen(false);
+                    setLogReference("");
+                  }}
+                >
+                  平台运行日志
+                </button>
                 <button
                   role="menuitem"
                   onClick={() => {
@@ -645,8 +721,9 @@ export default function App() {
                       setAccountOpen(false);
                       setFlow(null);
                       setDialog(null);
+                      setLogReference(null);
                     } catch (error) {
-                      setError(error.message);
+                      setError(error);
                     }
                   }}
                 >
@@ -691,7 +768,7 @@ export default function App() {
           </div>
           <div className="context-tools">
             <span className="muted">
-              全局管理 · {currentInstances.length} 个实例
+              全局管理 · {serverCount} 台服务器 · {deployedInstances.length} 个实例
             </span>
             <button
               className="icon-button"
@@ -725,9 +802,9 @@ export default function App() {
               <div className="metrics">
                 {[
                   [
-                    "纳管实例",
-                    currentInstances.length,
-                    `${currentInstances.filter((item) => item.status === "运行中").length} 个运行`,
+                    "纳管服务器",
+                    serverCount,
+                    `当前 ${deployedInstances.length} 个实例 · ${runningCount} 个运行中${isolatedCount ? `（含隔离 ${isolatedCount}）` : ""}`,
                   ],
                   [
                     "需要关注",
@@ -778,7 +855,7 @@ export default function App() {
               <div className="overview-panels">
                 <section className="panel">
                   <div className="panel-heading">
-                    <h2>实例运行概况</h2>
+                    <h2>服务器与实例</h2>
                     <button className="link" onClick={() => go("instances")}>
                       全部实例
                     </button>
@@ -829,26 +906,22 @@ export default function App() {
                       接入已有实例
                     </Button>
                     <Button primary icon="add" onClick={() => setDialog({ type: "register-host" })}>
-                      添加新实例
+                      添加服务器
                     </Button>
                   </>
                 }
               />
               <ModuleSummary
                 items={[
-                  { label: "当前实例", value: currentInstances.length },
+                  { label: "纳管服务器", value: serverCount },
                   {
-                    label: "运行中",
-                    value: currentInstances.filter(
-                      (item) => item.status === "运行中",
-                    ).length,
+                    label: isolatedCount ? `运行中（含隔离 ${isolatedCount}）` : "运行中",
+                    value: runningCount,
                     tone: "green",
                   },
                   {
-                    label: "未安装",
-                    value: currentInstances.filter(
-                      uninstalled,
-                    ).length,
+                    label: "未安装 DataEase",
+                    value: currentInstances.filter((item) => uninstalled(item) && !item.requiresLocalAdoption).length,
                   },
                   {
                     label: "待验收",
@@ -860,12 +933,13 @@ export default function App() {
                 ]}
               />
               <section className="panel">
-                <ListHeading title="实例列表" count={instances.length} />
+                <ListHeading title={filter === "已迁移" ? "已迁移的源实例" : "服务器与实例"} count={instances.length} />
                 {toolbar("搜索名称、IP 或版本", [
                   "全部",
                   "运行中",
                   "已停止",
                   "未安装",
+                  ...(currentInstances.some((item) => item.requiresLocalAdoption) ? ["待接入"] : []),
                   "待验收",
                   "隔离运行",
                   "未知",
@@ -916,7 +990,7 @@ export default function App() {
                   },
                   {
                     label: "异机保存",
-                    value: state.backups.filter((item) => item.offsite).length,
+                    value: state.backups.filter((item) => item.status === "已校验" && item.offsite).length,
                   },
                 ]}
               />
@@ -954,7 +1028,7 @@ export default function App() {
                             <th>来源实例</th>
                             <th>范围 / 版本</th>
                             <th>校验与副本</th>
-                            <th>恢复点</th>
+                            <th>备份时间</th>
                             <th>操作</th>
                           </tr>
                         </thead>
@@ -967,7 +1041,8 @@ export default function App() {
                               </td>
                               <td>
                                 {backup.instanceName}
-                                <small>{backup.dbType}</small>
+                                <small>{backup.dbType}{backup.beforeMigration ? " · 迁移前"
+                                  : backup.currentInstanceDeployment === false && !backup.importedAt ? " · 历史部署" : ""}</small>
                               </td>
                               <td>
                                 {backup.scope}
@@ -1034,7 +1109,7 @@ export default function App() {
                   <>
                     <div className="toolbar inner">
                       <span className="muted">
-                        每天按 Asia/Shanghai 时区执行
+                        按北京时间执行
                       </span>
                       <span className="toolbar-spacer" />
                       <Button
@@ -1056,7 +1131,7 @@ export default function App() {
                             <th>备份范围</th>
                             <th>计划</th>
                             <th>状态</th>
-                            <th>最近执行</th>
+                            <th>最近调度</th>
                             <th>操作</th>
                           </tr>
                         </thead>
@@ -1072,13 +1147,14 @@ export default function App() {
                                   )?.name}
                               </td>
                               <td>{plan.scope || plan.kind}</td>
-                              <td>每天 {plan.time}</td>
+                              <td>{planFrequency(plan)} {plan.time}</td>
                               <td>
                                 <Badge tone={plan.enabled ? "green" : "gray"}>
                                   {plan.enabled ? "已启用" : "已暂停"}
                                 </Badge>
                               </td>
-                              <td>{date(plan.lastRunAt)}</td>
+                              <td><PlanRun plan={plan} tasks={state.tasks}
+                                onTask={(id) => setDialog({ type: "task", id })} /></td>
                               <td>
                                 <div className="table-actions">
                                   <button
@@ -1086,7 +1162,6 @@ export default function App() {
                                     onClick={() =>
                                       invoke(() =>
                                         put(`/plans/${plan.id}`, {
-                                          ...plan,
                                           enabled: !plan.enabled,
                                         }),
                                       )
@@ -1138,16 +1213,7 @@ export default function App() {
                       onClick={() =>
                         exportJson(
                           "DataEase-健康报告.json",
-                          deployedInstances.map((item) => ({
-                            name: item.name,
-                            host: item.host,
-                            health: item.health,
-                            checkedAt: item.lastCheck,
-                            checks:
-                              item.healthReport?.checks ||
-                              item.healthReport ||
-                              [],
-                          })),
+                          deployedInstances.map(healthExport),
                         )
                       }
                     >
@@ -1243,6 +1309,8 @@ export default function App() {
                               </button>
                               <button
                                 className="link"
+                                disabled={active(instance)}
+                                title={active(instance) ? "先处理未完成的任务" : undefined}
                                 onClick={() => start("check", instance)}
                               >
                                 检查
@@ -1313,7 +1381,7 @@ export default function App() {
                   ))}
                 </div>
                 {mediaTab === "downloads" ? <>
-                  {toolbar("搜索文件名或来源", ["全部", "排队中", "检查下载源", "下载中", "已暂停", "校验入库", "已入库", "失败", "已取消"])}
+                  {toolbar("搜索文件名或来源", downloadFilters)}
                   <DownloadRows items={state.downloads} query={query} filter={filter} onOpen={(item) => setDialog({ type: "download-detail", id: item.id })} />
                 </> : <>
                 {toolbar("搜索包名称、版本或编号", [
@@ -1469,8 +1537,8 @@ export default function App() {
         </div>
       </main>
       {error && (
-        <div className="live-error-bar" role="alert">
-          <span>{error}</span>
+        <div className="live-error-bar">
+          <ErrorNotice error={error} />
           <button aria-label="关闭错误提示" onClick={() => setError("")}>
             ×
           </button>
@@ -1482,6 +1550,7 @@ export default function App() {
           key={flow.key}
           flow={flow}
           state={state}
+          taskByInstance={taskByInstance}
           onClose={() => {
             setFlow(null);
             if (flow.returnInstanceId) showInstance(flow.returnInstanceId);
@@ -1502,6 +1571,7 @@ export default function App() {
           onClose={() => setDialog(null)}
           onSaved={() => {
             setDialog(null);
+            setLogReference(null);
             setSession({ authenticated: false });
             setState(empty);
             notify("密码已修改，请重新登录。");
@@ -1511,17 +1581,19 @@ export default function App() {
       {["connect", "connection", "register-host"].includes(dialog?.type) && (
         <ConnectDialog
           registerHost={dialog.type === "register-host"}
+          containerized={state.containerized}
+          localManagement={state.localManagement}
+          remoteOnly={state.remoteOnly}
+          localInstallPaths={state.localInstallPaths}
+          adoptionPath={state.instances.find((item) => item.localBuiltin)?.adoptionPath}
+          localHost={dialog.local}
           instance={
             dialog.type === "connection"
               ? state.instances.find((item) => item.id === dialog.id)
               : null
           }
           onClose={() => dialog.returnInstanceId ? showInstance(dialog.returnInstanceId) : setDialog(null)}
-          onSaved={dialog.type === "register-host" ? async (item) => {
-            await refresh();
-            setDialog({ type: "instance", id: item.id });
-            notify("实例已添加");
-          } : dialog.returnInstanceId ? () => saveInstanceSettings(dialog.returnInstanceId) : saved}
+          onSaved={connectionSaved}
         />
       )}
       {dialog?.type === "online-package" && <OnlinePackageDialog defaultKind={dialog.kind} onClose={() => setDialog(null)} onCreated={async (task) => { await refresh(); setMediaTab("downloads"); setQuery(""); setFilter("全部"); setDialog({ type: "download-detail", id: task.id }); }} />}
@@ -1598,36 +1670,43 @@ export default function App() {
         const item = selectedInstance;
         const { id } = item;
         const vacant = uninstalled(item);
+        const migratedSource = state.instances.find((source) => source.archivedByMigrationTo === id);
         const locked = active(item);
         const executing = instanceTask && taskInProgress(instanceTask);
         const options = { returnInstanceId: id };
         const close = () => setDialog(null);
         const edit = (type, extra = {}) => setDialog({ type, id, item, ...options, ...extra });
         const engine = { shared: "与元数据库共库", external: "独立数据引擎" };
-        const access = { isolated: "隔离访问", open: "业务入口" };
+        const access = { isolated: "隔离访问", open: item.port ? `业务入口 · 端口 ${item.port}` : "业务入口" };
         const rows = vacant ? [
           ["环境标识", instanceEnvironment(item)],
-          ["服务器", item.host],
+          ["服务器", item.connection === "local" ? "运维中心所在服务器" : item.host],
           ["架构", item.arch],
         ] : [
           ["环境标识", instanceEnvironment(item)],
           ["应用", [item.version, item.arch, "Docker Compose"].filter(Boolean).join(" · ")],
-          ["服务器 / 目录", [item.host, item.path].filter(Boolean).join(" · ")],
+          ["服务器 / 目录", [item.connection === "local" ? "本机" : item.host, item.path].filter(Boolean).join(" · ")],
           ["元数据库", [item.dbType, [
             [item.dbHost, item.dbPort].filter(Boolean).join(":"), item.dbName,
           ].filter(Boolean).join(" / ")].filter(Boolean).join(" · ")],
           ["数据引擎", engine[item.environmentConfig?.engineMode] || "待核对"],
           ["资源与配置", item.path ? `${item.path}/data` : null],
-          ["访问策略", access[item.accessMode] || "待核对"],
+          ["访问策略", access[item.accessMode] || (item.status === "运行中" ? "运行中，业务入口尚未核实" : "待核对")],
           ["保护边界", "不包含外部业务数据库的原始数据"],
         ];
         return (
           <Modal title={item.name} className="instance-detail-dialog" onClose={close}
-            footer={<OperationFooter><Button onClick={close}>关闭</Button></OperationFooter>}>
+            footer={<OperationFooter contextActions={!(item.localBuiltin && vacant) &&
+              <Button className="button instance-remove" icon="trash" disabled={locked}
+                title={locked ? "先处理该实例的未完成任务" : undefined}
+                onClick={() => edit("delete-instance")}>{removeLabel(item)}</Button>
+            }><Button onClick={close}>关闭</Button></OperationFooter>}>
             <div className="instance-connection-actions">
-              <Badge tone={tone(item.status)}>{item.status}</Badge>
+              <Badge tone={tone(item.status)}>{item.requiresLocalAdoption ? "待接入" : item.status}</Badge>
               <div className="instance-detail-shortcuts">
-                <Button small disabled={locked} onClick={() => edit("connection")}>连接设置</Button>
+                {!(item.localBuiltin && vacant) && <Button small primary={item.needsHostConnection} disabled={locked} onClick={() => edit("connection")}>
+                  {item.needsHostConnection ? "连接宿主机" : "连接设置"}
+                </Button>}
                 {item.canViewDataEaseAdmin && <Button small onClick={() => edit("initial-admin")}>查看管理员密码</Button>}
                 {item.canResetDataEaseAdmin && <Button small onClick={() => edit("reset-admin")}>重置管理员密码</Button>}
               </div>
@@ -1635,17 +1714,27 @@ export default function App() {
             {item.archivedByMigrationTo && (
               <Notice>同机迁移已验收，原 V2 已停止，原数据保留。</Notice>
             )}
+            {migratedSource && (
+              <Notice>
+                同机迁移已验收，原 V2 已停止，原数据保留。
+                <button className="link" onClick={() => showInstance(migratedSource.id)}>查看原 V2</button>
+              </Notice>
+            )}
             <section className="instance-detail-section">
               <div className="instance-detail-head">
                 <h3>{vacant ? "服务器信息" : "环境组成"}</h3>
-                {!vacant && <Button small disabled={locked} onClick={() => edit("environment")}>维护环境组成</Button>}
+                <Button small disabled={locked} onClick={() => edit("environment")}>{vacant ? "编辑服务器信息" : "维护环境组成"}</Button>
               </div>
               <Facts className="instance-detail-facts" rows={rows} />
             </section>
-            <section className="instance-detail-section">
+            {item.needsHostConnection ? (
+              <Notice>本机已登记。安装或从备份还原前，请先通过 SSH 连接宿主机。</Notice>
+            ) : <section className="instance-detail-section">
               <div className="instance-detail-head"><h3>实例操作</h3></div>
               {(!executing || item.archivedByMigrationTo) && <div className="instance-operation-actions">
-                {vacant ? <div className="instance-action-row">
+                {item.requiresLocalAdoption ? <div className="instance-action-row">
+                  <Button small primary icon="server" disabled={locked} onClick={() => edit("connect", { local: item })}>接入本机 DataEase</Button>
+                </div> : vacant ? <div className="instance-action-row">
                   <Button small primary icon="add" disabled={locked} onClick={() => start("install", null, null, id, undefined, undefined, options)}>
                     安装 DataEase
                   </Button>
@@ -1656,7 +1745,9 @@ export default function App() {
                       onClick={() => start("backup", item, undefined, undefined, undefined, undefined, options)}>创建备份</Button>
                     <Button small icon="shield" disabled={locked}
                       onClick={() => start("check", item, undefined, undefined, undefined, undefined, options)}>健康检查</Button>
-                    <Button small icon="clock" disabled={locked} onClick={() => edit("automation")}>管理自动任务</Button>
+                    {item.canManageAutomation && (
+                      <Button small icon="clock" disabled={locked} onClick={() => edit("automation")}>管理自动任务</Button>
+                    )}
                     {item.canOpenAccess && (
                       <Button small icon="unlock" disabled={locked} onClick={() => edit("release")}>开放业务访问</Button>
                     )}
@@ -1665,6 +1756,7 @@ export default function App() {
                     <Button small icon="upgrade" disabled={locked}
                       onClick={() => start("upgrade", item, undefined, undefined, undefined, undefined, options)}>离线升级</Button>
                     {item.archivedByMigrationTo ? (
+                      state.instances.some((instance) => instance.id === item.archivedByMigrationTo) &&
                       <Button small icon="arrow" onClick={() => showInstance(item.archivedByMigrationTo)}>查看迁入的 V3</Button>
                     ) : /^v?2\./.test(item.version) && (
                       <Button small icon="migrate" disabled={locked}
@@ -1674,7 +1766,7 @@ export default function App() {
                       onClick={() => edit("service", { action: item.status === "已停止" ? "start" : "stop" })}>
                       {item.status === "已停止" ? "启动实例" : "停止实例"}
                     </Button>
-                    {item.deploymentAdapter === "dataease-enterprise-vendor-compose-v1" && (
+                    {[VENDOR_ENTERPRISE_ADAPTER, "dataease-compose-v1"].includes(item.deploymentAdapter) && !item.nativeInstallation && (
                       <Button className="button small instance-uninstall-action" icon="trash"
                         disabled={state.tasks.some((task) => task.kind === "uninstall"
                           && openTaskStates.has(task.state) && taskForInstance(task, id))
@@ -1686,10 +1778,10 @@ export default function App() {
                 </>}
               </div>}
               {instanceTask && (
-                <InstanceTaskProgress task={instanceTask} name={instanceTask.title || operationName(instanceTask.kind)}
+                <InstanceTaskProgress key={instanceTask.id} task={instanceTask} name={instanceTask.title || operationName(instanceTask.kind)}
                   onOpen={(stageIndex) => setDialog({ type: "task", id: instanceTask.id, stageIndex, originInstanceId: id })} />
               )}
-            </section>
+            </section>}
           </Modal>
         );
       })()}
@@ -1704,7 +1796,7 @@ export default function App() {
             actions={<>
               <Button onClick={() => setDialog({ type: "instance", id: host.id })}>返回</Button>
               <Button primary disabled={!backup || active(host)}
-                onClick={() => start("restore", null, backup, host.id, undefined, undefined, { returnInstanceId: host.id })}>下一步</Button>
+                onClick={() => start("restore", null, backup, host.id, undefined, undefined, { returnInstanceId: host.id, targetMode: "vacant" })}>下一步</Button>
             </>}>
             {eligible.length ? (
               <Field label="整体备份">
@@ -1716,7 +1808,7 @@ export default function App() {
                   </option>)}
                 </Select>
               </Field>
-            ) : <Notice>暂无与此服务器匹配的整体备份。企业版异机重建需要暂停写入的整体备份和另一台 SSH 服务器。</Notice>}
+            ) : <Notice>暂无与此服务器匹配的整体备份。企业版异机重建需要暂停写入的整体备份和另一台服务器。</Notice>}
           </Modal>
         );
       })()}
@@ -1726,13 +1818,18 @@ export default function App() {
           onClose={() => setDialog(null)}
           actions={
             <>
-              <Button onClick={() => download(selectedBackup.id)}>
+              <Button disabled={selectedBackup.status !== "已校验"} onClick={() => download(selectedBackup.id)}>
                 导出备份
               </Button>
               <Button
                 onClick={() =>
                   invoke(async () => {
-                    await post(`/backups/${selectedBackup.id}/verify`);
+                    try {
+                      await post(`/backups/${selectedBackup.id}/verify`);
+                    } catch (failure) {
+                      await refresh();
+                      throw failure;
+                    }
                     notify("备份校验已完成");
                   })
                 }
@@ -1758,7 +1855,7 @@ export default function App() {
               ],
               ["校验状态", selectedBackup.status],
               [
-                "恢复点",
+                selectedBackup.restoreMode === "manual" ? "归档时间" : "恢复点",
                 date(selectedBackup.recoveryPoint || selectedBackup.createdAt),
               ],
               ["SHA-256", selectedBackup.sha256],
@@ -1766,10 +1863,10 @@ export default function App() {
               [
                 "异机保护",
                 selectedBackup.offsite === true
-                  ? "已确认异机保存"
+                  ? "运维中心与来源实例在不同主机，存储是否独立需另行确认"
                   : selectedBackup.offsite === false
-                    ? "同机保存，不能抵御原服务器故障"
-                    : "尚未确认是否与来源实例位于不同物理服务器",
+                    ? "运维中心与来源实例在同一主机"
+                    : "主机身份信息不足，请核对备份库与来源实例的位置",
               ],
               ["恢复演练", selectedBackup.lastDrillAt ? `已通过 · ${date(selectedBackup.lastDrillAt)}` : "未演练"],
             ]}
@@ -1820,18 +1917,17 @@ export default function App() {
           actions={
             <>
               <Button
+                disabled={!healthExport(dialog.item).checkedAt}
                 onClick={() =>
                   exportJson(
                     `健康检查-${dialog.item.name}.json`,
-                    dialog.item.healthReport?.checks ||
-                      dialog.item.healthReport ||
-                      [],
+                    healthExport(dialog.item),
                   )
                 }
               >
                 导出报告
               </Button>
-              <Button primary onClick={() => start("check", dialog.item)}>
+              <Button primary disabled={active(dialog.item)} onClick={() => start("check", dialog.item)}>
                 重新检查
               </Button>
             </>
@@ -1872,18 +1968,16 @@ export default function App() {
                 <div>
                   <strong>{plan.instanceName}</strong>
                   <p>
-                    每天 {plan.time} · {plan.enabled ? "已启用" : "已暂停"}
+                    {planFrequency(plan)} {plan.time} · {plan.enabled ? "已启用" : "已暂停"}
                   </p>
-                  {plan.lastError && (
-                    <Notice tone="red">{plan.lastError}</Notice>
-                  )}
+                  {(plan.lastScheduledFor || plan.lastRunAt || plan.lastError || plan.lastTaskId) &&
+                    <PlanRun plan={plan} tasks={state.tasks} onTask={(id) => setDialog({ type: "task", id })} />}
                 </div>
                 <Button
                   small
                   onClick={() =>
                     invoke(() =>
                       put(`/plans/${plan.id}`, {
-                        ...plan,
                         enabled: !plan.enabled,
                       }),
                     )
@@ -2024,6 +2118,27 @@ export default function App() {
           </Notice>
         </ConfirmDialog>
       )}
+      {dialog?.type === "delete-instance" && (
+        <ConfirmDialog
+          title={removeLabel(dialog.item)}
+          confirmName={dialog.item.name}
+          confirmLabel={dialog.item.localBuiltin ? "解除接入" : removeLabel(dialog.item)}
+          onClose={() => dialog.returnInstanceId ? showInstance(dialog.returnInstanceId) : setDialog(null)}
+          action={(name) => removeInstance(dialog.item, name)}
+        >
+          <Facts rows={[["名称", dialog.item.name], ["服务器", dialog.item.host]]} />
+          <Notice tone="amber">
+            {dialog.item.localBuiltin ? "解除本机 DataEase 接入并移除关联计划，本机仍在列表中。"
+              : uninstalled(dialog.item) ? "移除服务器登记、保存的连接和关联计划。" : "删除运维中心的实例登记、保存的连接和关联计划。"}
+            服务器上的 DataEase 与数据保持原状，已有备份和任务日志会保留。
+          </Notice>
+          {state.backups.some((backup) => backupInstanceId(backup) === dialog.item.id &&
+            backup.currentInstanceDeployment === true && backup.restoreMode === "original-enterprise"
+            && !canRebuildFromBackup(backup)) && (
+            <Notice tone="amber">与此登记绑定且仅限原部署还原的备份，删除后将转为仅可校验和导出。</Notice>
+          )}
+        </ConfirmDialog>
+      )}
       {dialog?.type === "delete-plan" && (
         <ConfirmDialog
           title="删除计划"
@@ -2036,7 +2151,9 @@ export default function App() {
           <Notice tone="amber">删除定时计划，保留已有备份与任务记录。</Notice>
         </ConfirmDialog>
       )}
-    </>
+      {logReference !== null && <PlatformLogDialog key={logReference}
+        reference={logReference} onClose={() => setLogReference(null)} />}
+    </OpenPlatformLogs.Provider>
   );
 }
 function ConfirmDialog({
@@ -2082,7 +2199,7 @@ function ConfirmDialog({
                   if (result?.task) await action(result.task);
                 } else await action(confirmation);
               } catch (error) {
-                setError(error.message);
+                setError(error);
               } finally {
                 setBusy(false);
               }
@@ -2107,11 +2224,14 @@ function ConfirmDialog({
         </Check>
       )}
       {progress && <SubmissionProgress progress={progress} />}
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
 function EnvironmentDialog({ instance, onClose, onSaved }) {
+  const vacant = uninstalled(instance);
+  const [name, setName] = useState(instance.name);
+  const [environment, setEnvironment] = useState(instance.environment);
   const [value, setValue] = useState({
       ...instance.environmentConfig,
       engineMode: instance.environmentConfig?.engineMode || "shared",
@@ -2119,7 +2239,7 @@ function EnvironmentDialog({ instance, onClose, onSaved }) {
     [error, setError] = useState("");
   return (
     <Modal
-      title={`环境组成 · ${instance.name}`}
+      title={vacant ? "编辑服务器信息" : `环境组成 · ${instance.name}`}
       onClose={onClose}
       actions={
         <>
@@ -2129,19 +2249,29 @@ function EnvironmentDialog({ instance, onClose, onSaved }) {
             onClick={async () => {
               try {
                 await put(`/instances/${instance.id}/environment`, {
-                  environmentConfig: value,
+                  instanceRevision: instance.revision ?? 0,
+                  name: name.trim(), environment, ...(!vacant && { environmentConfig: value }),
                 });
                 await onSaved();
               } catch (error) {
-                setError(error.message);
+                setError(error);
               }
             }}
           >
-            保存环境组成
+            保存
           </Button>
         </>
       }
     >
+      <div className="form-grid">
+        <Field label={vacant ? "服务器名称" : "实例名称"} value={name} onChange={(event) => setName(event.target.value)} />
+        <Field label="环境标识">
+          <Select aria-label="环境标识" value={environment} onChange={(event) => setEnvironment(event.target.value)}>
+            {INSTANCE_ENVIRONMENTS.map((tag) => <option key={tag}>{tag}</option>)}
+          </Select>
+        </Field>
+      </div>
+      {!vacant && <>
       <Field label="部署方式">
         <Select
           aria-label="部署方式"
@@ -2187,29 +2317,54 @@ function EnvironmentDialog({ instance, onClose, onSaved }) {
       <Notice>
         外部引擎未纳入一致性保护时，自动整体备份、迁移和环境重建会阻断。
       </Notice>
-      {error && <Notice tone="red">{error}</Notice>}
+      </>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
+function planFrequency(plan) {
+  if (plan.frequency !== "weekly") return "每天";
+  const day = plan.weekDay || ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][plan.dayOfWeek - 1];
+  return day ? `每${day}` : "每周";
+}
+
+function PlanRun({ plan, tasks, onTask }) {
+  const task = tasks.find((item) => item.id === plan.lastTaskId);
+  return <>
+    <span>{typeof plan.lastScheduledFor === "string" ? plan.lastScheduledFor.replace("T", " ") : date(plan.lastRunAt)}</span>
+    {plan.lastError ? <details className="check-technical"><summary>查看未提交原因</summary><p>{plan.lastError}</p></details>
+      : task && <small><button className="link" onClick={() => onTask(task.id)}>{task.status} · 查看任务</button></small>}
+  </>;
+}
+
 function PlanDialog({ plan, onClose, onSaved }) {
   const [value, setValue] = useState(plan),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
   return (
     <Modal
       title={plan.kind === "check" ? "修改巡检计划" : "修改备份计划"}
       onClose={onClose}
+      busy={busy}
       wide={false}
       actions={
         <>
-          <Button onClick={onClose}>取消</Button>
+          <Button disabled={busy} onClick={onClose}>取消</Button>
           <Button
             primary
+            disabled={busy}
             onClick={async () => {
               try {
-                await put(`/plans/${plan.id}`, value);
+                setBusy(true);
+                setError("");
+                const changes = Object.fromEntries(["time", "retention", "enabled"]
+                  .filter((key) => value[key] !== plan[key]).map((key) => [key, value[key]]));
+                await put(`/plans/${plan.id}`, changes);
                 await onSaved();
               } catch (error) {
-                setError(error.message);
+                setError(error);
+              } finally {
+                setBusy(false);
               }
             }}
           >
@@ -2218,7 +2373,7 @@ function PlanDialog({ plan, onClose, onSaved }) {
         </>
       }
     >
-      <Field label="每天执行时间">
+      <Field label={`${planFrequency(plan)}执行时间（北京时间）`}>
         <TimeSelect
           label="计划执行时间"
           value={value.time || "02:00"}
@@ -2231,7 +2386,7 @@ function PlanDialog({ plan, onClose, onSaved }) {
           type="number"
           min="1"
           max="365"
-          value={value.retention || 7}
+          value={value.retention ?? 7}
           onChange={(event) =>
             setValue({ ...value, retention: Number(event.target.value) })
           }
@@ -2243,7 +2398,7 @@ function PlanDialog({ plan, onClose, onSaved }) {
       >
         启用计划
       </Check>
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
@@ -2268,7 +2423,7 @@ function MediaDetail({ item, onClose, onSaved }) {
                 await post(`/packages/${item.id}/verify`);
                 await onSaved();
               } catch (error) {
-                setError(error.message);
+                setError(error);
               } finally {
                 setBusy(false);
               }
@@ -2287,7 +2442,7 @@ function MediaDetail({ item, onClose, onSaved }) {
                   );
                   await onSaved();
                 } catch (error) {
-                  setError(error.message);
+                  setError(error);
                 } finally {
                   setBusy(false);
                 }
@@ -2343,7 +2498,7 @@ function MediaDetail({ item, onClose, onSaved }) {
           </pre>
         </details>
       )}
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }

@@ -42,12 +42,16 @@ public class SshCommandExecutor {
     }
 
     public String capture(ServerInfo server, String command) throws Exception {
+        return capture(server, command, 8 * 1024 * 1024);
+    }
+
+    public String capture(ServerInfo server, String command, int limit) throws Exception {
         StringBuilder result = new StringBuilder();
         run(
                 server,
                 command,
                 line -> {
-                    if (result.length() > 8 * 1024 * 1024)
+                    if (line.length() >= limit - result.length())
                         throw new IllegalStateException("远程输出超过读取上限");
                     result.append(line).append('\n');
                 });
@@ -58,7 +62,8 @@ public class SshCommandExecutor {
         Session session = connect(server);
         ChannelExec channel = null;
         ExecutorService reader =
-                Executors.newSingleThreadExecutor(
+                Executors.newFixedThreadPool(
+                        2,
                         r -> {
                             Thread t = new Thread(r, "ops-ssh-reader");
                             t.setDaemon(true);
@@ -66,35 +71,31 @@ public class SshCommandExecutor {
                         });
         try {
             channel = (ChannelExec) session.openChannel("exec");
-            channel.setCommand(command + " 2>&1");
+            channel.setCommand(command);
             InputStream output = channel.getInputStream();
+            InputStream errors = channel.getExtInputStream();
             channel.connect(connectTimeoutMillis);
-            Future<?> future =
-                    reader.submit(
-                            () -> {
-                                try (BufferedReader in =
-                                        new BufferedReader(
-                                                new InputStreamReader(
-                                                        output, StandardCharsets.UTF_8))) {
-                                    String line;
-                                    while ((line = in.readLine()) != null) log.accept(line);
-                                } catch (IOException e) {
-                                    throw new UncheckedIOException(e);
-                                }
-                            });
+            var diagnostics = new CommandFailure.Output();
+            Future<?> stdout = reader.submit(() -> CommandFailure.readLines(output, log));
+            Future<?> stderr = reader.submit(() -> CommandFailure.readLines(errors, diagnostics::inspect));
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(commandTimeoutMillis);
             while (!channel.isClosed()) {
                 if (System.nanoTime() > deadline)
                     throw new IllegalStateException("SSH 命令执行超时，已断开执行通道");
+                if (stdout.isDone()) stdout.get();
+                if (stderr.isDone()) stderr.get();
                 Thread.sleep(80);
             }
             int exitStatus = channel.getExitStatus();
             if (exitStatus < 0)
                 throw new java.net.SocketException("SSH 连接中断，未取得远端命令退出状态；不能确认远端进程已结束");
-            future.get(
+            stdout.get(
                     Math.max(1000, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())),
                     TimeUnit.MILLISECONDS);
-            if (exitStatus != 0) throw new IllegalStateException("远程命令执行失败，退出码：" + exitStatus);
+            stderr.get(
+                    Math.max(1000, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())),
+                    TimeUnit.MILLISECONDS);
+            if (exitStatus != 0) throw diagnostics.failure(true, exitStatus);
         } finally {
             if (channel != null) channel.disconnect();
             session.disconnect();

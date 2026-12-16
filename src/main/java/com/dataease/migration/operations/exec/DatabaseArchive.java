@@ -2,6 +2,9 @@ package com.dataease.migration.operations.exec;
 
 import static com.dataease.migration.operations.exec.HostCommands.text;
 
+import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.service.MySqlJdbc;
+import com.dataease.migration.service.MySqlSchema;
 import com.dataease.migration.service.SshCommandExecutor;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,10 +19,12 @@ import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /** Logical MySQL archive. Binary values remain bytes; DDL and stored objects are preserved. */
 @Component
 public class DatabaseArchive {
+    private static final Pattern COLUMN_NAME = Pattern.compile("^\\s*(`(?:``|[^`])+`|\"(?:\"\"|[^\"])+\")\\s+");
     private final ObjectMapper json;
     private final HostCommands host;
     private final ComposeManager compose;
@@ -42,20 +47,40 @@ public class DatabaseArchive {
 
     record Route(Map<String, Object> instance, SshCommandExecutor.LocalForward forward)
             implements AutoCloseable {
+        DatabaseInfo databaseInfo(Map<String, String> credentials) {
+            return databaseInfo(credentials, text(instance, "dbName", ""));
+        }
+
+        private DatabaseInfo databaseInfo(Map<String, String> credentials, String database) {
+            String host = text(instance, "dbHost", text(instance, "host", ""));
+            if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
+            String url = "jdbc:mariadb://" + host + ":" + text(instance, "dbPort", "3306") + "/" + database
+                    + "?connectTimeout=15000&socketTimeout=600000&sslMode=disable&allowPublicKeyRetrieval=true";
+            return new DatabaseInfo(url, credentials.getOrDefault("dbUser", text(instance, "dbUser", "dataease")),
+                    credentials.getOrDefault("dbPassword", ""));
+        }
+
         @Override public void close() { if (forward != null) forward.close(); }
     }
 
     Route route(Map<String, Object> instance, Map<String, String> credentials) throws SQLException {
-        if (!ComposeManager.isVendorEnterprise(instance)) return new Route(instance, null);
+        if (!ComposeManager.usesPrivateMysql(instance)) return new Route(instance, null);
         try {
             String destination = compose.privateMysqlAddress(instance, credentials);
-            var forward = host.forwardDatabase(instance, credentials, destination);
             Map<String, Object> local = new LinkedHashMap<>(instance);
+            if ("local".equals(instance.get("connection"))) {
+                local.put("dbHost", destination);
+                local.put("dbPort", 3306);
+                return new Route(local, null);
+            }
+            var forward = host.forwardDatabase(instance, credentials, destination);
             local.put("dbHost", "127.0.0.1");
             local.put("dbPort", forward.port());
             return new Route(local, forward);
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if ("local".equals(instance.get("connection")))
+                throw new SQLException("无法确认本机内置 MySQL 的容器归属、运行状态或独立网络地址。", failure);
             throw new SQLException("无法通过 SSH 访问受管的内置 MySQL，请核对容器状态与 SSH 转发权限。", failure);
         }
     }
@@ -68,7 +93,7 @@ public class DatabaseArchive {
         if (!name.matches("[A-Za-z0-9_.$-]+")) throw new IllegalArgumentException("数据库名称无效");
         Route route = route(i, c);
         try {
-            Connection connection = connectDirect(route.instance(), c, selectDatabase ? name : "");
+            Connection connection = MySqlJdbc.connect(route.databaseInfo(c, selectDatabase ? name : ""));
             if (route.forward() == null) return connection;
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                     new Class<?>[] {Connection.class}, (proxy, method, args) -> {
@@ -84,24 +109,6 @@ public class DatabaseArchive {
             route.close();
             throw failure;
         }
-    }
-
-    private static Connection connectDirect(Map<String, Object> i, Map<String, String> c, String name)
-            throws SQLException {
-        String dbHost = text(i, "dbHost", text(i, "host", ""));
-        if (dbHost.contains(":")) dbHost = "[" + dbHost + "]";
-        String url =
-                "jdbc:mysql://"
-                        + dbHost
-                        + ":"
-                        + text(i, "dbPort", "3306")
-                        + "/"
-                        + name
-                        + "?useUnicode=true&characterEncoding=UTF-8&connectTimeout=15000&socketTimeout=600000&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&tinyInt1isBit=false";
-        return DriverManager.getConnection(
-                url,
-                c.getOrDefault("dbUser", text(i, "dbUser", "dataease")),
-                c.getOrDefault("dbPassword", ""));
     }
 
     public record DatabaseState(String identity, boolean present) {}
@@ -133,13 +140,12 @@ public class DatabaseArchive {
             throws Exception {
         Files.createDirectories(root.resolve("tables"));
         List<Map<String, Object>> tables = new ArrayList<>();
-        List<String> views = new ArrayList<>(),
-                routines = new ArrayList<>(),
-                triggers = new ArrayList<>(),
-                events = new ArrayList<>();
+        List<String> views = new ArrayList<>();
+        List<MySqlSchema.Definition> routines = new ArrayList<>(), triggers = new ArrayList<>(), events = new ArrayList<>();
         String db = text(i, "dbName", "");
         try (Connection connection = connect(i, c)) {
             requireNoEnabledEvents(connection);
+            MySqlSchema.useUtc(connection);
             connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
             connection.setAutoCommit(false);
             List<String> names = new ArrayList<>(), viewNames = new ArrayList<>();
@@ -153,51 +159,37 @@ public class DatabaseArchive {
             for (String name : names) {
                 Map<String, Object> table = new LinkedHashMap<>();
                 table.put("name", name);
-                table.put("ddl", create(connection, "TABLE", name));
+                table.put("ddl", MySqlSchema.read(connection, "TABLE", db, name).sql());
                 String file = "tables/" + UUID.randomUUID() + ".jsonl";
                 table.put("file", file);
                 List<Map<String, Object>> columns = new ArrayList<>();
-                Set<String> generated = new HashSet<>();
-                try (PreparedStatement s =
-                        connection.prepareStatement(
-                                "SELECT COLUMN_NAME,GENERATION_EXPRESSION FROM"
-                                        + " INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=? AND"
-                                        + " TABLE_NAME=?")) {
-                    s.setString(1, db);
-                    s.setString(2, name);
-                    try (ResultSet rs = s.executeQuery()) {
-                        while (rs.next())
-                            if (rs.getString(2) != null && !rs.getString(2).isBlank())
-                                generated.add(rs.getString(1));
-                    }
-                }
+                // SELECT * skips invisible columns. Name all non-generated columns explicitly.
+                var fields = MySqlSchema.writableColumns(connection, db, name);
+                String projection = String.join(",", fields.stream().map(MySqlSchema.Column::selectExpression).toList());
                 long rows = 0;
                 try (Statement s =
                         connection.createStatement(
                                 ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                     s.setFetchSize(Integer.MIN_VALUE);
-                    try (ResultSet rs = s.executeQuery("SELECT * FROM " + identifier(name));
+                    try (ResultSet rs = s.executeQuery("SELECT " + projection + " FROM " + identifier(name));
                             BufferedWriter out =
                                     Files.newBufferedWriter(
                                             root.resolve(file), StandardCharsets.UTF_8)) {
                         ResultSetMetaData md = rs.getMetaData();
-                        List<Integer> selected = new ArrayList<>();
                         for (int n = 1; n <= md.getColumnCount(); n++) {
-                            if (generated.contains(md.getColumnName(n))) continue;
                             int type = md.getColumnType(n);
                             columns.add(
                                     Map.of(
                                             "name",
-                                            md.getColumnName(n),
+                                            fields.get(n - 1).name(),
                                             "type",
                                             type,
                                             "binary",
                                             isBinary(type)));
-                            selected.add(n);
                         }
                         while (rs.next()) {
                             List<Object> values = new ArrayList<>();
-                            for (int col : selected) {
+                            for (int col = 1; col <= md.getColumnCount(); col++) {
                                 int type = md.getColumnType(col);
                                 Object v = isBinary(type) ? rs.getBytes(col) : rs.getString(col);
                                 values.add(v);
@@ -213,7 +205,7 @@ public class DatabaseArchive {
                 tables.add(table);
                 log.accept("已导出数据表 " + name + "，" + rows + " 行");
             }
-            for (String name : viewNames) views.add(create(connection, "VIEW", name));
+            for (String name : viewNames) views.add(MySqlSchema.read(connection, "VIEW", db, name).sql());
             try (PreparedStatement s =
                     connection.prepareStatement(
                             "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM INFORMATION_SCHEMA.ROUTINES"
@@ -221,7 +213,7 @@ public class DatabaseArchive {
                 s.setString(1, db);
                 try (ResultSet rs = s.executeQuery()) {
                     while (rs.next())
-                        routines.add(create(connection, rs.getString(2), rs.getString(1)));
+                        routines.add(MySqlSchema.read(connection, rs.getString(2), db, rs.getString(1)));
                 }
             }
             try (PreparedStatement s =
@@ -230,7 +222,7 @@ public class DatabaseArchive {
                                     + " TRIGGER_SCHEMA=?")) {
                 s.setString(1, db);
                 try (ResultSet rs = s.executeQuery()) {
-                    while (rs.next()) triggers.add(create(connection, "TRIGGER", rs.getString(1)));
+                    while (rs.next()) triggers.add(MySqlSchema.read(connection, "TRIGGER", db, rs.getString(1)));
                 }
             }
             try (PreparedStatement s =
@@ -239,31 +231,82 @@ public class DatabaseArchive {
                                     + " EVENT_SCHEMA=?")) {
                 s.setString(1, db);
                 try (ResultSet rs = s.executeQuery()) {
-                    while (rs.next()) events.add(create(connection, "EVENT", rs.getString(1)));
+                    while (rs.next()) events.add(MySqlSchema.read(connection, "EVENT", db, rs.getString(1)));
                 }
             }
             connection.commit();
         }
         Map<String, Object> manifest = new LinkedHashMap<>();
         manifest.put("database", db);
+        manifest.put("timestampZone", "UTC");
         manifest.put("tables", tables);
         manifest.put("views", views);
-        manifest.put("routines", routines);
-        manifest.put("triggers", triggers);
-        manifest.put("events", events);
+        // Preserve the original lists of SQL strings for older readers.
+        Map<String, List<String>> modes = new LinkedHashMap<>();
+        Map.of("routines", routines, "triggers", triggers, "events", events).forEach((category, objects) -> {
+            manifest.put(category, objects.stream().map(MySqlSchema.Definition::sql).toList());
+            modes.put(category, objects.stream().map(MySqlSchema.Definition::sqlMode).toList());
+        });
+        manifest.put("sqlModes", modes);
         json.writeValue(root.resolve("database.json").toFile(), manifest);
+    }
+
+    // Check at preflight and again before any destructive DDL, including direct recovery.
+    Map<String, Object> readManifest(Path root) throws IOException {
+        Map<String, Object> manifest =
+                json.readValue(root.resolve("database.json").toFile(), new TypeReference<>() {});
+        if (manifest == null || !(manifest.get("database") instanceof String db) || db.isBlank()
+                || !(manifest.get("tables") instanceof List<?> tables) || !(manifest.get("views") instanceof List<?>))
+            throw new IOException("备份缺少数据库结构清单，未执行覆盖。");
+        if (manifest.containsKey("timestampZone") && !"UTC".equals(manifest.get("timestampZone")))
+            throw new IOException("备份的时间戳时区不受支持，未执行覆盖。");
+        for (String category : List.of("routines", "triggers", "events")) {
+            if (!(manifest.get(category) instanceof List<?> objects)
+                    || manifest.containsKey("sqlModes") && (!(manifest.get("sqlModes") instanceof Map<?, ?> modes)
+                            || !(modes.get(category) instanceof List<?> settings) || settings.size() != objects.size()))
+                throw new IOException("备份的数据库对象与 SQL 模式清单不完整，未执行覆盖。");
+        }
+        for (var value : tables) {
+            if (!(value instanceof Map<?, ?> table) || !(table.get("name") instanceof String name)
+                    || !(table.get("ddl") instanceof String ddl) || ddl.isBlank()
+                    || !(table.get("columns") instanceof List<?> columns) || columns.isEmpty()
+                    || !(table.get("rows") instanceof Number rows) || rows.longValue() < 0
+                    || !(table.get("file") instanceof String relative))
+                throw new IOException("备份中的数据表清单不完整，未执行覆盖。");
+            Path file = root.resolve(relative).normalize();
+            if (!file.startsWith(root) || !Files.isRegularFile(file))
+                throw new IOException("备份中缺少表 " + name + " 的数据文件，未执行覆盖。");
+            // Legacy SELECT * archives omit invisible columns. SHOW CREATE TABLE marks those
+            // columns with 80023, while invisible indexes use 80000. Generated values rebuild.
+            if (rows.longValue() == 0 || !ddl.contains("/*!80023 INVISIBLE */")) continue;
+            for (String line : ddl.split("\\R")) {
+                var field = COLUMN_NAME.matcher(line);
+                if (!field.find() || !line.contains("/*!80023 INVISIBLE */") || line.contains(" GENERATED ALWAYS AS ("))
+                    continue;
+                String quoted = field.group(1);
+                String quote = quoted.substring(0, 1);
+                String column = quoted.substring(1, quoted.length() - 1).replace(quote + quote, quote);
+                if (columns.stream().noneMatch(item -> item instanceof Map<?, ?> col && column.equals(col.get("name"))))
+                    throw new IOException("备份缺少表 " + name + " 中不可见列 " + column
+                            + " 的数据，未执行覆盖。请从源实例重新备份。");
+            }
+        }
+        return manifest;
     }
 
     @SuppressWarnings("unchecked")
     public void restoreDatabase(
             Map<String, Object> i, Map<String, String> c, Path root, Consumer<String> log)
             throws Exception {
-        Map<String, Object> manifest =
-                json.readValue(root.resolve("database.json").toFile(), new TypeReference<>() {});
+        Map<String, Object> manifest = readManifest(root);
         String original = String.valueOf(manifest.get("database")), target = text(i, "dbName", "");
+        var modes = (Map<String, List<String>>) manifest.getOrDefault("sqlModes", Map.of());
         try (Connection connection = connect(i, c);
                 Statement statement = connection.createStatement()) {
             requireNoEnabledEvents(connection);
+            // Older archives recorded wall times in the server's default session zone.
+            if ("UTC".equals(manifest.get("timestampZone"))) MySqlSchema.useUtc(connection);
+            MySqlSchema.preserveZeroIds(connection);
             statement.execute("SET FOREIGN_KEY_CHECKS=0");
             List<String> existingTables = new ArrayList<>(), existingViews = new ArrayList<>();
             try (ResultSet rs = statement.executeQuery("SHOW FULL TABLES")) {
@@ -303,19 +346,13 @@ public class DatabaseArchive {
             }
             for (Map<String, Object> table : (List<Map<String, Object>>) manifest.get("tables")) {
                 String name = String.valueOf(table.get("name"));
-                statement.execute(rebind(String.valueOf(table.get("ddl")), original, target));
+                MySqlSchema.create(connection, new MySqlSchema.Definition(String.valueOf(table.get("ddl")), null), original, target);
                 // Older Connector/J metadata reported TINYINT(1) as BIT. Its getBytes()
                 // output was numeric text, while a real BIT column contains packed bits.
                 // Consult the restored physical schema so old backups stay lossless too.
-                Set<String> tinyIntegers = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-                try (PreparedStatement query = connection.prepareStatement(
-                        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE()"
-                                + " AND TABLE_NAME=? AND DATA_TYPE='tinyint'")) {
-                    query.setString(1, name);
-                    try (ResultSet fields = query.executeQuery()) {
-                        while (fields.next()) tinyIntegers.add(fields.getString(1));
-                    }
-                }
+                Map<String, String> types = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                for (var field : MySqlSchema.writableColumns(connection, target, name))
+                    types.put(field.name(), field.type());
                 List<Map<String, Object>> columns =
                         (List<Map<String, Object>>) table.get("columns");
                 String names =
@@ -326,7 +363,6 @@ public class DatabaseArchive {
                                         .toList());
                 String placeholders = String.join(",", Collections.nCopies(columns.size(), "?"));
                 Path file = root.resolve(String.valueOf(table.get("file"))).normalize();
-                if (!file.startsWith(root)) throw new IllegalArgumentException("备份数据路径无效");
                 long rows = 0;
                 try (PreparedStatement insert =
                                 connection.prepareStatement(
@@ -345,18 +381,22 @@ public class DatabaseArchive {
                         for (int n = 0; n < values.size(); n++) {
                             Object v = values.get(n);
                             int type = ((Number) columns.get(n).get("type")).intValue();
+                            String physicalType = types.get(String.valueOf(columns.get(n).get("name")));
                             if (v == null) insert.setNull(n + 1, type);
-                            else if (Boolean.TRUE.equals(columns.get(n).get("binary"))) {
+                            else if ("year".equals(physicalType)) {
+                                // Older archives stored a YEAR as YYYY-01-01 through Connector/J.
+                                String year = String.valueOf(v);
+                                if (type == Types.DATE && year.matches("[0-9]{4}-01-01")) year = year.substring(0, 4);
+                                insert.setInt(n + 1, Integer.parseInt(year));
+                            } else if (Boolean.TRUE.equals(columns.get(n).get("binary"))) {
                                 byte[] bytes = Base64.getDecoder().decode(String.valueOf(v));
-                                if (type == Types.BIT && tinyIntegers.contains(
-                                        String.valueOf(columns.get(n).get("name")))) {
+                                if (type == Types.BIT && "tinyint".equals(physicalType)) {
                                     String number = new String(bytes, StandardCharsets.US_ASCII);
                                     if (!number.matches("-?[0-9]{1,3}"))
                                         throw new IOException("旧备份TINYINT字段编码无法识别");
                                     insert.setString(n + 1, number);
                                 } else insert.setBytes(n + 1, bytes);
-                            }
-                            else insert.setString(n + 1, String.valueOf(v));
+                            } else insert.setString(n + 1, String.valueOf(v));
                         }
                         insert.addBatch();
                         if (++rows % 500 == 0) insert.executeBatch();
@@ -367,31 +407,20 @@ public class DatabaseArchive {
                     throw new IOException("数据表恢复行数不一致：" + name);
                 log.accept("已恢复数据表 " + name + "，" + rows + " 行");
             }
-            for (String category : List.of("routines", "triggers", "events"))
-                for (String ddl : (List<String>) manifest.get(category)) {
-                    String rebound = rebind(ddl, original, target);
+            for (String category : List.of("routines", "triggers", "events")) {
+                List<String> definitions = (List<String>) manifest.get(category);
+                List<String> sqlModes = modes.get(category);
+                for (int index = 0; index < definitions.size(); index++) {
+                    String ddl = definitions.get(index);
                     if (category.equals("events"))
-                        rebound =
-                                rebound.replaceFirst(
-                                        "(?is)\\bENABLE\\s+(?=(?:COMMENT\\s+'(?:''|[^'])*'\\s+)?DO\\b)",
-                                        "DISABLE ");
-                    statement.execute(rebound);
+                        ddl = ddl.replaceFirst(
+                                "(?is)\\bENABLE\\s+(?=(?:COMMENT\\s+'(?:''|[^'])*'\\s+)?DO\\b)",
+                                "DISABLE ");
+                    String mode = sqlModes == null ? null : sqlModes.get(index);
+                    MySqlSchema.create(connection, new MySqlSchema.Definition(ddl, mode), original, target);
                 }
-            List<String> pending = new ArrayList<>((List<String>) manifest.get("views"));
-            while (!pending.isEmpty()) {
-                int count = pending.size();
-                SQLException failure = null;
-                for (Iterator<String> it = pending.iterator(); it.hasNext(); ) {
-                    String ddl = it.next();
-                    try {
-                        statement.execute(rebind(ddl, original, target));
-                        it.remove();
-                    } catch (SQLException e) {
-                        failure = e;
-                    }
-                }
-                if (pending.size() == count) throw failure;
             }
+            MySqlSchema.createViews(connection, (List<String>) manifest.get("views"), original, target);
             statement.execute("SET FOREIGN_KEY_CHECKS=1");
         }
     }
@@ -413,23 +442,6 @@ public class DatabaseArchive {
         }
     }
 
-    private static String create(Connection c, String type, String name) throws SQLException {
-        try (Statement s = c.createStatement();
-                ResultSet rs = s.executeQuery("SHOW CREATE " + type + " " + identifier(name))) {
-            if (!rs.next()) throw new SQLException("无法读取对象定义");
-            ResultSetMetaData md = rs.getMetaData();
-            for (int n = 1; n <= md.getColumnCount(); n++) {
-                String label = md.getColumnLabel(n).toLowerCase(Locale.ROOT);
-                if (label.startsWith("create ") || label.equals("sql original statement")) {
-                    String ddl = rs.getString(n);
-                    if (ddl == null || ddl.isBlank()) throw new SQLException("缺少读取存储对象定义的权限");
-                    return ddl;
-                }
-            }
-            return rs.getString(2);
-        }
-    }
-
     private static boolean isBinary(int type) {
         return type == Types.BINARY
                 || type == Types.VARBINARY
@@ -440,9 +452,5 @@ public class DatabaseArchive {
 
     public static String identifier(String value) {
         return "`" + value.replace("`", "``") + "`";
-    }
-
-    private static String rebind(String sql, String original, String target) {
-        return sql.replace(identifier(original) + ".", identifier(target) + ".");
     }
 }

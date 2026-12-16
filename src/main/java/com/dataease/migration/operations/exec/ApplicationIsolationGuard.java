@@ -283,8 +283,10 @@ public final class ApplicationIsolationGuard
             return digest(List.of(name, key(key), definition(scheduler, key)));
         }
         synchronized Map<String, Object> inventory() throws Exception {
-            if (schedulers.size() != 1 || context.getBean(ApplicationAvailability.class).getReadinessState() != ReadinessState.ACCEPTING_TRAFFIC)
-                throw new IllegalStateException("应用尚未就绪或包含不支持的多个调度器");
+            if (context.getBean(ApplicationAvailability.class).getReadinessState() != ReadinessState.ACCEPTING_TRAFFIC)
+                throw new IllegalStateException("应用尚未就绪");
+            if (schedulers.isEmpty()) throw new IllegalStateException("未发现调度器");
+            if (schedulers.size() != 1) throw new IllegalStateException("存在多个调度器");
             Class<?> repo = Class.forName("org.quartz.impl.SchedulerRepository", false, context.getClassLoader());
             Collection<?> actual = (Collection<?>) repo.getMethod("lookupAll").invoke(repo.getMethod("getInstance").invoke(null));
             // Spring may intentionally unbind its SchedulerFactoryBean scheduler from this
