@@ -100,6 +100,12 @@
   color: inherit;
   font-size: 18px;
 }
+.live-error-bar .notice {
+  margin: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+}
 .operation-footer {
   display: flex;
   flex-wrap: wrap;
@@ -219,6 +225,46 @@
 .task-dialog .task-context > :last-child {
   margin-bottom: 0;
 }
+.migration-issue {
+  border: 1px solid #f7d3ce;
+  border-radius: 6px;
+  background: #fff9f8;
+  padding: 9px 12px;
+  font-size: var(--text-support-size);
+  line-height: 1.6;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.migration-issue-head {
+  display: flex;
+  gap: 2px 12px;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  color: #ac2424;
+}
+.migration-issue-head .link {
+  white-space: nowrap;
+  font-size: inherit;
+}
+.migration-issue-reason,
+.migration-issue b {
+  color: #222b3a;
+}
+.migration-issue b {
+  margin-right: 10px;
+}
+@media (max-width: 660px) {
+  .migration-issue {
+    padding: 7px 9px;
+    line-height: 1.5;
+  }
+  /* The selected log already contains the code and the complete observation. */
+  .migration-issue-head strong span,
+  .migration-observation {
+    display: none;
+  }
+}
 .task-dialog .task-context > .lc-acceptance {
   margin-top: 6px;
   padding-top: 8px;
@@ -245,7 +291,12 @@
   padding: 4px 10px;
   border-bottom: 1px solid #e1e6ee;
 }
-.task-pane-head > .button {
+.task-pane-head .button-row {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.task-pane-head .button {
   min-height: 25px;
   height: 25px;
 }
@@ -727,6 +778,13 @@ button.task-stage-row:focus-visible {
 .table-actions button:disabled {
   color: #b5bcc8;
   cursor: not-allowed;
+}
+.instance-remove:not(:disabled) {
+  color: #a32436;
+}
+.operation-footer .instance-remove:not(:disabled):hover {
+  border-color: #e3a7b2;
+  background: #fff5f6;
 }
 .lc-acceptance h3 {
   font-size: 14px;

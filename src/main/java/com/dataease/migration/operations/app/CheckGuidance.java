@@ -11,11 +11,11 @@ final class CheckGuidance {
         String title = String.valueOf(row.get("title"));
         String[] guidance =
                 switch (title) {
-                    case "源环境连接", "源环境识别" ->
+                    case "源环境连接", "源环境识别", "源环境安装文件" ->
                             new String[] {
                                 "connection", "source", "维护源端连接", "核对源实例的服务器、安装目录及数据库认证，再重新检查。"
                             };
-                    case "目标连接", "目标环境识别", "元数据库连接" ->
+                    case "目标连接", "目标环境识别", "目标环境安装文件", "元数据库连接" ->
                             new String[] {
                                 "connection",
                                 "target",
@@ -36,7 +36,7 @@ final class CheckGuidance {
                                 "检查目标环境组成",
                                 "核对目标数据库、引擎及部署。覆盖目标前需有平台可自动还原的整体保护备份。"
                             };
-                    case "离线介质兼容性", "隔离启动执行约束" ->
+                    case "离线包入库状态", "离线介质兼容性", "隔离启动执行约束" ->
                             new String[] {
                                 "media",
                                 "",
@@ -52,7 +52,7 @@ final class CheckGuidance {
                             new String[] {
                                 "target",
                                 "",
-                                "重新选择目标",
+                                "核对操作目标",
                                 "核对目标类型、版本及独立数据库。恢复演练不能覆盖备份来源实例，迁移也不能覆盖源端自身。"
                             };
                     case "目标身份", "新目标运行环境", "目标主机身份" ->

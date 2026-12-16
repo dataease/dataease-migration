@@ -3,9 +3,12 @@
 !pom.xml
 !docker/
 !docker/maven-settings.xml
+!docker/host-agent.go
+!docker/setup-code
 !src/
 !src/**
 !frontend/
+frontend/*
 !frontend/package.json
 !frontend/package-lock.json
 !frontend/vite.config.js

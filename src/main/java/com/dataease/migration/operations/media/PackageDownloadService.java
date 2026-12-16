@@ -25,7 +25,9 @@ import java.util.regex.*;
 @Service
 public final class PackageDownloadService {
     private static final long LIMIT = 20L * 1024 * 1024 * 1024, CHECKPOINT = 4L * 1024 * 1024;
-    private static final Set<String> ACTIVE = Set.of("queued","checking","downloading","pausing","cancelling","verifying");
+    private static final int MAX_ACTIVE = 10;
+    private static final Set<String> STOPPABLE = Set.of("queued","checking","downloading","waiting_verification");
+    private static final Set<String> ACTIVE = Set.of("queued","checking","downloading","pausing","cancelling","waiting_verification","verifying");
     private final OperationsStore store;
     private final CredentialVault vault;
     private final OperationsService operations;
@@ -35,7 +37,9 @@ public final class PackageDownloadService {
     private final ObjectMapper json;
     private final Path root;
     private final Map<String, Transfer> live = new ConcurrentHashMap<>();
-    private final ThreadPoolExecutor jobs = new ThreadPoolExecutor(2,2,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(8));
+    // Keep the original ten-task bound across both queues, including completed files awaiting import.
+    private final ThreadPoolExecutor downloads = new ThreadPoolExecutor(2,2,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(MAX_ACTIVE));
+    private final ThreadPoolExecutor verifications = new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(MAX_ACTIVE));
     private volatile boolean closing;
 
     public PackageDownloadService(OperationsStore store, CredentialVault vault, OperationsService operations,
@@ -74,6 +78,7 @@ public final class PackageDownloadService {
                 throw conflict("该地址已有其他配置的下载任务，请先处理原任务");
             return publicView(record);
         }
+        requireCapacity();
         String ref=vault.put(Map.of("url",url));
         Map<String,Object> record=new LinkedHashMap<>(); String id=UUID.randomUUID().toString();
         record.putAll(Map.of("id",id,"kind",kind,"fileName",name,"sourceHost",uri.getHost(),"sourceLabel",label.isEmpty()?uri.getHost():label,
@@ -94,11 +99,11 @@ public final class PackageDownloadService {
                 discardReservation(record); clearParts(id); record.put("state","cancelled"); record.put("status","已取消"); record.put("receivedBytes",0); record.put("downloadComplete",false); save(record);
             } else {
                 synchronized (t) {
-                    if (!Set.of("queued","checking","downloading").contains(str(store.get("downloads",id),"state")))
+                    if (!STOPPABLE.contains(str(store.get("downloads",id),"state")))
                         throw conflict("下载正在结束或校验入库，请等待状态更新后处理");
                     t.stop.set(action); change(id,Map.of("state",action.equals("pause")?"pausing":"cancelling","status",action.equals("pause")?"暂停中":"取消中"));
                     t.requests.forEach(HttpGet::cancel);
-                    if (jobs.remove(t.work)) {
+                    if (downloads.remove(t.download) || verifications.remove(t.verify)) {
                         try { finishStopped(t); }
                         finally { live.remove(id,t); }
                     }
@@ -108,6 +113,7 @@ public final class PackageDownloadService {
             if (closing || live.containsKey(id) || ACTIVE.contains(state)) throw conflict("上一轮下载尚未结束，请等待状态更新");
             if (action.equals("resume") && !Set.of("paused","failed").contains(state)) throw conflict("此记录不需要继续下载");
             if (action.equals("resume") && Boolean.TRUE.equals(record.get("restartRequired"))) throw conflict("原文件或断点已变化，请重新下载");
+            requireCapacity();
             String url=str(input,"url").strip();
             if (!url.isBlank()) {
                 if (action.equals("resume") && Boolean.TRUE.equals(record.get("downloadComplete")))
@@ -136,23 +142,43 @@ public final class PackageDownloadService {
         if (live.containsKey(id) || ACTIVE.contains(str(r,"state"))) throw conflict("请先取消下载，等待执行结束后再移除记录");
         discardReservation(r); ArchiveSupport.deleteTree(directory(id)); vault.delete(str(r,"credentialRef")); store.remove("downloads",id);
     }
+    // Call under the service lock, before allocating credentials or clearing old checkpoints.
+    private void requireCapacity() {
+        if (live.size() >= MAX_ACTIVE) throw conflict("下载队列已满，请稍后重试");
+    }
     private void enqueue(Map<String,Object> r) {
         String id=str(r,"id"); Transfer t=new Transfer(id);
         if (live.putIfAbsent(id,t)!=null) throw conflict("该下载仍在执行");
-        r.put("state","queued"); r.put("status","排队中"); r.put("error",""); r.put("restartRequired",false); save(r);
-        try { jobs.execute(t.work); }
-        catch (RejectedExecutionException busy) { live.remove(id); change(id,Map.of("state","paused","status","已暂停","error","下载队列已满，请稍后继续")); throw conflict("下载队列已满，请稍后重试"); }
-    }
-    private void run(Transfer t) {
-        String id=t.id;
+        boolean complete=Boolean.TRUE.equals(r.get("downloadComplete"));
         try {
-            checkStop(t); var r=store.get("downloads",id); OperationsFiles.createPrivateDirectory(directory(id));
-            boolean complete=Boolean.TRUE.equals(r.get("downloadComplete"));
-            Metadata meta=null;
-            if (!complete) {
+            r.put("state",complete ? "waiting_verification" : "queued");
+            r.put("status",complete ? "等待校验" : "排队中");
+            r.put("error",""); r.put("restartRequired",false); r.put("speedBytesPerSecond",0);
+            save(r);
+            if (complete) verifications.execute(t.verify);
+            else downloads.execute(t.download);
+        } catch (RuntimeException failure) {
+            live.remove(id,t);
+            if (!(failure instanceof RejectedExecutionException)) throw failure;
+            change(id,Map.of("state","paused","status","已暂停","error","下载队列暂不可用，请稍后继续"));
+            throw conflict("下载队列暂不可用，请稍后重试");
+        }
+    }
+    private void run(Transfer t, boolean verify) {
+        String id=t.id;
+        boolean handedOff=false;
+        try {
+            checkStop(t);
+            var r=store.get("downloads",id);
+            if (verify) {
+                transition(t,"verifying","校验入库");
+                if (t.positions==null) load(t,r,true);
+                verifyAndImport(t,r);
+            } else {
+                OperationsFiles.createPrivateDirectory(directory(id));
                 transition(t,"checking","检查下载源");
                 String url=vault.get(str(r,"credentialRef")).get("url");
-                meta=inspect(url,str(r,"kind"),str(r,"fileName"),!str(r,"expectedSha256").isBlank(),t);
+                Metadata meta=inspect(url,str(r,"kind"),str(r,"fileName"),!str(r,"expectedSha256").isBlank(),t);
                 String previous=str(r,"sourceIdentity");
                 boolean partial=number(r,"receivedBytes")>0 || Files.exists(directory(id).resolve("checkpoint.json"));
                 if (partial && Boolean.TRUE.equals(r.get("resumable")) && !previous.equals(meta.identity()))
@@ -172,20 +198,15 @@ public final class PackageDownloadService {
                 checkStop(t);
                 if (meta.total()>=0 && t.received()!=meta.total()) throw new Failure("下载字节数与源文件大小不一致，请重新下载",true);
                 if (t.received()==0) throw new Failure("下载文件为空，请核对下载地址",true);
-                change(id,Map.of("totalBytes",t.received(),"receivedBytes",t.received(),"downloadComplete",true));
-            } else load(t,r,true);
-            synchronized (t) { checkStop(t); change(id,Map.of("state","verifying","status","校验入库","speedBytesPerSecond",0)); }
-            r=store.get("downloads",id);
-            MessageDigest digest=MessageDigest.getInstance("SHA-256");
-            try (InputStream input=parts(t)) { byte[] buffer=new byte[65536]; int n; while((n=input.read(buffer))!=-1) digest.update(buffer,0,n); }
-            String sha=HexFormat.of().formatHex(digest.digest());
-            if (!str(r,"expectedSha256").isEmpty() && !str(r,"expectedSha256").equals(sha)) throw new Failure("文件SHA-256与提供的摘要不一致，请核对后重新下载",true);
-            Map<String,Object> imported;
-            try (InputStream input=parts(t)) { imported=operations.addDownloadedPackage(input,str(r,"kind"),str(r,"fileName"),str(r,"reservedMediaId"),sha); }
-            change(id,Map.of("state","completed","status","已入库","sha256",sha,"mediaId",imported.get("id"),"mediaStatus",imported.get("status"),
-                    "mediaName",Objects.toString(imported.get("name"),imported.get("fileName").toString()),"endedAt",now(),"error",""));
-            try { ArchiveSupport.deleteTree(directory(id)); }
-            catch (IOException cleanup) { change(id,Map.of("cleanupPending",true)); }
+                // Publish the completed file and transfer ownership under the same lock as pause/cancel.
+                synchronized (t) {
+                    checkStop(t);
+                    change(id,Map.of("totalBytes",t.received(),"receivedBytes",t.received(),"downloadComplete",true,
+                            "state","waiting_verification","status","等待校验","speedBytesPerSecond",0));
+                    verifications.execute(t.verify);
+                    handedOff=true;
+                }
+            }
         } catch (Exception failure) {
             String stop=t.stop.get();
             if (!stop.isEmpty()) finishStopped(t);
@@ -198,7 +219,22 @@ public final class PackageDownloadService {
                 change(id,Map.of("state","failed","status","失败","error",message,"receivedBytes",actualReceived(t),"speedBytesPerSecond",0,
                         "restartRequired",failure instanceof Failure own && own.restart));
             }
-        } finally { t.requests.forEach(HttpGet::cancel); live.remove(id,t); }
+        } finally {
+            t.requests.forEach(HttpGet::cancel);
+            if (!handedOff) live.remove(id,t);
+        }
+    }
+    private void verifyAndImport(Transfer t, Map<String,Object> r) throws Exception {
+        MessageDigest digest=MessageDigest.getInstance("SHA-256");
+        try (InputStream input=parts(t)) { byte[] buffer=new byte[65536]; int n; while((n=input.read(buffer))!=-1) digest.update(buffer,0,n); }
+        String sha=HexFormat.of().formatHex(digest.digest());
+        if (!str(r,"expectedSha256").isEmpty() && !str(r,"expectedSha256").equals(sha)) throw new Failure("文件SHA-256与提供的摘要不一致，请核对后重新下载",true);
+        Map<String,Object> imported;
+        try (InputStream input=parts(t)) { imported=operations.addDownloadedPackage(input,str(r,"kind"),str(r,"fileName"),str(r,"reservedMediaId"),sha); }
+        change(t.id,Map.of("state","completed","status","已入库","sha256",sha,"mediaId",imported.get("id"),"mediaStatus",imported.get("status"),
+                "mediaName",Objects.toString(imported.get("name"),imported.get("fileName").toString()),"endedAt",now(),"error",""));
+        try { ArchiveSupport.deleteTree(directory(t.id)); }
+        catch (IOException cleanup) { change(t.id,Map.of("cleanupPending",true)); }
     }
     private void finishStopped(Transfer t) {
         if (t.stop.get().equals("cancel")) {
@@ -335,13 +371,26 @@ public final class PackageDownloadService {
         }
     }
     @PreDestroy public void close() {
-        closing=true;
-        for(Transfer t:live.values()) synchronized(t) {
-            if(!str(store.get("downloads",t.id),"state").equals("verifying")) { t.stop.set("pause");t.requests.forEach(HttpGet::cancel); }
+        synchronized (this) {
+            closing=true;
+            for(Transfer t:live.values()) synchronized(t) {
+                if (STOPPABLE.contains(str(store.get("downloads",t.id),"state"))) {
+                    t.stop.compareAndSet("","pause");
+                    t.requests.forEach(HttpGet::cancel);
+                }
+            }
+            downloads.shutdown();
+            verifications.shutdown();
         }
-        jobs.shutdown();
-        try { if(!jobs.awaitTermination(30,TimeUnit.SECONDS)) properties.retainLockUntilProcessExit(); }
-        catch(InterruptedException e) { properties.retainLockUntilProcessExit();Thread.currentThread().interrupt(); }
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
+        try {
+            if (!downloads.awaitTermination(30,TimeUnit.SECONDS)
+                    || !verifications.awaitTermination(deadline-System.nanoTime(),TimeUnit.NANOSECONDS))
+                properties.retainLockUntilProcessExit();
+        } catch(InterruptedException e) {
+            properties.retainLockUntilProcessExit();
+            Thread.currentThread().interrupt();
+        }
     }
     private Path directory(String id) { if(!id.matches("[a-f0-9-]{36}")) throw bad("下载标识无效");return root.resolve(id); }
     private Path part(String id,int index) { return directory(id).resolve("part-"+index); }
@@ -397,7 +446,8 @@ public final class PackageDownloadService {
     private static final class Failure extends Exception { final boolean restart;Failure(String message,boolean restart){super(message);this.restart=restart;} }
     private final class Transfer {
         final String id;final AtomicReference<String> stop=new AtomicReference<>("");final AtomicBoolean aborted=new AtomicBoolean();final Set<HttpGet> requests=ConcurrentHashMap.newKeySet();
-        final Runnable work=()->run(this);
+        final Runnable download=()->run(this,false);
+        final Runnable verify=()->run(this,true);
         final AtomicLong storedBytes=new AtomicLong();AtomicLongArray positions;long lastTime=System.nanoTime(),lastReceived;
         final Map<String,Map<String,Object>> checkpoints=new LinkedHashMap<>();
         Transfer(String id){this.id=id;}

@@ -40,6 +40,9 @@ final class UpgradeCapacity {
             Map<String, String> credentials, long bytes) throws Exception {
         if (bytes == 0) return List.of();
         String root = HostCommands.path(host.capture(instance, credentials, "docker info --format '{{.DockerRootDir}}'"));
+        // The control volume is hosted on the Docker data filesystem.
+        if (HostCommands.managedLocal(instance))
+            return List.of(new Demand("/run/dataease-host", "本机 Docker 镜像盘", bytes));
         var primary = new Demand(root, "目标 Docker 镜像盘", bytes);
         String driver = host.capture(instance, credentials, "docker info --format '{{.Driver}}'").strip();
         if ("overlayfs".equals(driver)) {

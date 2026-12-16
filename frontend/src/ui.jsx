@@ -222,6 +222,7 @@ export function Select({
   value,
   defaultValue,
   onChange,
+  pickerLabel,
   disabled = false,
   className = "",
   id,
@@ -243,6 +244,7 @@ export function Select({
   const current = String(value ?? internal),
     selected = options.find((o) => o.value === current),
     button = useRef(null),
+    group = useRef(null),
     popup = useRef(null),
     uid = useId();
   const choose = (o) => {
@@ -268,7 +270,7 @@ export function Select({
   useLayoutEffect(() => {
     if (!open) return;
     const update = () => {
-      const trigger = button.current;
+      const trigger = group.current || button.current;
       if (!trigger) return;
       const r = trigger.getBoundingClientRect();
       const gutter = 8;
@@ -289,7 +291,7 @@ export function Select({
     update();
     const outside = (e) => {
       if (
-        !button.current?.contains(e.target) &&
+        !(group.current || button.current)?.contains(e.target) &&
         !popup.current?.contains(e.target)
       )
         setOpen(false);
@@ -304,6 +306,8 @@ export function Select({
     };
   }, [open]);
   const key = (e) => {
+    if (pickerLabel && (e.nativeEvent.isComposing || ["Home", "End", " "].includes(e.key)
+        || (e.key === "Enter" && !open))) return;
     if (e.key === "Escape" && open) {
       e.preventDefault();
       e.stopPropagation();
@@ -330,33 +334,54 @@ export function Select({
       setOpen(false);
     }
   };
+  const trigger = {
+    ...props, id, ref: button, disabled, role: "combobox",
+    "aria-expanded": open,
+    "aria-controls": open ? uid : undefined,
+    "aria-haspopup": "listbox",
+    "aria-activedescendant": open ? `${uid}-${focus}` : undefined,
+    onClick: () => (open ? setOpen(false) : show()),
+    onKeyDown: key,
+  };
+  const arrow = (
+    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="m3 4.5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
   return (
     <>
-      <button
-        {...props}
-        id={id}
-        type="button"
-        ref={button}
-        disabled={disabled}
-        className={`custom-select ${open ? "is-open" : ""} ${className}`}
-        role="combobox"
-        aria-expanded={open}
-        aria-controls={open ? uid : undefined}
-        aria-haspopup="listbox"
-        aria-activedescendant={open ? `${uid}-${focus}` : undefined}
-        onClick={() => (open ? setOpen(false) : show())}
-        onKeyDown={key}
-      >
-        <span>{selected?.label ?? "请选择"}</span>
-        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-          <path
-            d="m3 4.5 3 3 3-3"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
+      {pickerLabel ? (
+        <span ref={group} className={`editable-select ${className}`}>
+          <input
+            {...trigger}
+            type="text"
+            aria-autocomplete="none"
+            onClick={() => setOpen(false)}
+            autoComplete="off"
+            spellCheck={false}
+            value={current}
+            onChange={(event) => {
+              setOpen(false);
+              setInternal(event.target.value);
+              onChange?.(event);
+            }}
           />
-        </svg>
-      </button>
+          <button type="button" className="button" disabled={disabled}
+            aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? uid : undefined}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              button.current?.focus();
+              trigger.onClick();
+            }}>
+            {pickerLabel}{arrow}
+          </button>
+        </span>
+      ) : (
+        <button {...trigger} type="button" className={`custom-select ${open ? "is-open" : ""} ${className}`}>
+          <span>{selected?.label ?? "请选择"}</span>
+          {arrow}
+        </button>
+      )}
       {open &&
         createPortal(
           <div

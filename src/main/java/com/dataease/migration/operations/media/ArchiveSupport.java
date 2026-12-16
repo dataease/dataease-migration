@@ -3,6 +3,7 @@ package com.dataease.migration.operations.media;
 import java.io.*;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -172,6 +173,14 @@ public final class ArchiveSupport {
     }
 
     public static void extract(Path archive, Path directory) throws Exception {
+        extract(archive, directory, false);
+    }
+
+    public static void extractResources(Path archive, Path directory) throws Exception {
+        extract(archive, directory, true);
+    }
+
+    private static void extract(Path archive, Path directory, boolean backupResources) throws Exception {
         Path root = directory.toAbsolutePath().normalize();
         Files.createDirectories(root);
         if (Files.isSymbolicLink(root)) throw new IOException("解包目录不能是符号链接");
@@ -182,7 +191,7 @@ public final class ArchiveSupport {
             if (first == 'P' && second == 'K') unzip(input, root, zipEntries(archive));
             else if (first == 0x1f && second == 0x8b) {
                 try (GZIPInputStream gzip = new GZIPInputStream(input)) {
-                    untar(gzip, root);
+                    untar(gzip, root, backupResources);
                 }
             } else throw new IOException("仅支持完整的 ZIP / JAR 或 TAR.GZ 归档");
         }
@@ -273,7 +282,7 @@ public final class ArchiveSupport {
         if (!actual.equals(declared)) throw new IOException("ZIP 文件不完整");
     }
 
-    private static void untar(InputStream input, Path root) throws Exception {
+    private static void untar(InputStream input, Path root, boolean backupResources) throws Exception {
         byte[] header = new byte[512];
         long total = 0;
         int count = 0;
@@ -315,6 +324,17 @@ public final class ArchiveSupport {
             Map<String, String> extended = new HashMap<>(global);
             extended.putAll(next);
             name = extended.getOrDefault("path", longName == null ? name : longName);
+            boolean sparse = extended.keySet().stream().anyMatch(key -> key.startsWith("GNU.sparse."));
+            long logicalSize = 0;
+            if (sparse) {
+                if (!backupResources || (type != '0' && type != 0)
+                        || !"1".equals(next.get("GNU.sparse.major")) || !"0".equals(next.get("GNU.sparse.minor"))
+                        || !next.containsKey("GNU.sparse.name"))
+                    throw new IOException("不支持此归档的稀疏文件格式，请使用普通文件重新打包。");
+                // PAX 1.0 stores a synthetic GNUSparseFile.* path in the normal header.
+                name = next.get("GNU.sparse.name");
+                logicalSize = sparseNumber(next.get("GNU.sparse.realsize"));
+            }
             if (extended.containsKey("size")) {
                 try {
                     length = Long.parseLong(extended.get("size"));
@@ -335,18 +355,74 @@ public final class ArchiveSupport {
                 if (length != 0) throw new IOException("TAR 目录条目大小无效");
                 Files.createDirectories(target);
             } else if (type == '0' || type == 0) {
-                total += length + padding(length);
+                total += Math.max(logicalSize, length) + padding(length);
                 if (total > MAX_BYTES) throw new IOException("归档解包体积超过 50GB 上限");
                 Files.createDirectories(target.getParent());
-                try (OutputStream output =
-                        Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
-                    copy(input, output, length);
+                if (sparse) extractSparse(input, target, length, logicalSize);
+                else {
+                    try (OutputStream output = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                        copy(input, output, length);
+                    }
                 }
                 if ((number(header, 100, 8) & 0111) != 0
                         && !target.toFile().setExecutable(true, true))
                     throw new IOException("无法设置离线入口执行权限");
             } else throw new IOException("归档含链接、设备或不支持的条目，已拒绝解包");
             skip(input, padding(length));
+        }
+    }
+
+    private static long sparseNumber(String value) throws IOException {
+        if (value == null || !value.matches("[0-9]{1,11}"))
+            throw new IOException("稀疏文件索引无效");
+        long number = Long.parseLong(value);
+        if (number > MAX_BYTES) throw new IOException("稀疏文件大小超过上限");
+        return number;
+    }
+
+    // bsdtar can emit sparse PAX 1.0 for etcd snapshots without an explicit sparse option.
+    // The first blocks hold newline-delimited offsets and lengths, padded to 512 bytes.
+    private static void extractSparse(InputStream input, Path target, long packed, long size) throws IOException {
+        var line = new StringBuilder();
+        long[] entries = null;
+        int index = 0;
+        for (int blocks = 0; entries == null || index < entries.length; blocks++) {
+            if (blocks >= 2048 || packed < 512) throw new IOException("稀疏文件索引过大或不完整");
+            byte[] block = input.readNBytes(512);
+            if (block.length != 512) throw new EOFException("稀疏文件索引不完整");
+            packed -= 512;
+            for (byte b : block) {
+                if (entries != null && index == entries.length) {
+                    if (b != 0) throw new IOException("稀疏文件索引填充无效");
+                } else if (b == '\n') {
+                    long value = sparseNumber(line.toString());
+                    line.setLength(0);
+                    if (entries == null) {
+                        if (value > MAX_ENTRIES) throw new IOException("稀疏文件分段过多");
+                        entries = new long[2 * (int) value];
+                    } else entries[index++] = value;
+                } else if (b >= '0' && b <= '9' && line.length() < 11) line.append((char) b);
+                else throw new IOException("稀疏文件索引无效");
+            }
+        }
+        try (var channel = Files.newByteChannel(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            var output = Channels.newOutputStream(channel);
+            var buffer = new byte[65536];
+            long end = 0;
+            for (int i = 0; i < entries.length; i += 2) {
+                long offset = entries[i], length = entries[i + 1];
+                if (offset < end || offset + length > size || length > packed)
+                    throw new IOException("稀疏文件分段重叠或超出范围");
+                channel.position(offset);
+                copy(input, output, length, buffer);
+                packed -= length;
+                end = offset + length;
+            }
+            if (packed != 0) throw new IOException("稀疏文件数据长度与索引不一致");
+            if (channel.size() < size) {
+                channel.position(size - 1);
+                output.write(0);
+            }
         }
     }
 
@@ -431,7 +507,11 @@ public final class ArchiveSupport {
 
     private static void copy(InputStream input, OutputStream output, long length)
             throws IOException {
-        byte[] buffer = new byte[65536];
+        copy(input, output, length, new byte[65536]);
+    }
+
+    private static void copy(InputStream input, OutputStream output, long length, byte[] buffer)
+            throws IOException {
         while (length > 0) {
             int count = input.read(buffer, 0, (int) Math.min(length, buffer.length));
             if (count < 0) throw new EOFException("归档不完整");

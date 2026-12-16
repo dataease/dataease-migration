@@ -1,4 +1,4 @@
-import React, { useId, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { createContext, useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon, Button, Select, useDialogFocus } from "./ui";
 import { readPrivateKey } from "./api";
 import TaskStageList from "./TaskStageList";
@@ -8,7 +8,7 @@ export const tone = (value) =>
     ? "red"
     : ["待验收", "关注", "待校验", "状态待确认", "warning"].includes(value)
       ? "amber"
-      : ["执行中", "排队中", "终止中", "核查中", "running"].includes(value)
+      : ["执行中", "排队中", "待安装", "安装中", "终止中", "核查中", "running"].includes(value)
         ? "blue"
         : ["已停止", "未安装", "未知", "未检查", "待检查", "interrupted"].includes(value)
           ? "gray"
@@ -63,6 +63,7 @@ export function Elapsed({ since, label = "已用" }) {
 }
 
 export function SubmissionProgress({ progress, onAction }) {
+  const openPlatformLogs = useContext(OpenPlatformLogs);
   const region = useRef(null);
   const [expanded, setExpanded] = useState(null);
   const state = progress?.state;
@@ -112,6 +113,10 @@ export function SubmissionProgress({ progress, onAction }) {
           {label}
         </strong>
         {active && <Elapsed since={startedAt} />}
+        {state === "completed" && submission?.logReference && openPlatformLogs && (
+          <button type="button" className="link"
+            onClick={() => openPlatformLogs(submission.logReference)}>查看对应平台日志</button>
+        )}
       </div>
       {stages.length > 0 && (
         <TaskStageList stages={stages} label="检查步骤"
@@ -200,6 +205,52 @@ export function Notice({ children, tone = "blue" }) {
     >
       <Icon name={tone === "red" ? "warning" : "info"} size={16} />
       <span>{children}</span>
+    </div>
+  );
+}
+
+export const OpenPlatformLogs = createContext(null);
+
+export function ErrorNotice({ error }) {
+  const openPlatformLogs = useContext(OpenPlatformLogs);
+  const region = useRef(null);
+  const reveal = () => {
+    const panel = region.current;
+    const body = panel?.closest(".ap-dialog-body, .wf-content");
+    if (!body) return;
+    const bottom = panel.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom;
+    if (bottom > 0) body.scrollTop += bottom + 8;
+  };
+  useLayoutEffect(reveal, [error]);
+  if (!error) return null;
+  const message = (typeof error === "string" ? error : error.message) || "操作未完成，请重试。";
+  const { diagnostic } = error;
+  return (
+    <div className="operation-error" ref={region}>
+      <Notice tone="red">
+        {message}
+        {diagnostic?.reason && !message.includes(diagnostic.reason) && (
+          <span className="operation-error-reason">{diagnostic.reason}</span>
+        )}
+      </Notice>
+      {diagnostic && (
+        <details className="operation-error-details" onToggle={(event) => {
+          if (event.currentTarget.open) reveal();
+        }}>
+          <summary>查看错误详情</summary>
+          <Facts rows={[
+            ["失败阶段", diagnostic.step],
+            ["检查项", diagnostic.check],
+            ["错误码", diagnostic.code],
+            ["处理建议", diagnostic.advice],
+            ["诊断编号", diagnostic.reference],
+          ].filter(([, value]) => value)} />
+          {diagnostic.reference && openPlatformLogs && (
+            <button type="button" className="link operation-error-log-link"
+              onClick={() => openPlatformLogs(diagnostic.reference)}>查看对应平台日志</button>
+          )}
+        </details>
+      )}
     </div>
   );
 }
@@ -296,12 +347,6 @@ export function WizardFrame({
       heading.focus({ preventScroll: true });
     }
   }, [step]);
-  useEffect(() => {
-    if (error)
-      content.current
-        ?.querySelector('[role="alert"]')
-        ?.scrollIntoView({ block: "nearest" });
-  }, [error]);
   return (
     <div className="wf-overlay">
       <section
@@ -349,7 +394,7 @@ export function WizardFrame({
             <fieldset className="dialog-fields" disabled={busy}>
               {children}
             </fieldset>
-            {error && <Notice tone="red">{error}</Notice>}
+            <ErrorNotice error={error} />
           </div>
         </div>
         <OperationFooter busyLabel={busy && busyLabel}
@@ -547,11 +592,11 @@ export function Endpoint({ instance, label, onManage }) {
         <strong>
           {label} · {instance?.name}
         </strong>
-        <span className="live-reuse">复用已接入连接</span>
+        <span className="live-reuse">{instance?.connection === "local" ? "本机管理" : "复用已接入连接"}</span>
       </div>
       <dl>
         <dt>服务器</dt>
-        <dd>{instance?.host}</dd>
+        <dd>{instance?.connection === "local" ? "运维中心所在服务器" : instance?.host}</dd>
         {uninstalled ? <>
           <dt>架构</dt>
           <dd>{instance.arch}</dd>
@@ -569,7 +614,7 @@ export function Endpoint({ instance, label, onManage }) {
           </dd>
         </>}
       </dl>
-      {onManage && (
+      {onManage && !(uninstalled && instance.localBuiltin) && (
         <div className="migration-connection-footer">
           <span>预检查验证连接与执行权限</span>
           <button

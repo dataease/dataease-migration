@@ -1,6 +1,7 @@
 package com.dataease.migration.service;
 
 import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.support.EncodedResource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
@@ -36,7 +37,6 @@ public class SyncManagementMigrationService {
      */
     private static final String INVALID_TASK_PARAMETER_QUERY = """
             SELECT id,
-                   `_name`,
                    CASE
                        WHEN parameter IS NULL THEN 'parameter 为空'
                        WHEN JSON_VALID(parameter) = 0 THEN 'parameter 不是合法 JSON'
@@ -73,6 +73,10 @@ public class SyncManagementMigrationService {
     }
 
     public void execute(DatabaseInfo target, String targetInstallPath, MigrationJob job) throws Exception {
+        execute(target, targetInstallPath, job, false);
+    }
+
+    void execute(DatabaseInfo target, String targetInstallPath, MigrationJob job, boolean guardedScheduling) throws Exception {
         job.log("开始同步管理专项迁移。");
         try (Connection connection = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password())) {
             Set<String> existingTables = findExistingTables(connection);
@@ -83,9 +87,9 @@ public class SyncManagementMigrationService {
                 // 部分表缺失时继续运行会产生无法被 JPA 正确读取的半迁移数据，必须中止并明确列出缺表。
                 Set<String> missingTables = new TreeSet<>(REQUIRED_TABLES);
                 missingTables.removeAll(existingTables);
-                throw new SQLException("V2 同步管理表不完整，缺少：" + String.join("、", missingTables));
+                throw missingSyncTables(missingTables);
             } else {
-                migrateSyncData(connection, job);
+                migrateSyncData(connection, job, guardedScheduling);
             }
         }
         // 即使源库没有同步业务表，也要安装同步插件，使全新的 V3 环境能够创建 PostgreSQL 源/目标数据源。
@@ -99,11 +103,16 @@ public class SyncManagementMigrationService {
             if (classifyTables(existing) == SyncSchemaStatus.PARTIAL) {
                 Set<String> missing = new TreeSet<>(REQUIRED_TABLES);
                 missing.removeAll(existing);
-                throw new SQLException("V2同步管理表不完整，缺少：" + String.join("、", missing));
+                throw missingSyncTables(missing);
             }
-            if (classifyTables(existing) == SyncSchemaStatus.READY && !findInvalidSyncTasks(connection).isEmpty())
-                throw new SQLException("V2同步任务参数无效，请修复源端任务后重新预检查；尚未覆盖目标");
+            if (classifyTables(existing) == SyncSchemaStatus.READY)
+                validateTaskParameters(connection, null);
         }
+    }
+
+    private static SQLException missingSyncTables(Set<String> missing) {
+        return new OperationDiagnostic("核对 V2 同步管理表", "缺少 " + String.join("、", missing) + "。",
+                "核对 V2 同步管理模块是否完整安装，确认源库备份包含这些表。", "").asSqlFailure(null);
     }
 
     static SyncSchemaStatus classifyTables(Set<String> existingTables) {
@@ -118,7 +127,7 @@ public class SyncManagementMigrationService {
      * 迁移同步管理数据时，把不可回滚的 DDL 与可回滚的 DML 分开：先校验并补齐字段，再在一个事务中
      * 转换任务、数据源、日志和锁，最后收紧字段约束。各阶段记录耗时，便于定位大数据量环境的瓶颈。
      */
-    private void migrateSyncData(Connection connection, MigrationJob job) throws SQLException {
+    private void migrateSyncData(Connection connection, MigrationJob job, boolean guardedScheduling) throws SQLException {
         long stepStartedNanos = System.nanoTime();
         validateTaskParameters(connection, job);
         logElapsed(job, "同步任务参数校验", stepStartedNanos);
@@ -138,6 +147,7 @@ public class SyncManagementMigrationService {
         try {
             ScriptUtils.executeSqlScript(connection,
                     new EncodedResource(new ClassPathResource(SYNC_UPGRADE_SCRIPT), StandardCharsets.UTF_8));
+            convertTaskStates(connection, guardedScheduling);
             migratedRunningLogCount = markRunningLogsConnectionLost(connection);
             connection.commit();
         } catch (SQLException | RuntimeException e) {
@@ -166,6 +176,25 @@ public class SyncManagementMigrationService {
                 + "，有效锁 " + after.activeLockCount() + "。");
     }
 
+    // 仅运维中心的隔离流程有调度保护。保留可按需恢复的周期任务，不重新启用已停用的任务。
+    private static void convertTaskStates(Connection connection, boolean guardedScheduling) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE per_sync_task_info
+                SET `_status` = CASE
+                        WHEN scheduler_type = 'NONE' THEN 'DONE'
+                        WHEN ? AND scheduler_type = 'CRON'
+                             AND UPPER(`_status`) IN ('WAITING', 'RUNNING', 'SUCCESS', 'FAIL', 'UNEXECUTED')
+                            THEN 'WAITING'
+                        ELSE 'SUSPEND' END,
+                    trigger_next_time = -1
+                WHERE scheduler_type <> 'NONE'
+                   OR (scheduler_type = 'NONE' AND `_status` IN ('RUNNING', 'Running', 'running'))
+                """)) {
+            statement.setBoolean(1, guardedScheduling);
+            statement.executeUpdate();
+        }
+    }
+
     /**
      * 历史日志可能达到百万级。这里让 UPDATE 自身完成唯一一次必要扫描，并直接使用受影响行数，
      * 不再为迁移前/后日志统计额外执行 COUNT 全表扫描。列举 V2 常见大小写而不对列执行 UPPER，
@@ -191,18 +220,16 @@ public class SyncManagementMigrationService {
     private void validateTaskParameters(Connection connection, MigrationJob job) throws SQLException {
         List<InvalidSyncTask> invalidTasks = findInvalidSyncTasks(connection);
         if (!invalidTasks.isEmpty()) {
-            job.log("同步任务参数校验失败，以下任务无法被 V3/JPA 正确读取：");
-            for (InvalidSyncTask task : invalidTasks) {
-                // 不输出 parameter 原文，避免把数据库密码等连接信息写入迁移日志。
-                job.log("异常同步任务：ID=" + sanitizeLogValue(task.id())
-                        + "，名称=" + sanitizeLogValue(task.name())
-                        + "，原因=" + task.reason());
-            }
-            throw new SQLException("发现 " + invalidTasks.size()
-                    + " 个异常同步任务；任务 ID、名称和具体原因已在上方日志列出。"
-                    + "请先在 V2 中修复或删除这些任务，再使用全新目标库重新迁移");
+            // Reasons are fixed by the SQL CASE. Never include connection parameters or task names.
+            List<String> reasons = invalidTasks.stream().map(task ->
+                    (task.id() != null && task.id().matches("[0-9]{1,20}") ? "ID " + task.id() + " " : "")
+                            + task.reason()).toList();
+            if (job != null) reasons.forEach(reason -> job.log("同步任务异常 " + reason));
+            throw new OperationDiagnostic("核对 V2 同步任务", "共 " + reasons.size() + " 个任务参数无效。"
+                    + String.join("、", reasons.stream().limit(3).toList()) + (reasons.size() > 3 ? "等。" : "。"),
+                    "在 V2 同步管理中核对任务的源和目标数据源，修复后重新检查。", "").asSqlFailure(null);
         }
-        job.log("同步任务参数 JSON 及源/目标数据源结构校验通过。");
+        if (job != null) job.log("同步任务参数 JSON 及源/目标数据源结构校验通过。");
     }
 
     private List<InvalidSyncTask> findInvalidSyncTasks(Connection connection) throws SQLException {
@@ -212,22 +239,11 @@ public class SyncManagementMigrationService {
             while (result.next()) {
                 invalidTasks.add(new InvalidSyncTask(
                         result.getString("id"),
-                        result.getString("_name"),
                         result.getString("invalid_reason")
                 ));
             }
         }
         return invalidTasks;
-    }
-
-    /**
-     * 任务名称属于用户输入，去掉换行和控制字符，避免一条异常任务伪装成多条迁移日志。
-     */
-    private String sanitizeLogValue(String value) {
-        if (value == null) {
-            return "(空)";
-        }
-        return value.replaceAll("\\p{Cntrl}", "?");
     }
 
     private Set<String> findExistingTables(Connection connection) throws SQLException {
@@ -390,6 +406,6 @@ public class SyncManagementMigrationService {
                                       int activeLockCount) {
     }
 
-    private record InvalidSyncTask(String id, String name, String reason) {
+    private record InvalidSyncTask(String id, String reason) {
     }
 }

@@ -3,6 +3,9 @@ package com.dataease.migration.operations.exec;
 import static com.dataease.migration.operations.exec.HostCommands.*;
 
 import com.dataease.migration.operations.core.OperationsProperties;
+import com.dataease.migration.operations.core.OperationsStore;
+import com.dataease.migration.operations.core.OperationDiagnostic;
+import com.dataease.migration.operations.core.OperationsApiException;
 import com.dataease.migration.operations.media.ArchiveSupport;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,26 +27,72 @@ import java.util.function.Consumer;
 public class BackupService {
     public static final String ORIGINAL_ENTERPRISE = "original-enterprise";
 
+    // The application may already be stopped while gateway services are still running.
+    // Only a requested, verified pause can produce a consistent recovery point.
+    public enum Mode { ONLINE, PAUSED, PROTECTION }
+
     public static boolean canRebuild(Map<String, Object> backup) {
         String mode = text(backup, "restoreMode", "");
         return "整体备份".equals(backup.get("scope"))
                 && (mode.isBlank() || ORIGINAL_ENTERPRISE.equals(mode)
                         && "pause".equals(backup.get("consistent")));
     }
+
+    // The built-in host keeps its record ID after uninstall. Adopted installations may not
+    // have an install task ID, so two absent IDs alone never identify a deployment.
+    public static boolean belongsToDeployment(Map<String, Object> backup, Map<String, Object> instance) {
+        if (instance == null || text(instance, "id", "").isBlank()) return false;
+        if (!Objects.equals(backup.get("instanceId"), instance.get("id"))) return readoptedVendorBackup(backup, instance);
+        return matchesDeployment(backup, instance);
+    }
+
+    // Reconnecting an independently installed enterprise deployment creates a
+    // new registration. Never relink by server name, address or directory alone.
+    public static boolean readoptedVendorBackup(Map<String, Object> backup, Map<String, Object> instance) {
+        if (!ORIGINAL_ENTERPRISE.equals(backup.get("restoreMode")) || backup.containsKey("importedAt")
+                || !ComposeManager.isVendorEnterprise(instance) || text(instance, "id", "").isBlank()
+                || text(backup, "instanceId", "").isBlank() || !text(instance, "deploymentId", "").isBlank()
+                || !(backup.get("instanceSnapshot") instanceof Map<?, ?> saved)
+                || !ComposeManager.VENDOR_ENTERPRISE_ADAPTER.equals(saved.get("deploymentAdapter"))
+                || !matchesDeployment(backup, instance)) return false;
+        String machine = text(saved, "machineIdentity", "");
+        return (machine.isBlank() || machine.equals(instance.get("machineIdentity")))
+                && (!text(backup, "databaseIdentity", "").isBlank() || "资源备份".equals(backup.get("scope")))
+                && !text(saved, "databaseIdentity", "").isBlank()
+                && saved.get("databaseIdentity").equals(instance.get("databaseIdentity"))
+                && List.of("dbName", "dbType", "applicationService", "databaseService").stream()
+                        .allMatch(k -> !text(saved, k, "").isBlank() && saved.get(k).equals(instance.get(k)));
+    }
+
+    private static boolean matchesDeployment(Map<String, Object> backup, Map<String, Object> instance) {
+        String deployment = text(instance, "deploymentId", "");
+        if (!deployment.equals(text(backup, "deploymentId", ""))) return false;
+        Map<?, ?> saved = backup.get("instanceSnapshot") instanceof Map<?, ?> s ? s : Map.of();
+        for (String field : List.of("hostIdentity", "path", "composeProject")) {
+            String expected = text(saved, field, "");
+            if (expected.isBlank() || !expected.equals(instance.get(field))) return false;
+        }
+        String database = text(backup, "databaseIdentity", "");
+        if (database.isBlank()) database = text(saved, "databaseIdentity", "");
+        return database.isBlank() ? !deployment.isBlank() : database.equals(instance.get("databaseIdentity"));
+    }
+
     private final Path root;
     private final byte[] key;
     private final ObjectMapper json;
     private final HostCommands host;
     private final ComposeManager compose;
     private final DatabaseArchive database;
+    private final OperationsStore store;
 
     public BackupService(
             OperationsProperties properties,
             ObjectMapper json,
             HostCommands host,
             ComposeManager compose,
-            DatabaseArchive database)
+            DatabaseArchive database, OperationsStore store)
             throws Exception {
+        this.store = store;
         this.json = json;
         this.host = host;
         this.compose = compose;
@@ -71,14 +120,42 @@ public class BackupService {
         }
     }
 
+    void checkEnterpriseProtection(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        compose.gatewayBackupBinding(instance, credentials, true);
+        var roots = resourceRoots(instance, credentials, false, true);
+        if (!roots.contains(ComposeManager.ETCD_DATA))
+            throw new IllegalArgumentException("网关 etcd 数据未纳入资源范围，请核对网关与 MySQL 的数据目录挂载。");
+        roots.forEach(BackupService::safeRelative);
+        checkResourceLinks(instance, credentials, archiveArguments(roots));
+    }
+
     public Map<String, Object> create(
             Map<String, Object> i,
             Map<String, String> c,
             String scope,
             boolean images,
-            boolean protection,
+            Mode mode,
             Consumer<String> log)
             throws Exception {
+        try {
+            return createArchive(i, c, scope, images, mode, log);
+        } catch (IOException failure) {
+            throw repositoryError(failure);
+        }
+    }
+
+    static Exception repositoryError(IOException failure) {
+        String message = Objects.toString(failure.getMessage(), "").toLowerCase(Locale.ROOT);
+        if (message.contains("no space left on device") || message.contains("disk quota exceeded")
+                || message.contains("设备上没有空间") || message.contains("磁盘配额"))
+            return OperationDiagnostic.failure("写入运维中心备份库", "运维中心数据卷",
+                    "运维中心备份卷空间、可用文件数或配额不足。",
+                    "请检查运维中心服务器的数据卷容量、inode 和配额，腾出空间后重试。");
+        return failure;
+    }
+
+    private Map<String, Object> createArchive(Map<String, Object> i, Map<String, String> c, String scope,
+            boolean images, Mode mode, Consumer<String> log) throws Exception {
         if (!Set.of("数据备份", "资源备份", "整体备份").contains(scope))
             throw new IllegalArgumentException("不支持的备份范围");
         if (images) throw new IllegalArgumentException("首版备份不打包容器镜像，请保留匹配版本离线介质");
@@ -87,20 +164,24 @@ public class BackupService {
                 resources = !scope.equals("数据备份");
         boolean enterprise = ComposeManager.isManagedEnterprise(i);
         boolean vendor = ComposeManager.isVendorEnterprise(i);
-        boolean stopped = "已停止".equals(i.get("status"));
-        if (protection || vendor && full && stopped) compose.verifyStopped(i, c);
+        boolean paused = Objects.requireNonNull(mode) != Mode.ONLINE;
+        if (paused) {
+            if (!"已停止".equals(i.get("status")))
+                throw new IllegalArgumentException("应用尚未停止，未创建停服备份。");
+            compose.verifyStopped(i, c);
+        }
         String gatewayBinding = "";
-        if (vendor && full && stopped)
+        if (vendor && full && paused)
             gatewayBinding = compose.gatewayBackupBinding(i, c, true);
         boolean restorable = vendor && (!full || !gatewayBinding.isBlank());
-        if (protection && enterprise && !restorable)
+        if (mode == Mode.PROTECTION && enterprise && !restorable)
             throw new IllegalArgumentException("无法为当前企业版部署创建可还原的整体保护备份。");
         String id = UUID.randomUUID().toString();
         Path temp = Files.createTempDirectory(root, ".work-");
-        Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rwx------"));
-        Path payload = temp.resolve("payload");
-        Files.createDirectories(payload);
         try {
+            Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rwx------"));
+            Path payload = temp.resolve("payload");
+            Files.createDirectories(payload);
             List<String> roots = List.of();
             if (data) {
                 log.accept("正在导出元数据库");
@@ -121,10 +202,10 @@ public class BackupService {
             manifest.put("kind", "backup");
             manifest.put("name", text(i, "name", "DataEase") + " · " + scope);
             manifest.put("scope", scope);
+            if (paused) compose.verifyStopped(i, c);
             if (enterprise) {
                 manifest.put("restoreMode", restorable ? ORIGINAL_ENTERPRISE : "manual");
                 if (!gatewayBinding.isBlank()) {
-                    compose.verifyStopped(i, c);
                     if (!roots.contains(ComposeManager.ETCD_DATA)
                             || !gatewayBinding.equals(compose.gatewayBackupBinding(i, c, true)))
                         throw new IllegalArgumentException("备份期间企业版网关配置或 etcd 挂载发生变化，请重试。");
@@ -135,7 +216,11 @@ public class BackupService {
                 manifest.put(field, i.get(field));
             if (data) manifest.put("sharedEngineRoute", SharedEngineConfiguration.snapshotRoute(c));
             String databaseIdentity = "";
-            if (data) databaseIdentity = identity(i, c);
+            if (data) {
+                databaseIdentity = identity(i, c);
+                if (!databaseIdentity.equals(i.get("databaseIdentity")))
+                    throw new IllegalArgumentException("备份期间 MySQL 实例或数据库发生变化，备份未入库。请重新验证连接后再试。");
+            }
             else if (!enterprise) {
                 try { databaseIdentity = identity(i, c); }
                 catch (Exception unavailable) { /* A resource backup does not require database access. */ }
@@ -149,7 +234,7 @@ public class BackupService {
             manifest.put("environmentConfig", i.getOrDefault("environmentConfig", Map.of()));
             manifest.put("recoveryPoint", Instant.now().toString());
             manifest.put("date", Instant.now().toString());
-            manifest.put("consistent", stopped ? "pause" : "online");
+            manifest.put("consistent", paused ? "pause" : "online");
             manifest.put("resourceRoots", roots);
             manifest.put("mirror", false);
             manifest.put("encrypted", true);
@@ -234,6 +319,14 @@ public class BackupService {
         return new UpgradeFootprint(resources, databaseBytes, directory, root);
     }
 
+    public Map<String, Object> reverify(Map<String, Object> record) throws Exception {
+        var retry = new LinkedHashMap<>(record);
+        retry.remove("status");
+        verify(retry);
+        return store.recordBackupCheck(record, "已校验")
+                .orElseThrow(() -> OperationsApiException.conflict("备份记录已变化，请刷新后重新核对。"));
+    }
+
     public Map<String, Object> verify(Map<String, Object> record) throws Exception {
         Path temp = Files.createTempDirectory(root, ".verify-");
         try {
@@ -266,20 +359,27 @@ public class BackupService {
         } finally { ArchiveSupport.deleteTree(temporary); }
     }
 
+    private static String restoreProfile(Map<String, Object> profile) {
+        return String.join(" / ", text(profile, "version", "未知版本"), text(profile, "arch", "未知架构"),
+                text(profile, "dbType", "未知数据库"));
+    }
+
     public Map<String, Object> validateRestore(
             Map<String, Object> record, Map<String, Object> target, Map<String, String> credentials)
             throws Exception {
         Path temporary = Files.createTempDirectory(root, ".restore-check-");
         try {
             Map<String, Object> manifest = unpack(record, temporary);
-            validateIdentity(manifest, target, credentials, record.containsKey("importedAt"));
             boolean approvedRollback = Boolean.TRUE.equals(target.get("vendorProtectionRollback"));
             if (ORIGINAL_ENTERPRISE.equals(manifest.get("restoreMode"))
                     && ((!Objects.equals(manifest.get("version"), target.get("version")) && !approvedRollback)
                             || !Objects.equals(manifest.get("arch"), target.get("arch"))
                             || !Objects.equals(manifest.get("dbType"), target.get("dbType"))))
-                throw new IllegalArgumentException("企业版恢复目标须与备份的 DataEase 版本、架构和数据库一致。");
+                throw new IllegalArgumentException("企业版备份与目标不匹配。备份为 " + restoreProfile(manifest)
+                        + "，目标为 " + restoreProfile(target) + "。普通还原需要相同版本、架构和数据库，版本回退请从原升级任务发起。");
+            validateIdentity(manifest, target, credentials, record.containsKey("importedAt"));
             if (!"资源备份".equals(manifest.get("scope"))) {
+                database.readManifest(temporary);
                 SharedEngineConfiguration.restoreRoute(manifest, target, credentials);
                 if (!text(target, "applicationService", "").isBlank()
                         && !Boolean.FALSE.equals(target.get("metadataDatabasePresent")))
@@ -338,7 +438,7 @@ public class BackupService {
                 // Its container DNS/port and app password differ from the platform management JDBC
                 // route.
                 compose.inspect(target, runtime);
-                ArchiveSupport.extract(temp.resolve("resources.tar.gz"), extracted);
+                ArchiveSupport.extractResources(temp.resolve("resources.tar.gz"), extracted);
                 for (String relative : (List<String>) manifest.get("resourceRoots")) {
                     safeRelative(relative);
                     if (relative.startsWith("data/") && !(rebuildGateway && Path.of(relative).normalize()
@@ -363,9 +463,7 @@ public class BackupService {
                 for (String relative : selected)
                     if (!Files.exists(extracted.resolve(relative)))
                         throw new IllegalArgumentException("备份缺少清单列出的资源，未执行覆盖。");
-                if (originalEnterprise && scope.equals("整体备份")
-                        && !Files.isRegularFile(extracted.resolve(ComposeManager.ETCD_DATA + "/data/member/snap/db")))
-                    throw new IllegalArgumentException("备份缺少企业版 etcd 状态，未执行覆盖。");
+                if (originalEnterprise && scope.equals("整体备份")) requireGatewaySnapshot(extracted);
                 if (!originalEnterprise) {
                     for (String file : List.of("conf/application.yml", "config/application.yml",
                             "conf/application.yaml", "config/application.yaml", "conf/application-mysql.yml",
@@ -409,7 +507,7 @@ public class BackupService {
             throw new IllegalArgumentException("此备份仅供校验和导出。请暂停原厂企业版实例后重新创建整体备份。");
         boolean freshTarget = Boolean.TRUE.equals(target.get("freshRestoreTarget"));
         if (freshTarget && !"整体备份".equals(manifest.get("scope")))
-            throw new IllegalArgumentException("未安装的实例只能从整体备份重建。");
+            throw new IllegalArgumentException("目标服务器未安装 DataEase，请选择整体备份重建。");
         boolean rehearsal =
                 "rehearsal"
                         .equals(
@@ -435,10 +533,10 @@ public class BackupService {
                         || text(snapshot, "host", "").equalsIgnoreCase(text(target, "host", "")))
                     throw new IllegalArgumentException("企业版重建需要暂停写入后创建的整体备份，以及独立的空服务器。");
             } else {
-                if (!sameId || originalHost.isBlank() || !originalHost.equals(text(target, "hostIdentity", ""))
-                        || !text(snapshot, "path", "").equals(text(target, "path", ""))
-                        || !text(snapshot, "composeProject", "").equals(text(target, "composeProject", ""))
-                        || !Objects.equals(manifest.get("deploymentId"), target.get("deploymentId")))
+                if (!sameId && !imported && readoptedVendorBackup(manifest, target)
+                        && store.find("instances", text(manifest, "instanceId", "")).isEmpty())
+                    sameId = true;
+                if (!sameId || !belongsToDeployment(manifest, target))
                     throw new IllegalArgumentException("请选择原部署，或使用整体备份在空服务器重建。");
                 if ("整体备份".equals(manifest.get("scope"))
                         && (!"pause".equals(manifest.get("consistent"))
@@ -633,23 +731,31 @@ public class BackupService {
         return roots;
     }
 
+    private static String archiveArguments(List<String> roots) {
+        return String.join(" ", roots.stream().map(HostCommands::quote).toList());
+    }
+
+    private void checkResourceLinks(Map<String, Object> instance, Map<String, String> credentials, String args)
+            throws Exception {
+        String link = host.capture(instance, credentials, "cd " + quote(path(text(instance, "path", "")))
+                + " && find " + args + " -type l -print -quit");
+        if (!link.isBlank())
+            throw new IllegalArgumentException("资源范围包含符号链接，无法确认实际归档边界。请检查应用资源和插件目录，确认使用实际文件后重试。");
+    }
+
+    private static void requireGatewaySnapshot(Path root) throws IOException {
+        Path db = root.resolve(ComposeManager.ETCD_DATA + "/data/member/snap/db");
+        if (!Files.isRegularFile(db) || Files.size(db) == 0)
+            throw new IllegalArgumentException("整体备份中的企业版网关 etcd 状态文件缺失或为空，请检查网关数据目录后重新备份。");
+    }
+
     private void archiveResources(
             Map<String, Object> i, Map<String, String> c, List<String> roots, Path output)
             throws Exception {
         String temporary = "/tmp/deops-backup-" + UUID.randomUUID() + ".tar.gz";
-        String args = String.join(" ", roots.stream().map(HostCommands::quote).toList());
+        String args = archiveArguments(roots);
         try {
-            String symlinks =
-                    host.capture(
-                            i,
-                            c,
-                            "cd "
-                                    + quote(path(text(i, "path", "")))
-                                    + " && find "
-                                    + args
-                                    + " -type l -print");
-            if (!symlinks.isBlank())
-                throw new IllegalArgumentException("资源中存在符号链接，首版不自动归档；请先确认资源实际边界");
+            checkResourceLinks(i, c, args);
             host.run(
                     i,
                     c,
@@ -663,7 +769,12 @@ public class BackupService {
             host.download(i, c, temporary, output);
             Path check = Files.createTempDirectory(output.getParent(), "resource-check-");
             try {
-                ArchiveSupport.extract(output, check);
+                ArchiveSupport.extractResources(output, check);
+                if (roots.contains(ComposeManager.ETCD_DATA) && ComposeManager.isVendorEnterprise(i))
+                    requireGatewaySnapshot(check);
+                for (String root : roots)
+                    if (!Files.exists(check.resolve(root)))
+                        throw new IllegalArgumentException("归档缺少清单中的资源，请核对资源目录后重新备份。");
             } finally {
                 ArchiveSupport.deleteTree(check);
             }
@@ -804,11 +915,35 @@ public class BackupService {
         if (!(file.startsWith(root.toAbsolutePath().normalize())
                         || file.startsWith(data.resolve("media")))
                 || Files.isSymbolicLink(file)
-                || !Files.isRegularFile(file)) throw new IllegalArgumentException("备份文件不可访问");
+                || !Files.isRegularFile(file) || !Files.isReadable(file))
+            throw new BackupCheckFailure("不可访问", "备份文件不可访问，请检查运维中心备份卷的挂载、文件和读取权限，再重新校验。");
         return file;
     }
 
     private Map<String, Object> unpack(Map<String, Object> record, Path destination)
+            throws Exception {
+        if (Set.of("已损坏", "不可访问", "校验失败").contains(text(record, "status", "")))
+            throw new IllegalArgumentException("备份" + record.get("status") + "，请恢复原文件后在备份详情中重新校验。");
+        try {
+            return readVerifiedArchive(record, destination);
+        } catch (Exception failure) {
+            String status = failure instanceof BackupCheckFailure check ? check.status
+                    : failure instanceof NoSuchFileException || failure instanceof AccessDeniedException
+                    ? "不可访问" : "校验失败";
+            store.recordBackupCheck(record, status);
+            throw failure;
+        }
+    }
+
+    private static final class BackupCheckFailure extends IllegalArgumentException {
+        final String status;
+        BackupCheckFailure(String status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    private Map<String, Object> readVerifiedArchive(Map<String, Object> record, Path destination)
             throws Exception {
         Path file = artifact(record);
         String expected = text(record, "sha256", "");
@@ -816,7 +951,7 @@ public class BackupService {
                 && !MessageDigest.isEqual(
                         expected.getBytes(StandardCharsets.US_ASCII),
                         ArchiveSupport.sha256(file).getBytes(StandardCharsets.US_ASCII)))
-            throw new IllegalArgumentException("备份文件SHA-256不一致");
+            throw new BackupCheckFailure("已损坏", "备份文件 SHA-256 不一致，请恢复原始备份文件后重新校验。");
         Path zip = destination.resolve("payload.zip");
         decrypt(file, zip);
         ArchiveSupport.extract(zip, destination);
@@ -834,7 +969,7 @@ public class BackupService {
             if (!part.startsWith(destination)
                     || !Files.isRegularFile(part)
                     || !ArchiveSupport.sha256(part).equals(String.valueOf(entry.getValue())))
-                throw new IllegalArgumentException("备份内容缺失或摘要不匹配");
+                throw new BackupCheckFailure("已损坏", "备份内容缺失或摘要不匹配");
         }
         String scope = String.valueOf(manifest.get("scope"));
         if (!Set.of("资源备份", "数据备份", "整体备份").contains(scope))

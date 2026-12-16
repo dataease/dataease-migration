@@ -2342,8 +2342,9 @@ select {
   background: #f9fbff;
 }
 .discovery-result {
-  margin-top: 22px;
-  padding: 18px;
+  margin-top: 16px;
+  padding: 14px 16px;
+  scroll-margin-block: 10px;
   border: 1px solid #cbe9d6;
   background: #f7fcf8;
   border-radius: 8px;
@@ -2355,8 +2356,15 @@ select {
   color: #439465;
   font-size: 13px;
 }
-.discovery-result .detail-list {
-  margin: 20px 0;
+.ap-dialog-body .discovery-result .detail-list {
+  grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1.4fr);
+  margin: 10px 0 0;
+  gap: 8px 16px;
+}
+@media (max-width: 700px) {
+  .ap-dialog-body .discovery-result .detail-list {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
 }
 .discovery-result small {
   font-size: 11px;
