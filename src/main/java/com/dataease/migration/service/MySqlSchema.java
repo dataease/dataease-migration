@@ -27,7 +27,17 @@ public final class MySqlSchema {
 
     public record Definition(String sql, String sqlMode) {}
 
-    public record Column(String name, String type) {}
+    public record Column(String name, String type) {
+        public String selectExpression() {
+            String id = ShellEscaper.sqlIdentifier(name);
+            // Even getString() on a DATETIME can move a value across a JVM daylight-saving gap.
+            // Read wall times as server text, with TIMESTAMP already in the UTC session.
+            return switch (type) {
+                case "date", "datetime", "time", "timestamp" -> "CAST(" + id + " AS CHAR) AS " + id;
+                default -> id;
+            };
+        }
+    }
 
     // TIMESTAMP is converted on both read and write according to the session time zone.
     public static void useUtc(Connection connection) throws SQLException {

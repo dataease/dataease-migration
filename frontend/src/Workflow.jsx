@@ -18,7 +18,7 @@ import { post } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { UploadDialog } from "./Dialogs";
 import { backupInstanceId, canRebuildFromBackup, date } from "./backupProtection";
-import { INSTANCE_ENVIRONMENTS, instanceEnvironment } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
 const names = {
   migrate: "V2 → V3 迁移",
   backup: "创建备份",
@@ -29,7 +29,6 @@ const names = {
   plugin: "安装插件",
 };
 const builtinAdapter = "dataease-compose-v1";
-const vendorEnterprise = "dataease-enterprise-vendor-compose-v1";
 const isV2 = (version) => /^v?2\./i.test(version || "");
 const versionParts = (value) => /^v?[23]\.\d{1,8}\.\d{1,8}$/i.test(value || "")
   ? value.replace(/^v/i, "").split(".").map(Number) : null;
@@ -74,14 +73,14 @@ export default function Workflow({
     : originalEnterprise && item.host === backup?.instanceSnapshot?.host
       ? "请选择另一台服务器" : "";
   const vendorWholeBackup = (item, selectedScope) =>
-    item?.deploymentAdapter === vendorEnterprise && selectedScope === "整体备份";
+    item?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER && selectedScope === "整体备份";
   const vacantHosts = state.instances.filter(emptyHost);
   const hasVacantRestoreTarget = vacantHosts.some((item) => !emptyHostMismatch(item));
   const migrationPackages = (source) => {
     if (kind !== "migrate" || flow.targetId || flow.targetMode || flow.protectionTaskId
         || !source || !isV2(source.version) || !versionParts(source.version)
         || compareVersions(source.version, "v2.10.26") < 0 || source.dbType !== "MySQL"
-        || source.deploymentAdapter !== vendorEnterprise || source.dbMode === "external"
+        || source.deploymentAdapter !== VENDOR_ENTERPRISE_ADAPTER || source.dbMode === "external"
         || state.instances.some((item) => !emptyHost(item) && /^v?3\./.test(item.version))) return [];
     return state.packages.filter((item) => /^v?3\.\d+\.\d+$/.test(item.version) && item.edition === "enterprise"
       && item.adapter === builtinAdapter && item.status === "已校验" && item.installSupported !== false
@@ -104,7 +103,7 @@ export default function Workflow({
   const restoreMismatch = (item) =>
     originalEnterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false)
       ? "此备份仅可还原到原部署"
-      : originalEnterprise !== (item.deploymentAdapter === vendorEnterprise)
+      : originalEnterprise !== (item.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER)
         || item.deploymentAdapter === "dataease-enterprise-compose-v1"
       ? "备份与目标的部署方式不匹配"
       : !sameVersion(item.version, backup?.version)
@@ -505,7 +504,7 @@ export default function Workflow({
     if (kind === "upgrade" && source && item.arch !== source.arch)
       return "架构不匹配";
     if (kind === "upgrade" && source) {
-      if ((source.deploymentAdapter === vendorEnterprise) !== (item.edition === "enterprise"))
+      if ((source.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) !== (item.edition === "enterprise"))
         return "版本类型不匹配";
       if (compareVersions(item.version, source.version) <= 0)
         return "须高于当前版本";
@@ -940,7 +939,7 @@ export default function Workflow({
                 </Field>
                 <Notice>
                   {scope === "整体备份"
-                    ? source?.deploymentAdapter === vendorEnterprise
+                    ? source?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
                       ? "暂停应用写入后备份数据库、资源和网关状态。支持原部署还原和异机重建。"
                       : "归档元数据库、共库引擎、资源、插件和部署配置。外部数据源及容器镜像需单独保留。"
                     : scope === "数据备份"
@@ -1260,7 +1259,10 @@ export default function Workflow({
                 {sameHostMigration
                   ? "迁移期间 V2 仅保留 MySQL 运行。验收通过后停止原 MySQL，保留 V2 数据，主机上的 dectl 切换至 V3。"
                   : "两端停服并校验保护备份后，重建 V3 数据库并替换目标资源。若写入后失败，可在任务详情还原目标保护备份。"}
-                <div>V3 先隔离核验。业务验收后按所选方式访问，自动任务保持暂停。</div>
+                <div>
+                  {(sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "V2 授权可能不适用于 V3，请备好 V3 企业版授权。"}
+                  V3 先隔离核验，验收后按所选策略访问，自动任务保持暂停。
+                </div>
               </div>
             )}
             {kind === "install" && media?.adapter === builtinAdapter && !(state.containerized && target?.localBuiltin) && (

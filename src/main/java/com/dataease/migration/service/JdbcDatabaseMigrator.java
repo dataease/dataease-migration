@@ -6,7 +6,6 @@ import com.dataease.migration.operations.core.OperationDiagnostic;
 import org.springframework.stereotype.Component;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -14,7 +13,6 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -36,7 +34,7 @@ public class JdbcDatabaseMigrator {
     public void migrate(DatabaseInfo source, DatabaseInfo target, MigrationJob job) throws SQLException {
         DatabaseConnection sourceConnection = DatabaseConnection.fromJdbcUrl(source.jdbcUrl());
         DatabaseConnection targetConnection = DatabaseConnection.fromJdbcUrl(target.jdbcUrl());
-        try (Connection sourceDb = connect(source, false); Connection targetDb = connect(target, true)) {
+        try (Connection sourceDb = MySqlJdbc.connect(source); Connection targetDb = MySqlJdbc.connect(target, true)) {
             MySqlSchema.useUtc(sourceDb);
             MySqlSchema.useUtc(targetDb);
             sourceDb.setAutoCommit(false);
@@ -88,30 +86,6 @@ public class JdbcDatabaseMigrator {
                 detail == null ? "" : detail.code(), true, check).asSqlFailure(failure);
     }
 
-    private Connection connect(DatabaseInfo database, boolean optimizeBatchWrites) throws SQLException {
-        return DriverManager.getConnection(database.jdbcUrl(), connectionProperties(database, optimizeBatchWrites));
-    }
-
-    /**
-     * 只为目标连接启用批量改写。源连接负责流式读取，无需写入优化；目标连接关闭服务端预编译后，
-     * Connector/J 才能稳定地把 executeBatch 改写为一条多值 INSERT。单独传 Properties 还会覆盖
-     * JDBC URL 中的同名配置，避免页面输入的参数意外关闭迁移工具的批量策略。
-     */
-    static Properties connectionProperties(DatabaseInfo database, boolean optimizeBatchWrites) {
-        Properties properties = new Properties();
-        properties.setProperty("user", database.username());
-        properties.setProperty("password", database.password());
-        // TINYINT(1) is a numeric SQL type, not restricted to 0/1. Preserve its
-        // physical values instead of letting Connector/J coerce them to Boolean.
-        properties.setProperty("tinyInt1isBit", "false");
-        properties.setProperty("yearIsDateType", "false");
-        if (optimizeBatchWrites) {
-            properties.setProperty("rewriteBatchedStatements", "true");
-            properties.setProperty("useServerPrepStmts", "false");
-        }
-        return properties;
-    }
-
     private void recreateDatabase(Connection target, DatabaseConnection connection, MigrationJob job) throws SQLException {
         String database = ShellEscaper.sqlIdentifier(connection.database());
         job.log("正在删除并重建 DataEase 3.0 MySQL 数据库：" + connection.database() + "。");
@@ -145,7 +119,8 @@ public class JdbcDatabaseMigrator {
         String targetTable = MySqlSchema.qualifiedName(targetDatabase, table);
         String quotedColumns = String.join(", ", columns.stream().map(c -> ShellEscaper.sqlIdentifier(c.name())).toList());
         String placeholders = String.join(", ", columns.stream().map(column -> "?").toList());
-        String select = "SELECT " + quotedColumns + " FROM " + sourceTable;
+        String projection = String.join(", ", columns.stream().map(MySqlSchema.Column::selectExpression).toList());
+        String select = "SELECT " + projection + " FROM " + sourceTable;
         String insert = "INSERT INTO " + targetTable + " (" + quotedColumns + ") VALUES (" + placeholders + ")";
 
         job.log("正在迁移数据表：" + table + "。");
@@ -165,8 +140,10 @@ public class JdbcDatabaseMigrator {
                                 if (rows.wasNull()) write.setNull(position, java.sql.Types.INTEGER);
                                 else write.setInt(position, value);
                             }
-                            // MySQL TIME includes signed durations beyond 24 hours and microseconds.
-                            case "time", "timestamp" -> write.setString(position, rows.getString(position));
+                            // MariaDB Connector/J returns MySQL JSON as byte[] via getObject.
+                            // Binding that as binary fails with MySQL 3144, including sync task parameters.
+                            case "json", "date", "datetime", "time", "timestamp" ->
+                                    write.setString(position, rows.getString(position));
                             // An unsigned BIGINT can exceed Long.MAX_VALUE in a rewritten JDBC batch.
                             case "bigint" -> write.setBigDecimal(position, rows.getBigDecimal(position));
                             default -> write.setObject(position, rows.getObject(position));

@@ -111,6 +111,7 @@ public final class CommandFailure extends IllegalStateException {
             case "EXEC" -> "在容器内执行命令";
             case "NETWORK" -> "配置容器网络";
             case "IMAGE" -> "操作镜像";
+            case "FILES" -> "处理本机部署文件";
             case "DECTL" -> "更新本机 dectl";
             default -> "执行本机 Docker 操作";
         };
@@ -174,13 +175,15 @@ public final class CommandFailure extends IllegalStateException {
         NETWORK_PROJECT("容器与网络属于不同的 Compose 项目。", "请核对网络配置，确保 V2 与 V3 分别使用自己的网络。"),
         NETWORK_BUSY("网络仍有容器连接，无法移除。", "请核对剩余容器的归属，确认没有其他服务在使用该网络。"),
         IMAGE_DELETE("镜像不满足单独清理条件。", "请核对镜像标签和使用情况，保留共享镜像。"),
-        EXEC("该服务不支持本次容器内命令。", "请核对服务角色和版本，确认运维中心与 host-agent 使用同一版本的镜像。"),
+        EXEC("该服务不支持本次容器内命令。", "请核对服务角色和版本，确认容器来自当前实例的 Compose 部署。"),
         ARCHIVE("文件不在该服务允许传输的范围内。", "请核对目标容器的服务角色与版本。"),
-        SCRIPT("未找到可验证的 dectl 脚本或脚本校验不一致。", "请核对安装文件是否完整，并确认两个运维容器使用相同镜像。"),
+        SCRIPT("未找到可验证的 dectl 脚本或脚本校验不一致。", "请核对安装文件是否完整，确认 dectl 未被替换。"),
         OCCUPIED("宿主机已有同名命令，未覆盖。", "请先核对现有 dectl 所属版本和实际指向。"),
         LINK("未能确认 dectl 的归属或更新结果。", "请检查现有命令指向和宿主机命令目录的写入权限。"),
-        ENGINE("本机执行组件无法访问 Docker 服务。", "请核对 Docker 服务和 host-agent 的套接字挂载。"),
-        REQUEST("本机执行组件不支持该请求。", "请核对运维中心与 host-agent 的版本，并查看 host-agent 日志。");
+        FILE_OWNER("服务归属、数据挂载或运行状态与本次操作不符。", "请在实例管理核对部署目录、容器状态和数据卷挂载。"),
+        FILES("本机文件检查或读写失败。", "检查部署目录的权限、磁盘空间和符号链接，并查看 docker compose logs migration 中的操作名称。"),
+        ENGINE("本机执行组件无法访问 Docker 服务。", "请检查 Docker 服务和运维中心的套接字挂载。"),
+        REQUEST("本机执行组件不支持该请求。", "在运维中心部署目录执行 docker compose logs migration 查看具体原因。");
 
         final String reason;
         final String advice;

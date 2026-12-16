@@ -1,0 +1,98 @@
+#!/bin/bash
+# Invoked only by the supervisor, with an enumerated action and a configured
+# mount. Never evaluate a deployment's script, .env or command line as root.
+set -euo pipefail
+umask 077
+action=$1
+root=$2
+app=$3
+cd -- "$root"
+[[ "$(pwd -P)" == "$root" ]]
+real_dir() { [[ -d "$1" && "$(realpath -- "$1")" == "$root/$1" ]]; }
+regular() { [[ -f "$1" && ! -L "$1" && "$(stat -c %h -- "$1")" == 1 ]]; }
+absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
+check_gateway() {
+    real_dir "$1"
+    real_dir "$1/data"
+    regular "$1/data/member/snap/db"
+    [[ -s "$1/data/member/snap/db" ]]
+    unsafe=$(find "$1" -xdev ! -type d ! \( -type f -links 1 \) -print -quit)
+    [[ -z "$unsafe" ]]
+}
+mysql=data/mysql
+patch=.ops-v2-patch
+gateway=data/etcd_data
+case "$action" in
+    gateway-check|gateway-export)
+        check_gateway "$gateway"
+        if [[ "$action" == gateway-check ]]; then du -sb -- "$gateway" | cut -f 1; exit; fi
+        work=$(mktemp -d /tmp/de-gateway.XXXXXXXXXXXX)
+        trap 'rm -rf -- "$work"' EXIT
+        mkdir "$work/data"
+        cp -a -- "$gateway" "$work/data/"
+        chown -hR -- "$app:$app" "$work"
+        printf '%s' "$work"
+        trap - EXIT
+        ;;
+    gateway-import)
+        # Validate the entire replacement before switching. The original is
+        # kept in place until its verified successor has the expected owner.
+        next=.ops-gateway-next
+        previous=.ops-gateway-previous
+        check_gateway "$next"
+        real_dir data
+        absent "$previous"
+        [[ "$(stat -c %u -- "$next")" == "$app" ]]
+        trap 'rm -rf -- "$next"' EXIT
+        chown -hR -- 1001:0 "$next/data"
+        find "$next/data" -type d -exec chmod 700 -- {} +
+        find "$next/data" -type f -exec chmod 600 -- {} +
+        chmod 777 -- "$next"
+        if ! absent "$gateway"; then real_dir "$gateway"; mv -T -- "$gateway" "$previous"; fi
+        if ! mv -T -- "$next" "$gateway"; then
+            absent "$previous" || mv -T -- "$previous" "$gateway"
+            exit 1
+        fi
+        trap - EXIT
+        rm -rf -- "$previous"
+        ;;
+    mysql-check|mysql-copy)
+        real_dir "$mysql"
+        unsafe=$(find "$mysql" -type l ! \( -path data/mysql/mysql.sock -lname /var/run/mysqld/mysqld.sock \) -print -quit)
+        [[ -z "$unsafe" ]]
+        if [[ "$action" == mysql-check ]]; then du -sb -- "$mysql" | cut -f 1; exit; fi
+        real_dir "$patch"
+        regular "$patch/config-saved"
+        regular "$patch/release.next"
+        [[ -s "$patch/release.next" ]]
+        absent "$patch/mysql-next"
+        absent "$patch/mysql-original"
+        cp -aT --reflink=auto -- "$mysql" "$patch/mysql-next"
+        mv -T -- "$mysql" "$patch/mysql-original"
+        if ! mv -T -- "$patch/mysql-next" "$mysql"; then
+            mv -T -- "$patch/mysql-original" "$mysql"
+            exit 1
+        fi
+        ;;
+    mysql-restore)
+        real_dir data
+        real_dir "$patch/mysql-original"
+        absent "$patch/mysql-upgraded"
+        if ! absent "$mysql"; then real_dir "$mysql"; mv -T -- "$mysql" "$patch/mysql-upgraded"; fi
+        mv -T -- "$patch/mysql-original" "$mysql"
+        ;;
+    mysql-clean)
+        absent "$patch" && exit 0
+        real_dir "$patch"
+        absent "$patch/mysql-original"
+        real_dir "$mysql"
+        rm -rf -- "$patch/mysql-upgraded" "$patch/mysql-next"
+        ;;
+    archive)
+        real_dir .ops-install-claim
+        archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
+        shopt -s dotglob nullglob
+        mv -- "$root"/* "$archive/"
+        ;;
+    *) exit 1 ;;
+esac

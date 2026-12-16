@@ -169,7 +169,8 @@ final class OfflineComposeInstaller {
         rollback.addAll(List.of(resourceTmp, deployment, mysql));
         if (patch) {
             long bytes = Long.parseLong(host.capture(instance, credentials,
-                    "du -sb -- " + quote(backup.databaseDirectory())).split("\\s+")[0]);
+                    HostCommands.managedLocal(instance) ? HostCommands.localFiles(instance, "mysql-check")
+                            : "du -sb -- " + quote(backup.databaseDirectory())).split("\\s+")[0]);
             rollback.add(new UpgradeCapacity.Demand(backup.databaseDirectory(), "旧 MySQL 冷副本", bytes));
         }
         return UpgradeCapacity.requireSpace(host, instance, credentials, backup.repository(), backup.repositoryBytes(),

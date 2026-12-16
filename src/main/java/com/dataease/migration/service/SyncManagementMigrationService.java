@@ -9,7 +9,6 @@ import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -78,7 +77,7 @@ public class SyncManagementMigrationService {
 
     void execute(DatabaseInfo target, String targetInstallPath, MigrationJob job, boolean guardedScheduling) throws Exception {
         job.log("开始同步管理专项迁移。");
-        try (Connection connection = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password())) {
+        try (Connection connection = MySqlJdbc.connect(target)) {
             Set<String> existingTables = findExistingTables(connection);
             SyncSchemaStatus schemaStatus = classifyTables(existingTables);
             if (schemaStatus == SyncSchemaStatus.ABSENT) {
@@ -98,7 +97,7 @@ public class SyncManagementMigrationService {
     }
 
     public void validateSource(DatabaseInfo source) throws SQLException {
-        try (Connection connection = DriverManager.getConnection(source.jdbcUrl(), source.username(), source.password())) {
+        try (Connection connection = MySqlJdbc.connect(source)) {
             Set<String> existing = findExistingTables(connection);
             if (classifyTables(existing) == SyncSchemaStatus.PARTIAL) {
                 Set<String> missing = new TreeSet<>(REQUIRED_TABLES);

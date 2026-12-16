@@ -22,6 +22,7 @@
         <frontend.skip>false</frontend.skip>
         <httpclient5.version>5.5.2</httpclient5.version>
         <httpcore5.version>5.3.6</httpcore5.version>
+        <mariadb.version>4.0.0</mariadb.version>
         <sqlite-jdbc.version>3.53.4.0</sqlite-jdbc.version>
     </properties>
 
@@ -52,9 +53,9 @@
             <version>0.2.20</version>
         </dependency>
         <dependency>
-            <groupId>com.mysql</groupId>
-            <artifactId>mysql-connector-j</artifactId>
-            <version>9.2.0</version>
+            <groupId>org.mariadb.jdbc</groupId>
+            <artifactId>mariadb-java-client</artifactId>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.bouncycastle</groupId>

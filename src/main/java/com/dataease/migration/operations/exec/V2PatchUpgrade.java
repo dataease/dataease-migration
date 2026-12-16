@@ -60,6 +60,10 @@ final class V2PatchUpgrade {
     }
 
     private void checkMysqlDataLinks(Map<String, Object> i, Map<String, String> c) throws Exception {
+        if (HostCommands.managedLocal(i)) {
+            host.capture(i, c, HostCommands.localFiles(i, "mysql-check"));
+            return;
+        }
         // The stock MySQL image keeps this runtime socket link even after a clean shutdown.
         String unsafe = host.capture(i, c, workingDirectory(i) + """
                 find data/mysql -type l ! \\( -path data/mysql/mysql.sock -lname /var/run/mysqld/mysqld.sock \\) -print -quit
@@ -107,7 +111,8 @@ final class V2PatchUpgrade {
         log.accept("内置 MySQL 已正常停止，正在保留升级前的数据目录并复制升级副本。");
         checkMysqlDataLinks(i, c);
         try {
-            host.run(i, c, workingDirectory(i) + """
+            if (HostCommands.managedLocal(i)) host.capture(i, c, HostCommands.localFiles(i, "mysql-copy"));
+            else host.run(i, c, workingDirectory(i) + """
                     test -f .ops-v2-patch/config-saved
                     test -s .ops-v2-patch/release.next
                     cp -a --reflink=auto -- data/mysql .ops-v2-patch/mysql-next
@@ -116,10 +121,12 @@ final class V2PatchUpgrade {
             if (HostCommands.uncertainCompletion(failure)) throw failure;
             throw new IllegalStateException("复制旧 MySQL 数据目录失败，请核对目标磁盘余量、目录权限和回退文件。", failure);
         }
-        log.accept("旧 MySQL 数据目录已复制，正在切换数据目录和部署配置。");
-        host.run(i, c, workingDirectory(i) + """
+        log.accept("旧 MySQL 数据目录已复制，正在切换部署配置。");
+        String switchData = HostCommands.managedLocal(i) ? "" : """
                 mv -T -- data/mysql .ops-v2-patch/mysql-original
                 mv -T -- .ops-v2-patch/mysql-next data/mysql
+                """;
+        host.run(i, c, workingDirectory(i) + switchData + """
                 mv -fT -- .ops-v2-patch/env.next .env
                 mv -fT -- .ops-v2-patch/application.next conf/application.yml
                 mv -fT -- .ops-v2-patch/release.next .ops-compose-release.yml
@@ -135,8 +142,10 @@ final class V2PatchUpgrade {
                 """);
         if (journal.isEmpty()) return;
         if (!host.capture(i, c, workingDirectory(i)
-                + "if test -d .ops-v2-patch/mysql-original; then printf present; fi").isEmpty())
+                + "if test -d .ops-v2-patch/mysql-original; then printf present; fi").isEmpty()) {
             stopMysql(i, c);
+            if (HostCommands.managedLocal(i)) host.capture(i, c, HostCommands.localFiles(i, "mysql-restore"));
+        }
         host.run(i, c, workingDirectory(i) + """
                 if test -f .ops-v2-patch/config-saved; then
                     cp -a -- .ops-v2-patch/env.before .ops-v2-patch/env.restore
@@ -162,6 +171,7 @@ final class V2PatchUpgrade {
     }
 
     void removeRecoveredJournal(Map<String, Object> i, Map<String, String> c) throws Exception {
+        if (HostCommands.managedLocal(i)) host.capture(i, c, HostCommands.localFiles(i, "mysql-clean"));
         host.run(i, c, workingDirectory(i) + """
                 test ! -L .ops-v2-patch && test ! -e .ops-v2-patch/mysql-original
                 rm -rf -- .ops-v2-patch

@@ -160,11 +160,8 @@ uninstall() {
     compose version --short >/dev/null
     umask 077
     if [[ "${OPERATIONS_LOCAL_HOST:-}" == true && -S /run/dataease-host/docker.sock ]]; then
-        # A bind mount cannot be renamed. Archive its contents, including hidden files.
-        archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
-        cd -- "$archive"
-        shopt -s dotglob nullglob
-        mv -- "$root"/* "$archive/"
+        # The local supervisor archives the bind mount after verifying teardown.
+        return 0
     else
         archive=$(mktemp -d "$(dirname -- "$root")/.dataease-uninstalled-XXXXXXXX")
         cd -- "$archive"

@@ -10,7 +10,6 @@ import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -43,7 +42,7 @@ public class TargetDatabaseUpgradeService {
 
     public void execute(DatabaseInfo target, MigrationJob job) throws SQLException {
         job.log("开始在目标端数据库执行升级 SQL。");
-        try (Connection connection = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password())) {
+        try (Connection connection = MySqlJdbc.connect(target)) {
             Set<String> tables = tables(connection);
             validateCore(tables);
             boolean enterprise = hasPermissions(tables);
@@ -135,7 +134,7 @@ public class TargetDatabaseUpgradeService {
 
     private static Connection connectForCheck(DatabaseInfo database, String side) throws SQLException {
         try {
-            return DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password());
+            return MySqlJdbc.connect(database);
         } catch (SQLException failure) {
             var detail = OperationDiagnostic.find(failure);
             if (detail == null) throw failure;

@@ -126,7 +126,7 @@ public class BackupService {
         if (!roots.contains(ComposeManager.ETCD_DATA))
             throw new IllegalArgumentException("网关 etcd 数据未纳入资源范围，请核对网关与 MySQL 的数据目录挂载。");
         roots.forEach(BackupService::safeRelative);
-        checkResourceLinks(instance, credentials, archiveArguments(roots));
+        checkResourceLinks(instance, credentials, archiveArguments(instance, roots));
     }
 
     public Map<String, Object> create(
@@ -287,11 +287,14 @@ public class BackupService {
         var roots = resourceRoots(instance, credentials, !vendor, vendor);
         if (roots.isEmpty()) throw new IllegalArgumentException("无法确认升级保护备份的资源范围。");
         roots.forEach(BackupService::safeRelative);
-        String arguments = String.join(" ", roots.stream().map(HostCommands::quote).toList());
-        String size = host.capture(instance, credentials, "cd " + quote(path(text(instance, "path", "")))
+        String arguments = archiveArguments(instance, roots);
+        String size = arguments.isEmpty() ? "0" : host.capture(instance, credentials, "cd " + quote(path(text(instance, "path", "")))
                 + " && du -sb --total -- " + arguments);
         long resources = Math.addExact(Long.parseLong(size.lines().reduce((a, b) -> b).orElseThrow().split("\\s+")[0]),
                 16 * UpgradeCapacity.MIB);
+        if (separateGateway(instance, roots))
+            resources = Math.addExact(resources, Long.parseLong(host.capture(instance, credentials,
+                    HostCommands.localFiles(instance, "gateway-check"))));
         long db;
         try (var connection = database.connect(instance, credentials); var statement = connection.createStatement()) {
             statement.setQueryTimeout(15);
@@ -630,6 +633,13 @@ public class BackupService {
         }
         List<Path> protectedPaths = new ArrayList<>();
         for (String source : sources) {
+            if (HostCommands.managedLocal(target)) {
+                // The MySQL UID can be the only account allowed to enter
+                // this directory. Resolve the mount itself without opening it.
+                String resolved = host.capture(target, c, "realpath -- " + quote(source));
+                protectedPaths.add(Path.of(path(resolved)));
+                continue;
+            }
             String canonical =
                     host.capture(
                             target,
@@ -693,6 +703,7 @@ public class BackupService {
                 excluded.add("data/" + source.substring((path + "/data/").length()).split("/")[0]);
         }
         List<String> roots = new ArrayList<>();
+        if (HostCommands.managedLocal(i)) host.capture(i, c, HostCommands.localFiles(i, "resources"));
         String children =
                 host.capture(
                         i,
@@ -731,12 +742,21 @@ public class BackupService {
         return roots;
     }
 
-    private static String archiveArguments(List<String> roots) {
-        return String.join(" ", roots.stream().map(HostCommands::quote).toList());
+    // The non-root JVM never reads or changes the live etcd directory.
+    private static boolean separateGateway(Map<String, Object> instance, List<String> roots) {
+        return HostCommands.managedLocal(instance) && ComposeManager.isVendorEnterprise(instance)
+                && roots.contains(ComposeManager.ETCD_DATA);
+    }
+
+    private static String archiveArguments(Map<String, Object> instance, List<String> roots) {
+        boolean separate = separateGateway(instance, roots);
+        return String.join(" ", roots.stream().filter(root -> !separate || !ComposeManager.ETCD_DATA.equals(root))
+                .map(HostCommands::quote).toList());
     }
 
     private void checkResourceLinks(Map<String, Object> instance, Map<String, String> credentials, String args)
             throws Exception {
+        if (args.isEmpty()) return;
         String link = host.capture(instance, credentials, "cd " + quote(path(text(instance, "path", "")))
                 + " && find " + args + " -type l -print -quit");
         if (!link.isBlank())
@@ -753,9 +773,17 @@ public class BackupService {
             Map<String, Object> i, Map<String, String> c, List<String> roots, Path output)
             throws Exception {
         String temporary = "/tmp/deops-backup-" + UUID.randomUUID() + ".tar.gz";
-        String args = archiveArguments(roots);
+        String args = archiveArguments(i, roots);
+        String staging = "";
         try {
             checkResourceLinks(i, c, args);
+            if (separateGateway(i, roots)) {
+                String snapshot = host.capture(i, c, HostCommands.localFiles(i, "gateway-export"));
+                if (!snapshot.matches("/tmp/de-gateway[.][A-Za-z0-9]{12}"))
+                    throw new IllegalStateException("未取得网关备份临时目录。");
+                staging = snapshot;
+                args += " -C " + quote(staging) + " -- " + quote(ComposeManager.ETCD_DATA);
+            } else args = "-- " + args;
             host.run(
                     i,
                     c,
@@ -763,7 +791,7 @@ public class BackupService {
                             + quote(text(i, "path", ""))
                             + " -czf "
                             + quote(temporary)
-                            + " -- "
+                            + " "
                             + args,
                     line -> {});
             host.download(i, c, temporary, output);
@@ -780,7 +808,8 @@ public class BackupService {
             }
         } finally {
             try {
-                host.run(i, c, "rm -f -- " + quote(temporary), line -> {});
+                host.run(i, c, "rm -f -- " + quote(temporary)
+                        + (staging.isEmpty() ? "" : "; rm -rf -- " + quote(staging)), line -> {});
             } catch (Exception ignored) {
             }
         }
@@ -818,7 +847,20 @@ public class BackupService {
                             + " -xzf "
                             + quote(remote + "/resources.tar.gz"),
                     line -> {});
-            if (roots.contains(ComposeManager.ETCD_DATA) && ComposeManager.isVendorEnterprise(i)) {
+            if (separateGateway(i, roots)) {
+                String next = quote(path(text(i, "path", "")) + "/.ops-gateway-next");
+                host.run(i, c, "mkdir -m 700 -- " + next, line -> {});
+                try {
+                    host.run(i, c, "cp -aT -- " + quote(remote + "/content/" + ComposeManager.ETCD_DATA)
+                            + " " + next, line -> {});
+                    host.capture(i, c, HostCommands.localFiles(i, "gateway-import"));
+                } finally {
+                    // A successful switch consumes this directory. Never delete a
+                    // staging directory from another attempt if mkdir failed.
+                    host.run(i, c, "rm -rf -- " + next, line -> {});
+                }
+                roots = roots.stream().filter(root -> !ComposeManager.ETCD_DATA.equals(root)).toList();
+            } else if (roots.contains(ComposeManager.ETCD_DATA) && ComposeManager.isVendorEnterprise(i)) {
                 String etcd = quote(remote + "/content/" + ComposeManager.ETCD_DATA + "/data");
                 host.run(i, c, "chown -R 1001:0 -- " + etcd
                         + " && find " + etcd + " -type d -exec chmod 700 -- {} +"

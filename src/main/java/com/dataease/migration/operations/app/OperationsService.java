@@ -479,7 +479,7 @@ public final class OperationsService {
 
     private static void requireManagementMode(Map<String, Object> instance) {
         if (HostCommands.REMOTE_ONLY && "local".equals(instance.get("connection")))
-            throw conflict("当前仅支持 SSH 连接。管理本机请切回默认的双容器部署。");
+            throw conflict("当前仅支持 SSH 连接。管理本机请切回默认的本机管理配置。");
     }
 
     private static String serverKey(Map<String, Object> record) {
@@ -1617,35 +1617,42 @@ public final class OperationsService {
                         && !uncertainCompletion(failure)) {
                     Map<String, Object> originalSource = source(command);
                     try {
-                        appendLog(taskId, "迁移中止，正在恢复迁移前运行的 V2 服务。");
+                        // Keep the original failureStage for diagnosis while recovery is in progress.
+                        beginStage(taskId, "恢复迁移前的 V2 服务", (int) number(failedTask, "progress"));
                         if (sameHostMigration(command)) {
                             var failedTarget = store.get("instances", text(store.get("tasks", taskId), "targetId"));
-                            if (!text(failedTarget, "databaseIdentity").isBlank())
+                            if (!text(failedTarget, "databaseIdentity").isBlank()) {
+                                log.accept("先核对并停止同机 V3 应用和配套服务。");
                                 execution.stopFailedMigrationTarget(failedTarget, secrets(failedTarget), log);
+                            }
                         }
+                        log.accept("按停服前的清单启动 V2 服务并核验运行状态。");
                         execution.restoreMigrationSource(originalSource, secrets(originalSource), sourceRunningBeforeMigration, log);
                         if (sourceRunningBeforeMigration.contains(text(originalSource, "applicationService")))
                             setInstance(originalSource, obj("status",
                                     "isolated".equals(text(originalSource, "accessMode")) ? "隔离运行" : "运行中",
                                     "automationCheckedAt", ""));
+                        updateCurrentStage(taskId, "已恢复迁移前运行的 V2 服务。", true);
                         sourceRecovery = " 已恢复迁移前运行的 V2 服务。";
                     } catch (Exception recoveryFailure) {
                         failure.addSuppressed(recoveryFailure);
                         interrupted |= hasInterruptCause(recoveryFailure);
                         setInstance(originalSource, obj("status", "待检查"));
                         sourceRecovery = " 未能确认 V2 恢复，请检查源服务。";
-                        appendLog(taskId, "未能确认 V2 服务恢复：" + safeError(recoveryFailure, command));
+                        markStageFailed(taskId, "未能确认 V2 服务恢复：" + safeError(recoveryFailure, command));
                     }
                 }
                 if (targetRunningBeforeMigration != null && !changed && !uncertainCompletion(failure)) {
                     Map<String, Object> originalTarget = map(task, "targetInstanceSnapshot");
                     try {
+                        beginStage(taskId, "恢复迁移前的 V3 服务状态", (int) number(failedTask, "progress"));
                         recoverTargetServices(taskId, originalTarget, secrets(originalTarget), targetRunningBeforeMigration, log);
+                        updateCurrentStage(taskId, "未写入目标数据，已核对 V3 服务状态。", true);
                         targetRestored = true;
                     } catch (Exception recoveryFailure) {
                         failure.addSuppressed(recoveryFailure);
                         interrupted |= hasInterruptCause(recoveryFailure);
-                        appendLog(taskId, "未能确认 V3 恢复：" + safeError(recoveryFailure, command));
+                        markStageFailed(taskId, "未能确认 V3 恢复：" + safeError(recoveryFailure, command));
                     }
                 }
                 boolean needsReconciliation = MUTATIONS.contains(kind) && uncertainCompletion(failure)

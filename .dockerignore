@@ -3,8 +3,10 @@
 !pom.xml
 !docker/
 !docker/maven-settings.xml
-!docker/host-agent.go
+!docker/*.go
+docker/*_test.go
 !docker/setup-code
+!docker/local-files
 !src/
 !src/**
 !frontend/

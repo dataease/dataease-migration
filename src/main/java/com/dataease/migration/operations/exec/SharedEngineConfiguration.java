@@ -210,7 +210,7 @@ final class SharedEngineConfiguration {
     private static DatabaseConnection route(Map<String, String> credentials) {
         String url = credentials.getOrDefault("runtimeDbUrl", "");
         if (url.isBlank()) throw new IllegalArgumentException("未识别应用实际元数据库连接");
-        return DatabaseConnection.fromJdbcUrl(url.replaceFirst("^jdbc:mariadb:", "jdbc:mysql:"));
+        return DatabaseConnection.fromJdbcUrl(url);
     }
 
     private static boolean matches(Map<String, Object> config, DatabaseConnection route) {
