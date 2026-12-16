@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -143,7 +142,7 @@ public class PluginMigrationService {
                                boolean reportUnsupportedPlugins) throws Exception {
         List<PluginDefinition> plugins = loadPlugins(pluginIds, pluginJars, targetInstallPath);
         List<String> unsupportedPlugins;
-        try (Connection connection = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password())) {
+        try (Connection connection = MySqlJdbc.connect(target)) {
             boolean originalAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
             try {

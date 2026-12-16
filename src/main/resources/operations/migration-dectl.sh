@@ -23,6 +23,14 @@ source_command() {
         grep -Fqx -- 'DE_RUNNING_BASE=${DE_BASE}/dataease2.0' "$file"
 }
 
+target_command() {
+    # A pending migration may have installed its verified CLI before the
+    # supervisor took over local uninstall archiving.
+    local digest
+    digest=$(sha256sum -- "$target" | cut -d' ' -f1) || return 1
+    [[ "$digest" == "$expected" || "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
+}
+
 [[ -d "$bin" && -w "$bin" ]] || result denied
 if exists "$system/dectl" && ! points_to "$system/dectl" /usr/local/bin/dectl; then
     result occupied
@@ -40,8 +48,7 @@ fi
    ! -L "$target_root/.ops-runtime" && ! -L "$target_root/.ops-runtime/compose-project" &&
    -f "$target_root/.ops-runtime/compose-project" &&
    "$(cat -- "$target_root/.ops-runtime/compose-project")" == "$project" &&
-   -f "$target" && -x "$target" && ! -L "$target" &&
-   "$(sha256sum -- "$target" | cut -d' ' -f1)" == "$expected" ]] || result invalid
+   -f "$target" && -x "$target" && ! -L "$target" ]] && target_command || result invalid
 
 # All replacements are local to the same filesystem. Keep the original V2
 # command intact for compensation if the acceptance transaction cannot commit.

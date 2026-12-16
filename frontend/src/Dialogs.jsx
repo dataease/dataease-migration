@@ -20,7 +20,7 @@ import {
 } from "./components";
 import { api, post, put, uploadFile } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS, instanceEnvironment } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
 import TaskExecution from "./TaskExecution";
 
 export function Login({ session, onLogin }) {
@@ -855,6 +855,9 @@ export function TaskDialog({
   const registeredTarget = task.currentTarget === false ? null
     : state.instances.find((item) => item.id === task.targetId);
   const target = registeredTarget || task.targetInstanceSnapshot;
+  const migrationReminder = task.sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
+    ? "请核对迁移结果和 V3 企业授权。自动核验不含授权检查。"
+    : "请确认迁移结果。";
   const retryInstall = plannedInstall && awaitingDecision && registeredTarget?.status === "待验收"
     && registeredTarget.accessMode === "isolated";
   const execute = async (action, mode = releaseMode) => {
@@ -1027,7 +1030,7 @@ export function TaskDialog({
                   </>
                 ) : releaseMode === "open" ? (
                   <>
-                    请确认迁移结果。复核通过后开放 V3 {businessEntry}，自动任务保持暂停。
+                    {migrationReminder}复核通过后开放 V3 {businessEntry}，自动任务保持暂停。
                     {task.stages?.some((stage) => stage.status === "failed") && (
                       <Button small disabled={busy} onClick={() => execute("complete", "isolated")}>
                         改为验收并保持隔离
@@ -1035,8 +1038,8 @@ export function TaskDialog({
                     )}
                   </>
                 ) : task.restorePurpose === "rehearsal"
-                  ? "请确认迁移结果。演练环境继续隔离，自动任务保持暂停。"
-                  : "请确认迁移结果。V3 将保持隔离，之后可在实例管理中开放业务访问。"}
+                  ? migrationReminder + "演练环境继续隔离，自动任务保持暂停。"
+                  : migrationReminder + "V3 将保持隔离，之后可在实例管理中开放业务访问。"}
               </Notice>
             )}
             {awaitingDecision && !plannedInstall && !plannedMigration && (

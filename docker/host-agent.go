@@ -1,4 +1,4 @@
-// Local Compose companion. No TCP listener or general-purpose command endpoint.
+// Local executor. No TCP listener or general-purpose command endpoint.
 // Container operations are scoped to the two mounted DataEase deployments.
 package main
 
@@ -24,7 +24,8 @@ import (
 
 const socket = "/run/dataease-host/docker.sock"
 const project = "com.docker.compose.project"
-const link = "/run/host-bin/dectl"
+const private = "/run/de-private"
+const link = private + "/host-bin/dectl"
 
 var dectlHash string // embedded by the image build
 var migrationProject = regexp.MustCompile("^deops-v3-[0-9a-f]{12}$")
@@ -59,7 +60,7 @@ func transport(path string) *http.Transport {
 	}, DisableCompression: true}
 }
 
-var daemon = transport("/run/engine.sock")
+var daemon = transport(private + "/engine.sock")
 
 func inspect(path string, dst any) bool {
 	client := http.Client{Transport: daemon, Timeout: 5 * time.Second}
@@ -471,6 +472,14 @@ func refuse(w http.ResponseWriter, status int, action, reason string) {
 }
 
 func local(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/deops/identity" && (r.Method == "GET" || r.Method == "POST") {
+		if hash, err := localIdentity(r.Method == "POST"); err == nil {
+			fmt.Fprint(w, hash)
+		} else {
+			refuse(w, http.StatusConflict, "FILES", "FILES")
+		}
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/deops/ready" {
 		var engine struct{ ID string }
 		if inspect("info", &engine) && engine.ID != "" {
@@ -481,7 +490,7 @@ func local(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/deops/dectl/check" {
-		for _, name := range []string{link, "/run/system-bin/dectl"} {
+		for _, name := range []string{link, private + "/system-bin/dectl"} {
 			if _, err := os.Lstat(name); !os.IsNotExist(err) {
 				fmt.Fprint(w, "occupied")
 				return
@@ -506,7 +515,8 @@ func local(w http.ResponseWriter, r *http.Request) {
 				action, expected = "check", ""
 			}
 			cmd := exec.Command("/usr/local/sbin/de-migration-dectl", action, roots["v2"], roots["v3"],
-				expected, dectlHash, "/run/host-bin", "/run/system-bin")
+				expected, dectlHash, private+"/host-bin", private+"/system-bin")
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
 			if data, err := cmd.Output(); err == nil {
 				w.Write(data)
 				return
@@ -536,28 +546,7 @@ func local(w http.ResponseWriter, r *http.Request) {
 	refuse(w, http.StatusConflict, "DECTL", "LINK")
 }
 
-func main() {
-	if strings.HasPrefix(roots["v2"]+"/", roots["v3"]+"/") || strings.HasPrefix(roots["v3"]+"/", roots["v2"]+"/") {
-		log.Fatal("DataEase installation directories must be separate")
-	}
-	if len(os.Args) > 1 && os.Args[1] == "check" {
-		client := http.Client{Transport: transport(socket), Timeout: 3 * time.Second}
-		res, err := client.Get("http://localhost/deops/ready")
-		if err != nil || res.StatusCode != 200 {
-			os.Exit(1)
-		}
-		return
-	}
-	if st, err := os.Lstat(socket); err == nil && st.Mode()&os.ModeSocket != 0 {
-		os.Remove(socket)
-	}
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err = os.Chmod(socket, 0600); err != nil {
-		log.Fatal(err)
-	}
+func agentServer() *http.Server {
 	engine, _ := url.Parse("http://localhost")
 	proxy := httputil.NewSingleHostReverseProxy(engine)
 	proxy.Transport = daemon
@@ -566,6 +555,7 @@ func main() {
 		refuse(w, http.StatusBadGateway, "DOCKER", "ENGINE")
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/deops/files/", localFiles)
 	mux.HandleFunc("/deops/", local)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		path := version.ReplaceAllString(r.URL.Path, "/")
@@ -581,6 +571,5 @@ func main() {
 		r.URL.RawPath = ""
 		proxy.ServeHTTP(w, r)
 	})
-	server := http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(server.Serve(ln))
+	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 }

@@ -180,6 +180,30 @@ public final class ArchiveSupport {
         extract(archive, directory, true);
     }
 
+    /** Merge into a mounted deployment without chmod/chown on installer-owned directories. */
+    public static void mergeResources(Path archive, Path directory, Set<String> allowed) throws Exception {
+        Path root = directory.toAbsolutePath().normalize();
+        Files.createDirectories(root);
+        if (!root.toRealPath().equals(root)) throw new IOException("目标资源路径含符号链接");
+        Path staging = Files.createTempDirectory(root, ".ops-resources-");
+        try {
+            extractResources(archive, staging);
+            try (var entries = Files.list(staging)) {
+                if (entries.anyMatch(p -> !allowed.contains(p.getFileName().toString()) || !Files.isDirectory(p)))
+                    throw new IOException("迁移归档包含目标范围外的资源");
+            }
+            try (var files = Files.walk(staging)) {
+                for (Path source : files.skip(1).toList()) {
+                    Path target = destination(root, staging.relativize(source).toString());
+                    if (Files.isDirectory(source)) Files.createDirectories(target);
+                    else Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        } finally {
+            deleteTree(staging);
+        }
+    }
+
     private static void extract(Path archive, Path directory, boolean backupResources) throws Exception {
         Path root = directory.toAbsolutePath().normalize();
         Files.createDirectories(root);

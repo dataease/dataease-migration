@@ -5,6 +5,7 @@ import com.dataease.migration.model.DatabaseInfo;
 import com.dataease.migration.model.MigrationRequest;
 import com.dataease.migration.model.ServerInfo;
 import com.dataease.migration.operations.core.OperationDiagnostic;
+import com.dataease.migration.operations.media.ArchiveSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -22,6 +23,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -262,7 +264,7 @@ public class MigrationService {
         if (targetLocal) {
             job.log("目标端地址 " + target.host() + " 属于本机，直接写入本地安装目录，不建立 SSH 连接。");
             stepStartedNanos = System.nanoTime();
-            extractArchiveLocally(target, localArchive, job);
+            extractArchiveLocally(target.installPath() + "/data", localArchive, Set.of(DATA_DIRECTORIES), job);
             logElapsed(job, "目标端本地文件解压", stepStartedNanos);
             stepStartedNanos = System.nanoTime();
             copyPluginsLocally(target, job);
@@ -318,9 +320,7 @@ public class MigrationService {
         String targetLogParent = target.installPath() + "/logs/sync-task";
         stepStartedNanos = System.nanoTime();
         if (targetLocal) {
-            executeLocal("mkdir -p " + ShellEscaper.quote(targetLogParent)
-                    + " && tar -C " + ShellEscaper.quote(targetLogParent)
-                    + " -xzf " + ShellEscaper.quote(localArchive.toString()), job);
+            extractArchiveLocally(targetLogParent, localArchive, Set.of("task-handler-log"), job);
         } else {
             ssh.upload(target, localArchive, remoteArchive);
             ssh.execute(target, "mkdir -p " + ShellEscaper.quote(targetLogParent)
@@ -331,11 +331,14 @@ public class MigrationService {
         job.log("同步任务日志迁移完成。");
     }
 
-    private void extractArchiveLocally(ServerInfo target, Path localArchive, MigrationJob job) throws Exception {
-        String targetDataDirectory = target.installPath() + "/data";
-        executeLocal("mkdir -p " + ShellEscaper.quote(targetDataDirectory)
-                + " && tar -C " + ShellEscaper.quote(targetDataDirectory)
-                + " -xzf " + ShellEscaper.quote(localArchive.toString()), job);
+    private void extractArchiveLocally(String directory, Path archive, Set<String> allowed, MigrationJob job)
+            throws Exception {
+        if ("true".equals(System.getenv("OPERATIONS_LOCAL_HOST"))) {
+            ArchiveSupport.mergeResources(archive, Path.of(directory), allowed);
+            return;
+        }
+        executeLocal("mkdir -p " + ShellEscaper.quote(directory) + " && tar -C " + ShellEscaper.quote(directory)
+                + " -xzf " + ShellEscaper.quote(archive.toString()), job);
     }
 
     private void copyPluginsLocally(ServerInfo target, MigrationJob job) throws Exception {
@@ -523,15 +526,19 @@ public class MigrationService {
             String check = (stage.equals(Phase.SYNC.title()) ? "同步管理转换脚本" : "V3 结构升级脚本")
                     + (ordinal.find() ? "第 " + ordinal.group(1) + " 条语句" : "");
             String reason = detail == null ? "目标库执行升级语句失败。" : detail.reason();
+            String advice = detail == null ? "核对目标库表结构、升级记录和执行权限。" : detail.advice();
             if (script.getCause() instanceof java.sql.SQLException sql && sql.getErrorCode() == 1060) {
                 var column = java.util.regex.Pattern.compile(
                         "(?i):\\s*ALTER\\s+TABLE\\s+`?([a-z_][a-z0-9_]{0,63})`?\\s+ADD\\s+(?:COLUMN\\s+)?`?([a-z_][a-z0-9_]{0,63})`?\\s+")
                         .matcher(java.util.Objects.toString(script.getMessage(), ""));
-                if (column.find()) reason = "目标表 " + column.group(1) + " 的字段 " + column.group(2) + " 已存在。";
+                if (column.find()) {
+                    reason = "目标表 " + column.group(1) + " 的字段 " + column.group(2) + " 已存在。";
+                    if (stage.equals(Phase.SCHEMA.title())) {
+                        advice = "V3 正在转换从 V2 复制的表。请先核对 V2 中该字段的定义及变更记录，再检查升级脚本是否重复添加。请勿直接删除业务字段。";
+                    }
+                }
             }
-            return new OperationDiagnostic(stage, reason,
-                    detail == null ? "核对目标库表结构、升级记录和执行权限。" : detail.advice(),
-                    detail == null ? "" : detail.code(), true, check);
+            return new OperationDiagnostic(stage, reason, advice, detail == null ? "" : detail.code(), true, check);
         }
         if (detail != null) return detail;
         String message = java.util.Objects.toString(error.getMessage(), "");
