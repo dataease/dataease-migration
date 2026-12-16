@@ -1,5 +1,5 @@
 // Local Compose companion. No TCP listener or general-purpose command endpoint.
-// Only the two DataEase projects are eligible for container operations.
+// Container operations are scoped to the two mounted DataEase deployments.
 package main
 
 import (
@@ -34,7 +34,9 @@ var roots = map[string]string{
 }
 var version = regexp.MustCompile("^/v[0-9]+[.][0-9]+/")
 var objectID = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
-var service = regexp.MustCompile("^(dataease|mysql([-_]?(de|[23]))?[0-9]*|etcd|apisix|api|task-actuator)$")
+var projectName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]*$")
+var imageID = regexp.MustCompile("^sha256:[a-f0-9]{64}$")
+var helperMkdir = regexp.MustCompile("^umask 077; mkdir '/tmp/deops-http-[a-f0-9-]{36}'$")
 var helper = regexp.MustCompile("^/tmp/deops-http-[a-f0-9-]{36}(/(request[.]sealed|upload[.]jar|bridge[.]jar))?$")
 
 // Only the operator's explicit Compose mounts are eligible, never a request-supplied path.
@@ -69,16 +71,84 @@ func inspect(path string, dst any) bool {
 	return resp.StatusCode == 200 && json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(dst) == nil
 }
 
-func owned(labels map[string]string) bool {
-	dir := labels[project+".working_dir"]
-	return (dir == roots["v2"] || dir == roots["v3"]) && objectID.MatchString(labels[project]) && service.MatchString(labels["com.docker.compose.service"])
+// The vendor installer substitutes the database host for the Compose service
+// name. Service and container names are not reliable indicators of a role.
+func repository(image string) string {
+	name, _, _ := strings.Cut(filepath.Base(image), ":")
+	name, _, _ = strings.Cut(name, "@")
+	switch name {
+	case "dataease", "mysql", "etcd", "apisix", "de-playwright-api", "dataease-sync-task", "sync-task-actuator":
+		return name
+	}
+	return ""
 }
 
-func container(id string) bool {
-	var data struct {
-		Config struct{ Labels map[string]string }
+type deployment struct {
+	Image  string
+	Labels map[string]string
+}
+
+// Managed enterprise installs pin their project even while all services are
+// stopped. Never fall back to labels if the marker exists but cannot be read.
+func pinnedProject(root string) (string, bool) {
+	file := root + "/.ops-runtime/compose-project"
+	if !bound(root, file) {
+		return "", true
 	}
-	return objectID.MatchString(id) && inspect("containers/"+id+"/json", &data) && owned(data.Config.Labels)
+	st, err := os.Lstat(file)
+	if os.IsNotExist(err) {
+		return "", false
+	}
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 256 {
+		return "", true
+	}
+	value, err := os.ReadFile(file)
+	if err != nil {
+		return "", true
+	}
+	return strings.TrimSpace(string(value)), true
+}
+
+// A nonempty result is a stable refusal code. Never pass engine output,
+// request arguments or installation paths through the error channel.
+func (d deployment) refusal() string {
+	dir, name := d.Labels[project+".working_dir"], d.Labels[project]
+	if dir != roots["v2"] && dir != roots["v3"] {
+		return "ROOT"
+	}
+	if !projectName.MatchString(name) || !objectID.MatchString(d.Labels["com.docker.compose.service"]) {
+		return "LABEL"
+	}
+	if strings.EqualFold(d.Labels["com.docker.compose.oneoff"], "true") {
+		return "ONE_OFF"
+	}
+	if pinned, present := pinnedProject(dir); present {
+		if !projectName.MatchString(pinned) {
+			return "PROJECT_RECORD"
+		}
+		if pinned != name {
+			return "PROJECT"
+		}
+	}
+	if files := d.Labels[project+".config_files"]; files != "" {
+		for _, file := range strings.Split(files, ",") {
+			if filepath.Dir(file) != dir || !bound(dir, file) {
+				return "CONFIG"
+			}
+		}
+	}
+	if repository(d.Image) == "" {
+		return "IMAGE"
+	}
+	return ""
+}
+
+func container(id string) (deployment, string) {
+	var data struct{ Config deployment }
+	if !objectID.MatchString(id) || !inspect("containers/"+id+"/json", &data) {
+		return deployment{}, "INSPECT"
+	}
+	return data.Config, data.Config.refusal()
 }
 
 func readBody(r *http.Request, dst any) bool {
@@ -108,9 +178,9 @@ func bound(root, src string) bool {
 	return true
 }
 
-func create(r *http.Request) bool {
+func create(r *http.Request) string {
 	var spec struct {
-		Labels     map[string]string
+		deployment
 		HostConfig struct {
 			Privileged, PublishAllPorts, UseAPISocket                                               bool
 			NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode, CgroupnsMode, Runtime, VolumeDriver string
@@ -121,30 +191,46 @@ func create(r *http.Request) bool {
 				BindOptions  struct{ Propagation string }
 			}
 		}
+		NetworkingConfig struct{ EndpointsConfig map[string]json.RawMessage }
 	}
-	if !readBody(r, &spec) || !owned(spec.Labels) {
-		return false
+	if !readBody(r, &spec) {
+		return "REQUEST"
+	}
+	if reason := spec.refusal(); reason != "" {
+		return reason
 	}
 	h := spec.HostConfig
-	if h.Privileged || h.PublishAllPorts || h.UseAPISocket || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") ||
+	if h.Privileged {
+		return "PRIVILEGED"
+	}
+	if h.PublishAllPorts || h.UseAPISocket || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") ||
 		h.PidMode != "" || h.UTSMode != "" || h.UsernsMode != "" || h.CgroupnsMode == "host" ||
 		(h.IpcMode != "" && h.IpcMode != "private" && h.IpcMode != "shareable") || h.VolumeDriver != "" ||
 		(h.Runtime != "" && h.Runtime != "runc") || len(h.Devices)+len(h.DeviceRequests)+len(h.DeviceCgroupRules)+len(h.SecurityOpt)+len(h.VolumesFrom)+len(h.CapAdd) > 0 {
-		return false
+		return "PRIVILEGE"
 	}
 	dir := spec.Labels[project+".working_dir"]
 	for _, v := range h.Binds {
 		parts := strings.Split(v, ":")
-		if len(parts) < 2 || !bound(dir, parts[0]) || (len(parts) > 2 && parts[2] != "ro" && parts[2] != "rw") {
-			return false
+		if len(parts) < 2 || len(parts) > 3 || !bound(dir, parts[0]) || (len(parts) == 3 && parts[2] != "ro" && parts[2] != "rw") {
+			return "MOUNT"
 		}
 	}
 	for _, m := range h.Mounts {
 		if m.Type != "bind" || !bound(dir, m.Source) || m.BindOptions.Propagation != "" {
-			return false
+			return "MOUNT"
 		}
 	}
-	return true
+	for name := range spec.NetworkingConfig.EndpointsConfig {
+		if !networkOf(name, spec.Labels[project]) {
+			return "NETWORK"
+		}
+	}
+	if _, checked := spec.NetworkingConfig.EndpointsConfig[h.NetworkMode]; !checked &&
+		h.NetworkMode != "" && h.NetworkMode != "none" && !networkOf(h.NetworkMode, spec.Labels[project]) {
+		return "NETWORK"
+	}
+	return ""
 }
 
 type network struct {
@@ -154,31 +240,100 @@ type network struct {
 	Containers   map[string]any
 }
 
-func managedNetwork(n network) bool {
-	return (n.Driver == "" || n.Driver == "bridge") && ((n.Internal && strings.HasPrefix(n.Name, "deops_")) ||
-		(objectID.MatchString(n.Labels[project]) && n.Labels["com.docker.compose.network"] != ""))
+func (n network) owner() string {
+	if n.Driver != "" && n.Driver != "bridge" {
+		return ""
+	}
+	if name := n.Labels["io.dataease.operations.project"]; name != "" {
+		if n.Internal && n.Name == "deops_"+name && projectName.MatchString(name) {
+			return name
+		}
+		return ""
+	}
+	if name := n.Labels[project]; projectName.MatchString(name) && n.Labels["com.docker.compose.network"] != "" {
+		return name
+	}
+	return ""
 }
-func allowed(r *http.Request, path string) bool {
+
+func networkOf(id, owner string) bool {
+	var n network
+	return objectID.MatchString(id) && inspect("networks/"+id, &n) && n.owner() == owner
+}
+
+// Network creation precedes the first container and cleanup follows the last.
+// Use the installed project marker or the generated community JSON in that gap.
+// Native installs have neither; require a matching container on the engine.
+func managedProject(name string) bool {
+	if !projectName.MatchString(name) {
+		return false
+	}
+	for _, dir := range roots {
+		if pinned, present := pinnedProject(dir); present {
+			if pinned == name {
+				return true
+			}
+			continue
+		}
+		file := dir + "/docker-compose.yml"
+		if !bound(dir, file) {
+			continue
+		}
+		st, err := os.Lstat(file)
+		if err == nil && st.Mode().IsRegular() && st.Size() < 2<<20 {
+			var cfg struct {
+				Name     string
+				Services map[string]deployment
+			}
+			if raw, err := os.ReadFile(file); err == nil && json.Unmarshal(raw, &cfg) == nil && cfg.Name == name &&
+				repository(cfg.Services["dataease"].Image) == "dataease" && repository(cfg.Services["mysql"].Image) == "mysql" {
+				return true
+			}
+		}
+	}
+	var active []deployment
+	filter, _ := json.Marshal(map[string][]string{"label": {project + "=" + name}})
+	if inspect("containers/json?all=1&filters="+url.QueryEscape(string(filter)), &active) {
+		for _, d := range active {
+			if d.Labels[project] == name && d.refusal() == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func admit(ok bool, reason string) string {
+	if ok {
+		return ""
+	}
+	return reason
+}
+
+func authorize(r *http.Request, path string) string {
 	get := r.Method == "GET" || r.Method == "HEAD"
 	post := r.Method == "POST"
 	del := r.Method == "DELETE"
 	switch path {
 	case "/_ping", "/version", "/info", "/containers/json", "/networks", "/volumes", "/images/json", "/events":
-		return get
+		return admit(get, "METHOD")
 	case "/images/load":
-		return post
+		return admit(post, "METHOD")
 	case "/containers/create":
-		return post && create(r)
+		if !post {
+			return "METHOD"
+		}
+		return create(r)
 	case "/networks/create":
 		var n network
-		return post && readBody(r, &n) && managedNetwork(n)
+		return admit(post && readBody(r, &n) && managedProject(n.owner()), "NETWORK")
 	}
 	if get && strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json") {
-		return true
+		return ""
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if len(parts) < 2 || len(parts) > 3 {
-		return false
+		return "METHOD"
 	}
 	id := parts[1]
 	action := ""
@@ -187,81 +342,132 @@ func allowed(r *http.Request, path string) bool {
 	}
 	switch parts[0] {
 	case "images":
-		if !del || action != "" || r.URL.Query().Get("force") != "" && r.URL.Query().Get("force") != "0" && r.URL.Query().Get("force") != "false" || !regexp.MustCompile("^sha256:[a-f0-9]{64}$").MatchString(id) {
-			return false
-		}
+		force := r.URL.Query().Get("force")
 		var data struct{ RepoTags []string }
-		if !inspect("images/"+id+"/json", &data) || len(data.RepoTags) != 1 {
-			return false
-		}
-		repo := strings.Split(filepath.Base(data.RepoTags[0]), ":")[0]
-		return service.MatchString(repo) || repo == "dataease-sync-task" || repo == "sync-task-actuator" || repo == "de-playwright-api"
+		return admit(del && action == "" && (force == "" || force == "0" || force == "false") && imageID.MatchString(id) &&
+			inspect("images/"+id+"/json", &data) && len(data.RepoTags) == 1 && repository(data.RepoTags[0]) != "", "IMAGE_DELETE")
 	case "networks":
 		if !objectID.MatchString(id) {
-			return false
+			return "NETWORK"
 		}
 		if get {
-			return action == ""
+			return admit(action == "", "METHOD")
 		}
 		var n network
-		if !inspect("networks/"+id, &n) || !managedNetwork(n) {
-			return false
+		if !inspect("networks/"+id, &n) || n.owner() == "" {
+			return "NETWORK"
 		}
 		if del {
-			return action == "" && len(n.Containers) == 0
+			if len(n.Containers) != 0 {
+				return "NETWORK_BUSY"
+			}
+			return admit(action == "" && managedProject(n.owner()), "NETWORK")
 		}
 		var body struct{ Container string }
-		return post && (action == "connect" || action == "disconnect") && readBody(r, &body) && container(body.Container)
-	case "containers":
-		if !container(id) {
-			return false
+		if !post || (action != "connect" && action != "disconnect") || !readBody(r, &body) {
+			return "METHOD"
 		}
+		d, reason := container(body.Container)
+		if reason != "" {
+			return reason
+		}
+		return admit(d.Labels[project] == n.owner(), "NETWORK_PROJECT")
+	case "containers":
+		d, reason := container(id)
+		if reason != "" {
+			return reason
+		}
+		role := repository(d.Image)
 		switch action {
 		case "":
-			return del
+			return admit(del && len(parts) == 2, "METHOD")
 		case "json", "logs", "stats":
-			return get
+			return admit(get, "METHOD")
 		case "start", "stop", "restart", "kill", "rename", "wait":
-			return post
+			return admit(post, "METHOD")
 		case "archive":
 			file := r.URL.Query().Get("path")
-			return (get && file == "/var/lib/mysql/auto.cnf") || ((get || r.Method == "PUT") && helper.MatchString(file))
+			return admit((role == "mysql" && get && file == "/var/lib/mysql/auto.cnf") ||
+				(role == "dataease" && (get || r.Method == "PUT") && helper.MatchString(file)), "ARCHIVE")
 		case "exec":
 			var body struct {
 				Cmd        []string
 				Privileged bool
 			}
 			if !post || !readBody(r, &body) || body.Privileged || len(body.Cmd) < 1 {
-				return false
+				return "EXEC"
 			}
-			args := body.Cmd
-			switch args[0] {
-			case "cat":
-				return len(args) == 2 && args[1] == "/var/lib/mysql/auto.cnf"
-			case "java":
-				return len(args) == 6 && args[1] == "-cp" && helper.MatchString(args[2]) && filepath.Base(args[2]) == "bridge.jar" &&
-					args[3] == "com.dataease.migration.operations.exec.ContainerHttpBridge" && args[4] == filepath.Dir(args[2])+"/request.sealed"
-			case "sh":
-				return len(args) == 3 && args[1] == "-c" && regexp.MustCompile("^umask 077; mkdir '/tmp/deops-http-[a-f0-9-]{36}'$").MatchString(args[2])
-			case "rm":
-				return len(args) == 4 && args[1] == "-rf" && args[2] == "--" && helper.MatchString(args[3])
-			case "etcdctl":
-				return len(args) == 3 && args[1] == "endpoint" && args[2] == "health"
-			case "curl":
-				if len(args) != 9 || strings.Join(args[1:8], " ") != "-sS --max-time 4 -o /dev/null -w %{http_code}" {
-					return false
-				}
-				switch args[8] {
-				case "http://127.0.0.1:3000/health", "http://sync-task-actuator:9001/", "http://apisix:9180/apisix/admin/routes", "http://apisix:9080/":
-					return true
-				}
-			}
+			return admit(allowedCommand(role, body.Cmd), "EXEC")
 		}
 	case "exec":
 		var data struct{ ContainerID string }
-		return objectID.MatchString(id) && ((post && action == "start") || (get && action == "json")) && inspect("exec/"+id+"/json", &data) && container(data.ContainerID)
+		if !objectID.MatchString(id) || !((post && action == "start") || (get && action == "json")) ||
+			!inspect("exec/"+id+"/json", &data) {
+			return "EXEC"
+		}
+		_, reason := container(data.ContainerID)
+		return reason
+	}
+	return "METHOD"
+}
+
+func allowedCommand(role string, args []string) bool {
+	switch args[0] {
+	case "cat":
+		return role == "mysql" && len(args) == 2 && args[1] == "/var/lib/mysql/auto.cnf"
+	case "java":
+		return role == "dataease" && len(args) == 6 && args[1] == "-cp" && helper.MatchString(args[2]) && filepath.Base(args[2]) == "bridge.jar" &&
+			args[3] == "com.dataease.migration.operations.exec.ContainerHttpBridge" && args[4] == filepath.Dir(args[2])+"/request.sealed"
+	case "sh":
+		return role == "dataease" && len(args) == 3 && args[1] == "-c" && helperMkdir.MatchString(args[2])
+	case "rm":
+		return role == "dataease" && len(args) == 4 && args[1] == "-rf" && args[2] == "--" && helper.MatchString(args[3])
+	case "etcdctl":
+		return role == "etcd" && len(args) == 3 && args[1] == "endpoint" && args[2] == "health"
+	case "curl":
+		if role != "de-playwright-api" || len(args) != 9 || strings.Join(args[1:8], " ") != "-sS --max-time 4 -o /dev/null -w %{http_code}" {
+			return false
+		}
+		switch args[8] {
+		case "http://127.0.0.1:3000/health", "http://sync-task-actuator:9001/", "http://apisix:9180/apisix/admin/routes", "http://apisix:9080/":
+			return true
+		}
 	}
 	return false
+}
+
+// Use only fixed action names in diagnostics. Docker paths can contain IDs,
+// private image addresses or file names and are never returned or logged.
+func operation(path string) string {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	switch parts[0] {
+	case "containers":
+		if len(parts) == 2 && parts[1] == "create" {
+			return "CREATE"
+		}
+		if len(parts) == 3 {
+			switch parts[2] {
+			case "json", "logs", "stats", "start", "stop", "restart", "kill", "rename", "wait", "archive", "exec":
+				return strings.ToUpper(parts[2])
+			}
+		}
+		return "CONTAINER"
+	case "networks":
+		return "NETWORK"
+	case "exec":
+		return "EXEC"
+	case "images":
+		return "IMAGE"
+	}
+	return "DOCKER"
+}
+
+func refuse(w http.ResponseWriter, status int, action, reason string) {
+	marker := fmt.Sprintf("[DEOPS_HOST:%s:%s]", action, reason)
+	log.Print(marker)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"message": marker})
 }
 
 func local(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +477,7 @@ func local(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "ready")
 			return
 		}
-		http.Error(w, "engine unavailable", 503)
+		refuse(w, http.StatusServiceUnavailable, "DOCKER", "ENGINE")
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/deops/dectl/check" {
@@ -306,11 +512,20 @@ func local(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "link":
-			if bound(dir, target) {
-				data, err := os.ReadFile(target)
-				if err == nil && fmt.Sprintf("%x", sha256.Sum256(data)) == dectlHash && os.Symlink(target, link) == nil {
-					return
-				}
+			if !bound(dir, target) {
+				refuse(w, http.StatusConflict, "DECTL", "MOUNT")
+				return
+			}
+			data, err := os.ReadFile(target)
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != dectlHash {
+				refuse(w, http.StatusConflict, "DECTL", "SCRIPT")
+				return
+			}
+			if err = os.Symlink(target, link); err == nil {
+				return
+			} else if os.IsExist(err) {
+				refuse(w, http.StatusConflict, "DECTL", "OCCUPIED")
+				return
 			}
 		case "unlink":
 			if dest, _ := os.Readlink(link); dest != target || os.Remove(link) == nil {
@@ -318,7 +533,7 @@ func local(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	http.Error(w, "local operation refused", 409)
+	refuse(w, http.StatusConflict, "DECTL", "LINK")
 }
 
 func main() {
@@ -347,14 +562,19 @@ func main() {
 	proxy := httputil.NewSingleHostReverseProxy(engine)
 	proxy.Transport = daemon
 	proxy.FlushInterval = -1
+	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+		refuse(w, http.StatusBadGateway, "DOCKER", "ENGINE")
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/deops/", local)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		path := version.ReplaceAllString(r.URL.Path, "/")
-		if filepath.Clean(path) != path || !allowed(r, path) {
-			// Never log request bodies, arguments, credentials or query parameters.
-			log.Printf("Unsupported Docker operation %.10s %.120q", r.Method, path)
-			http.Error(w, "DataEase host operation refused", 403)
+		reason := "METHOD"
+		if filepath.Clean(path) == path {
+			reason = authorize(r, path)
+		}
+		if reason != "" {
+			refuse(w, http.StatusForbidden, operation(path), reason)
 			return
 		}
 		r.Host = "localhost"

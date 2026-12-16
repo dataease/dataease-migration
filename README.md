@@ -4,7 +4,12 @@
 
 ## Docker 部署
 
-Linux 服务器推荐使用 **Docker Compose**。将 [docker-compose.yml](docker-compose.yml) 放到部署目录，使用 `docker compose` 插件启动。配置已在 Compose v2.40.3 验证，旧版 Python `docker-compose` v1 不适用。
+Linux 服务器推荐使用 **Docker Compose**。按管理范围选一份配置，保存为部署目录下的 `docker-compose.yml`。已验证 Compose v2.40.3，旧版 Python `docker-compose` v1 不适用。
+
+| 管理范围 | 配置文件 | 运行方式 |
+| --- | --- | --- |
+| 本机和远程服务器 | [默认配置](docker-compose.yml) | 同一镜像启动两个容器，本机无需 SSH，远程使用 SSH |
+| 仅远程服务器 | [纯远程配置](docker-compose.remote.yml) | 只启动 `migration`，通过 SSH 管理，不挂载宿主机 Docker 套接字和安装目录 |
 
 Compose 默认监听 `0.0.0.0:8080`。**公网部署请先限制管理端口的访问来源，并通过 HTTPS 反向代理访问。** 在部署目录启动服务。
 
@@ -21,15 +26,18 @@ docker compose exec migration setup-code
 - 本机直连 [localhost](http://localhost:8080) 可直接设置密码。初始化成功后，初始化码立即失效。初始化前重启服务会生成新码。
 - 首次启动前已设置 `OPERATIONS_ADMIN_PASSWORD` 时，直接使用该密码登录。已有数据卷沿用原密码。
 
-Compose 会自动纳管本机，无需 SSH。已有部署在「实例管理」点「接入」，选择或输入安装目录，默认是 `/opt/dataease2.0` 和 `/opt/dataease3.0`。
+默认配置会自动纳管本机。已有部署在「实例管理」点「接入」，选择或输入安装目录，默认是 `/opt/dataease2.0` 和 `/opt/dataease3.0`。
 
 本机使用其他目录时，在运维中心的 `.env` 中将 `OPERATIONS_LOCAL_V2_DIR` 或 `OPERATIONS_LOCAL_V3_DIR` 设为实际安装目录（如 `/data/dataease2.0`），再执行 `docker compose up -d` 更新挂载。两个目录应彼此独立。通过 SSH 接入时可直接输入远程目录。
 
-仅管理远程服务器时，也可以单独运行运维中心容器。
+切换模式时，先等运维任务结束，再用原配置执行 `docker compose down`。在原目录替换配置，保持项目名不变后执行 `docker compose up -d`。两种模式复用数据卷。纯远程模式下本机记录与计划保留，暂不显示和执行，切回默认配置后恢复。
+
+仅管理远程服务器时，也可以直接使用 Docker。
 
 ```bash
 docker run -d --name dataease-migration \
   -p 8080:8080 \
+  -e OPERATIONS_LOCAL_HOST=false \
   -e OPERATIONS_ADMIN_PASSWORD \
   -e OPERATIONS_ALLOWED_ORIGINS \
   -v dataease-migration-data:/opt/apps/data/operations \
@@ -41,7 +49,7 @@ docker run -d --name dataease-migration \
 - 在 Compose 的 `.env` 中设置 `OPERATIONS_HOST_ADDRESS=127.0.0.1` 可限制为本机访问，也可指定服务器内网 IP。用 `OPERATIONS_HOST_PORT` 修改端口。
 - 使用 HTTPS 反向代理时保留原始 Host，传递 `X-Forwarded-For`，将 `OPERATIONS_ALLOWED_ORIGINS` 设为实际访问来源，例如 `https://ops.example.com`。
 - SQLite、加密凭据、备份和软件包保存在 Docker 数据卷中。Compose 使用 `operations-data` 卷，`docker compose down` 保留数据，`down -v` 会删除数据卷。
-- Compose 使用宿主机网络，只有本机执行组件 `host-agent` 挂载 Docker 套接字。该组件通过私有 Unix 套接字处理请求，并可在宿主机安装 `dectl` 命令，请仅使用可信镜像。
+- 默认配置中 `migration` 使用宿主机网络。只有 `host-agent` 挂载 Docker 套接字，通过私有 Unix 套接字处理本机请求，还可在宿主机安装 `dectl`。请仅使用可信镜像。
 - 系统没有可用的机器标识或硬件 UUID 时，首次登记会自动保存专用主机标识。请保留宿主机的 `/opt/dataease-operations` 目录，不要复制到其他服务器。
 
 ## 主要功能

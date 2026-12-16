@@ -623,22 +623,26 @@ export default function Workflow({
                 })
               }
             />
-            <Field label="连接方式">
-              <Select
-                aria-label="目标连接方式"
-                value={config.connection}
-                onChange={(event) =>
-                  update({
-                    ...config,
-                    connection: event.target.value,
-                    host: event.target.value === "local" ? "127.0.0.1" : "",
-                  })
-                }
-              >
-                <option value="ssh">{state.containerized ? "服务器 · SSH" : "远程服务器 · SSH"}</option>
-                {!originalEnterprise && !state.containerized && <option value="local">运维中心所在服务器</option>}
-              </Select>
-            </Field>
+            {state.remoteOnly || state.containerized || originalEnterprise ? (
+              <Field label="连接方式" value="SSH" readOnly />
+            ) : (
+              <Field label="连接方式">
+                <Select
+                  aria-label="目标连接方式"
+                  value={config.connection}
+                  onChange={(event) =>
+                    update({
+                      ...config,
+                      connection: event.target.value,
+                      host: event.target.value === "local" ? "127.0.0.1" : "",
+                    })
+                  }
+                >
+                  <option value="ssh">远程服务器 · SSH</option>
+                  <option value="local">运维中心所在服务器</option>
+                </Select>
+              </Field>
+            )}
           </>
         )}
         <Field

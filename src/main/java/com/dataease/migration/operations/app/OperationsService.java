@@ -9,6 +9,7 @@ import com.dataease.migration.operations.core.PlatformLogs;
 import com.dataease.migration.operations.exec.BackupService;
 import com.dataease.migration.operations.exec.ComposeManager;
 import com.dataease.migration.operations.exec.ExecutionService;
+import com.dataease.migration.operations.exec.HostCommands;
 import com.dataease.migration.operations.media.DataEaseOfflinePackage;
 import com.dataease.migration.operations.media.MediaService;
 import com.dataease.migration.service.MigrationService;
@@ -191,10 +192,11 @@ public final class OperationsService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("containerized", execution.containerized());
         result.put("localManagement", execution.localManagement());
+        result.put("remoteOnly", HostCommands.REMOTE_ONLY);
         if (execution.localManagement()) result.put("localInstallPaths", execution.localInstallPaths());
         var tasks = store.list("tasks");
         Collections.reverse(tasks);
-        var inventory = instanceInventory();
+        var inventory = instanceInventory(HostCommands.REMOTE_ONLY);
         var instances = inventory.instances();
         result.put("serverCount", inventory.serverCount());
         var repositoryHost = instances.stream().filter(i -> "local".equals(i.get("connection")))
@@ -228,6 +230,8 @@ public final class OperationsService {
                 case "instances" -> instances;
                 default -> store.list(collection);
             };
+            if (HostCommands.REMOTE_ONLY && (collection.equals("plans") || collection.equals("healthPlans")))
+                records.removeIf(plan -> !instancesById.containsKey(text(plan, "instanceId")));
             if (collection.equals("instances")) {
                 for (var task : tasks) {
                     String targetId = text(task, "targetId");
@@ -371,6 +375,7 @@ public final class OperationsService {
         requireEnvironment(text(config, "environment"));
         boolean local = "local".equals(config.get("connection"));
         if (local) {
+            requireManagementMode(config);
             config.put("host", "127.0.0.1");
             if (execution.localManagement() && "host".equals(text(request, "mode")))
                 throw conflict("本机已默认纳管，请在实例列表使用本机。");
@@ -450,10 +455,16 @@ public final class OperationsService {
 
     private record InstanceInventory(List<Map<String, Object>> instances, int serverCount) {}
 
+    // Always include hidden local records in duplicate and deployment conflict checks.
+    private InstanceInventory instanceInventory() {
+        return instanceInventory(false);
+    }
+
     // An uninstalled entry represents spare capacity on the server, not another deployment.
     // Keep individual IDs for version-specific operations, task history and protection backups.
-    private InstanceInventory instanceInventory() {
+    private InstanceInventory instanceInventory(boolean remoteOnly) {
         var records = store.list("instances");
+        if (remoteOnly) records.removeIf(record -> "local".equals(record.get("connection")));
         var representatives = new HashMap<String, Map<String, Object>>();
         for (var record : records) {
             representatives.merge(serverKey(record), record, (first, next) -> {
@@ -464,6 +475,11 @@ public final class OperationsService {
         }
         records.removeIf(record -> vacant(record) && representatives.get(serverKey(record)) != record);
         return new InstanceInventory(records, representatives.size());
+    }
+
+    private static void requireManagementMode(Map<String, Object> instance) {
+        if (HostCommands.REMOTE_ONLY && "local".equals(instance.get("connection")))
+            throw conflict("当前仅支持 SSH 连接。管理本机请切回默认的双容器部署。");
     }
 
     private static String serverKey(Map<String, Object> record) {
@@ -517,6 +533,7 @@ public final class OperationsService {
                 .orElseThrow(() -> new OperationsApiException(HttpStatus.GONE,
                         "本次识别结果已失效，请重新测试连接。"));
         Map<String, Object> instance = new LinkedHashMap<>(map(probe, "instance"));
+        requireManagementMode(instance);
         instance.put("name", required(request, "name"));
         String environment = required(request, "environment");
         requireEnvironment(environment);
@@ -649,6 +666,7 @@ public final class OperationsService {
 
     public synchronized void removeInstance(String id, Map<String, Object> request) {
         var instance = store.get("instances", id);
+        requireManagementMode(instance);
         if (isLocked(id)) throw conflict("该实例有执行中、待验收或待核查的任务，处理后才可删除。");
         if (vacant(instance) && bool(instance, "localBuiltin")) throw conflict("本机由运维中心自动纳管，无需删除。");
         requireRevision(instance, request);
@@ -699,6 +717,10 @@ public final class OperationsService {
     }
 
     private void prepareCredentials(Map<String, Object> command, Map<String, Object> request) {
+        if (HostCommands.REMOTE_ONLY) {
+            requireManagementMode(map(command, "config"));
+            for (String id : operationIds(command)) requireManagementMode(store.get("instances", id));
+        }
         Map<String, String> input = credentials(request.get("credentials"));
         if (!text(command, "vacantTargetId").isBlank()) {
             if (SSH_FIELDS.stream().anyMatch(key -> !input.getOrDefault(key, "").isBlank()))
@@ -1711,9 +1733,12 @@ public final class OperationsService {
                             ? "迁移中止。" + text(store.get("tasks", taskId), "migrationImpact")
                             : "操作失败：" + safeError(failure, command));
                 }
-                if (diagnostic == null) platformLogs.publish(PlatformLogs.Level.ERROR, "后台任务",
-                        needsReconciliation ? "运维任务执行结果待核查，详情可在任务中心查看。"
-                                : "运维任务执行失败，详情可在任务中心查看。", taskId);
+                if (diagnostic == null) {
+                    String detail = stageDiagnostic != null && stageDiagnostic.retainDetails()
+                            ? stageDiagnostic.retainedMessage() : "详情可在任务中心查看。";
+                    platformLogs.publish(PlatformLogs.Level.ERROR, "后台任务",
+                            (needsReconciliation ? "运维任务执行结果待核查。" : "运维任务执行失败。") + detail, taskId);
+                }
             } finally {
                 if (kind.equals("plugin") && !text(command, "credentialRef").isBlank()) {
                     try { vault.delete(text(command, "credentialRef")); }
@@ -3784,6 +3809,7 @@ public final class OperationsService {
     public synchronized Map<String, Object> savePlan(String id, Map<String, Object> input) {
         Map<String, Object> previous = id == null ? Map.of()
                 : store.find("plans", id).orElseGet(() -> store.get("healthPlans", id));
+        if (HostCommands.REMOTE_ONLY && id != null) requireManagementMode(store.get("instances", text(previous, "instanceId")));
         Map<String, Object> values = new LinkedHashMap<>(previous);
         values.putAll(input);
         String kind = values.containsKey("kind") ? text(values, "kind") : "backup";
@@ -3792,7 +3818,9 @@ public final class OperationsService {
             throw bad("已有计划不能更改为其他计划类型。");
         String instanceId = text(values, "instanceId");
         if (instanceId.isBlank()) instanceId = required(values, "sourceId");
-        if (vacant(store.get("instances", instanceId))) throw bad("该服务器尚未安装 DataEase，不能创建计划。");
+        var instance = store.get("instances", instanceId);
+        requireManagementMode(instance);
+        if (vacant(instance)) throw bad("该服务器尚未安装 DataEase，不能创建计划。");
         String scope = kind.equals("backup") ? text(values, "scope") : "健康检查";
         if (kind.equals("backup") && !SCOPES.contains(scope)) throw bad("备份范围无效。");
         String time = required(values, "time");
@@ -3823,7 +3851,7 @@ public final class OperationsService {
                         "instanceId",
                         instanceId,
                         "instanceName",
-                        store.get("instances", instanceId).get("name"),
+                        instance.get("name"),
                         "scope",
                         scope,
                         "time",
@@ -3850,7 +3878,11 @@ public final class OperationsService {
     }
 
     public synchronized void removePlan(String id) {
-        store.remove(store.find("plans", id).isPresent() ? "plans" : "healthPlans", id);
+        String collection = store.find("plans", id).isPresent() ? "plans" : "healthPlans";
+        if (HostCommands.REMOTE_ONLY) store.find(collection, id)
+                .flatMap(plan -> store.find("instances", text(plan, "instanceId")))
+                .ifPresent(OperationsService::requireManagementMode);
+        store.remove(collection, id);
     }
 
     private static String planCollection(Map<String, Object> plan) {
@@ -3876,6 +3908,8 @@ public final class OperationsService {
                 continue;
             if ("weekly".equals(text(plan, "frequency"))
                     && number(plan, "dayOfWeek") != current.getDayOfWeek().getValue()) continue;
+            if (HostCommands.REMOTE_ONLY && store.find("instances", text(plan, "instanceId"))
+                    .map(instance -> "local".equals(instance.get("connection"))).orElse(false)) continue;
             synchronized (this) {
                 var latest = store.find(planCollection(plan), text(plan, "id")).orElse(null);
                 if (!plan.equals(latest) || minute.equals(text(latest, "lastScheduledFor"))) continue;
@@ -4909,6 +4943,7 @@ public final class OperationsService {
 
     private synchronized Map<String, Object> requireUnlocked(String id) {
         Map<String, Object> instance = store.get("instances", id);
+        requireManagementMode(instance);
         if (isLocked(id)) throw conflict("该实例有执行中任务或待验收变更，请先处理。");
         return instance;
     }

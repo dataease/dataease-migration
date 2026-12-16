@@ -1583,6 +1583,7 @@ export default function App() {
           registerHost={dialog.type === "register-host"}
           containerized={state.containerized}
           localManagement={state.localManagement}
+          remoteOnly={state.remoteOnly}
           localInstallPaths={state.localInstallPaths}
           adoptionPath={state.instances.find((item) => item.localBuiltin)?.adoptionPath}
           localHost={dialog.local}
