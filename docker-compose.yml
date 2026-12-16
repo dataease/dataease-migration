@@ -1,37 +1,11 @@
 services:
-  host-agent:
-    image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
-    entrypoint: ["/usr/local/sbin/de-host-agent"]
-    restart: unless-stopped
-    network_mode: none
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    environment:
-      - OPERATIONS_LOCAL_V2_DIR=${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}
-      - OPERATIONS_LOCAL_V3_DIR=${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}
-    tmpfs:
-      - /opt/apps/data/operations
-    volumes:
-      - host-control:/run/dataease-host
-      - /var/run/docker.sock:/run/engine.sock
-      - "${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}:${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}:ro"
-      - "${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}:${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}:ro"
-      - /usr/local/bin:/run/host-bin
-      - /usr/bin:/run/system-bin:ro
-    healthcheck:
-      test: ["CMD", "/usr/local/sbin/de-host-agent", "check"]
-      interval: 5s
-      timeout: 4s
-      retries: 6
-      start_period: 3s
-
   migration:
     image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
     restart: unless-stopped
-    depends_on:
-      host-agent:
-        condition: service_healthy
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 45s
     network_mode: host
     environment:
       - OPERATIONS_ADMIN_PASSWORD
@@ -41,14 +15,15 @@ services:
       - OPERATIONS_LOCAL_HOST=true
       - OPERATIONS_LOCAL_V2_DIR=${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}
       - OPERATIONS_LOCAL_V3_DIR=${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}
-      - DOCKER_HOST=unix:///run/dataease-host/docker.sock
     volumes:
       - operations-data:/opt/apps/data/operations
-      - host-control:/run/dataease-host:ro
+      # Only the supervisor can traverse this directory. Java uses the filtered socket.
+      - /var/run/docker.sock:/run/de-private/engine.sock:ro
+      - /usr/local/bin:/run/de-private/host-bin
+      - /usr/bin:/run/de-private/system-bin:ro
       - /opt/dataease-operations:/opt/dataease-operations
       - "${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}:${OPERATIONS_LOCAL_V2_DIR:-/opt/dataease2.0}"
       - "${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}:${OPERATIONS_LOCAL_V3_DIR:-/opt/dataease3.0}"
 
 volumes:
   operations-data:
-  host-control:

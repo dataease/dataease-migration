@@ -45,7 +45,7 @@ import InstanceTaskProgress from "./InstanceTaskProgress";
 import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS, instanceEnvironment } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
 import { backupInstanceId, backupProtection, canRebuildFromBackup, date } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
 function InstanceProtection({ instance, backups }) {
@@ -1766,7 +1766,7 @@ export default function App() {
                       onClick={() => edit("service", { action: item.status === "已停止" ? "start" : "stop" })}>
                       {item.status === "已停止" ? "启动实例" : "停止实例"}
                     </Button>
-                    {["dataease-enterprise-vendor-compose-v1", "dataease-compose-v1"].includes(item.deploymentAdapter) && !item.nativeInstallation && (
+                    {[VENDOR_ENTERPRISE_ADAPTER, "dataease-compose-v1"].includes(item.deploymentAdapter) && !item.nativeInstallation && (
                       <Button className="button small instance-uninstall-action" icon="trash"
                         disabled={state.tasks.some((task) => task.kind === "uninstall"
                           && openTaskStates.has(task.state) && taskForInstance(task, id))

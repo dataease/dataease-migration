@@ -34,14 +34,27 @@ public class HostCommands {
                 printf '%s' "${digest%% *}"
             }
             hardware_identity() {
+                if [ "${OPERATIONS_LOCAL_HOST:-}" = true ]; then
+                    [ -n "${DEOPS_HARDWARE_DIGEST:-}" ] && printf '%s' "$DEOPS_HARDWARE_DIGEST"
+                    return
+                fi
                 identity_hash /sys/class/dmi/id/product_uuid
             }
             machine_identity() {
                 # Never replace a previously assigned host ID during a check.
+                if [ "${OPERATIONS_LOCAL_HOST:-}" = true ]; then
+                    if [ -n "${2:-}" ] && [ "$2" = "${DEOPS_HARDWARE_DIGEST:-}" ]; then hardware_identity; return; fi
+                    method=GET
+                    [ "${1:-}" != register ] || method=POST
+                    found=$(curl --noproxy '*' -fsS --max-time 5 --unix-socket /run/dataease-host/docker.sock \
+                        -X "$method" http://localhost/deops/identity) || return 1
+                    [ -z "${2:-}" ] || [ "$found" = "$2" ] || return 1
+                    printf '%s' "$found"
+                    return
+                fi
                 if [ -n "${2:-}" ]; then
                     for source in /etc/machine-id /var/lib/dbus/machine-id /sys/class/dmi/id/product_uuid /opt/dataease-operations/host-id; do
                         case "$source" in
-                            /etc/*|/var/lib/*) [ "${OPERATIONS_LOCAL_HOST:-}" != true ] || continue ;;
                             /opt/*) [ ! -L /opt/dataease-operations ] && [ ! -L "$source" ] || continue ;;
                         esac
                         found=$(identity_hash "$source") && [ "$found" = "$2" ] && printf '%s' "$found" && return
@@ -53,10 +66,8 @@ public class HostCommands {
                     [ ! -L /opt/dataease-operations ] && [ ! -L "$marker" ] && identity_hash "$marker"
                     return
                 fi
-                if [ "${OPERATIONS_LOCAL_HOST:-}" != true ]; then
-                    identity_hash /etc/machine-id && return
-                    identity_hash /var/lib/dbus/machine-id && return
-                fi
+                identity_hash /etc/machine-id && return
+                identity_hash /var/lib/dbus/machine-id && return
                 hardware_identity && return
                 [ "${1:-}" = register ] || return 1
                 command -v sha256sum >/dev/null && [ -r /proc/sys/kernel/random/uuid ] || return 1
@@ -77,7 +88,8 @@ public class HostCommands {
     // An explicit opt-out also protects previously registered local instances
     // when a Compose deployment reuses its data volume in remote-only mode.
     public static final boolean REMOTE_ONLY = "false".equals(System.getenv("OPERATIONS_LOCAL_HOST"));
-    static final String HOST_CONTROL = "curl --noproxy '*' --fail-with-body -sS --max-time 5 --unix-socket /run/dataease-host/docker.sock ";
+    private static final String AGENT_CURL = "curl --noproxy '*' --fail-with-body -sS --unix-socket /run/dataease-host/docker.sock ";
+    static final String HOST_CONTROL = AGENT_CURL + "--max-time 5 ";
     static final String LOCAL_V2 = installationRoot("OPERATIONS_LOCAL_V2_DIR", "/opt/dataease2.0");
     static final String LOCAL_V3 = installationRoot("OPERATIONS_LOCAL_V3_DIR", "/opt/dataease3.0");
     static final List<String> LOCAL_ROOTS = List.of(LOCAL_V2, LOCAL_V3);
@@ -114,17 +126,27 @@ public class HostCommands {
         } catch (Exception unavailable) {
             // The proxy may be stopped or its socket missing. Never fall back to the container's Docker context.
         }
-        throw OperationDiagnostic.failure("连接本机执行组件", "运维中心 host-agent",
-                "本机执行组件 host-agent 未就绪，无法访问宿主机 Docker。",
-                "在运维中心部署目录运行 docker compose ps host-agent，检查容器健康状态和 Docker 套接字挂载。");
+        throw OperationDiagnostic.failure("连接本机执行组件", "运维中心本机管理",
+                "本机执行组件未就绪，无法访问宿主机 Docker。",
+                "在运维中心部署目录运行 docker compose logs migration，检查 Docker 服务和本机挂载。");
     }
 
     static String localDectl(String root, String action) {
+        return localOperation(root, "dectl", action);
+    }
+
+    static String localFiles(Map<String, Object> i, String action) {
+        if (!managedLocal(i)) throw new IllegalArgumentException("仅限本机管理。");
+        return localOperation(path(text(i, "path", "")), "files", action);
+    }
+
+    private static String localOperation(String root, String group, String action) {
         if (!LOCAL_ROOTS.contains(root)) throw new IllegalArgumentException("请使用本机已挂载的安装目录。");
         // Keep the response on stdout for successful calls. On failure send the
         // agent's marker to stderr where capture() classifies command errors.
-        return "(result=$(" + HOST_CONTROL + "-X POST "
-                + quote("http://localhost/deops/dectl/" + (root.equals(LOCAL_V2) ? "v2" : "v3") + "/" + action)
+        String control = "files".equals(group) ? AGENT_CURL + "--max-time 3600 " : HOST_CONTROL;
+        return "(result=$(" + control + "-X POST "
+                + quote("http://localhost/deops/" + group + "/" + (root.equals(LOCAL_V2) ? "v2" : "v3") + "/" + action)
                 + ") && printf '%s' \"$result\" || { rc=$?; printf '%s\\n' \"$result\" >&2; exit \"$rc\"; })";
     }
     public static final String COMPOSE =
@@ -154,7 +176,7 @@ public class HostCommands {
         String mode = text(instance, "connection", "ssh");
         if (REMOTE_ONLY && !"ssh".equals(mode))
             throw OperationDiagnostic.failure("连接服务器", "运维中心部署方式", "当前仅支持通过 SSH 管理服务器。",
-                    "请使用 SSH 连接，或切回默认的双容器部署以管理本机。");
+                    "请使用 SSH 连接，或切回默认的本机管理配置以管理本机。");
         if (managedLocal(instance) && !text(instance, "path", "").isBlank()
                 && !LOCAL_ROOTS.contains(text(instance, "path", "")))
             throw OperationDiagnostic.failure("读取安装目录", "核对本机 Compose 挂载",
@@ -205,8 +227,9 @@ public class HostCommands {
     }
 
     private void runLocal(String command, Consumer<String> log, boolean streamOutput) throws Exception {
+        // BusyBox ash checks mode bits directly for test -r/-w and ignores named ACLs.
         Process process =
-                new ProcessBuilder("/bin/sh", "-c", command).redirectErrorStream(streamOutput).start();
+                new ProcessBuilder(HOST_AGENT ? "/bin/bash" : "/bin/sh", "-c", command).redirectErrorStream(streamOutput).start();
         ExecutorService reader =
                 Executors.newFixedThreadPool(
                         streamOutput ? 1 : 2,

@@ -2,6 +2,8 @@ package com.dataease.migration.operations.exec;
 
 import static com.dataease.migration.operations.exec.HostCommands.text;
 
+import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.service.MySqlJdbc;
 import com.dataease.migration.service.MySqlSchema;
 import com.dataease.migration.service.SshCommandExecutor;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -45,6 +47,19 @@ public class DatabaseArchive {
 
     record Route(Map<String, Object> instance, SshCommandExecutor.LocalForward forward)
             implements AutoCloseable {
+        DatabaseInfo databaseInfo(Map<String, String> credentials) {
+            return databaseInfo(credentials, text(instance, "dbName", ""));
+        }
+
+        private DatabaseInfo databaseInfo(Map<String, String> credentials, String database) {
+            String host = text(instance, "dbHost", text(instance, "host", ""));
+            if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
+            String url = "jdbc:mariadb://" + host + ":" + text(instance, "dbPort", "3306") + "/" + database
+                    + "?connectTimeout=15000&socketTimeout=600000&sslMode=disable&allowPublicKeyRetrieval=true";
+            return new DatabaseInfo(url, credentials.getOrDefault("dbUser", text(instance, "dbUser", "dataease")),
+                    credentials.getOrDefault("dbPassword", ""));
+        }
+
         @Override public void close() { if (forward != null) forward.close(); }
     }
 
@@ -78,7 +93,7 @@ public class DatabaseArchive {
         if (!name.matches("[A-Za-z0-9_.$-]+")) throw new IllegalArgumentException("数据库名称无效");
         Route route = route(i, c);
         try {
-            Connection connection = connectDirect(route.instance(), c, selectDatabase ? name : "");
+            Connection connection = MySqlJdbc.connect(route.databaseInfo(c, selectDatabase ? name : ""));
             if (route.forward() == null) return connection;
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                     new Class<?>[] {Connection.class}, (proxy, method, args) -> {
@@ -94,24 +109,6 @@ public class DatabaseArchive {
             route.close();
             throw failure;
         }
-    }
-
-    private static Connection connectDirect(Map<String, Object> i, Map<String, String> c, String name)
-            throws SQLException {
-        String dbHost = text(i, "dbHost", text(i, "host", ""));
-        if (dbHost.contains(":")) dbHost = "[" + dbHost + "]";
-        String url =
-                "jdbc:mysql://"
-                        + dbHost
-                        + ":"
-                        + text(i, "dbPort", "3306")
-                        + "/"
-                        + name
-                        + "?useUnicode=true&characterEncoding=UTF-8&connectTimeout=15000&socketTimeout=600000&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&tinyInt1isBit=false&yearIsDateType=false";
-        return DriverManager.getConnection(
-                url,
-                c.getOrDefault("dbUser", text(i, "dbUser", "dataease")),
-                c.getOrDefault("dbPassword", ""));
     }
 
     public record DatabaseState(String identity, boolean present) {}
@@ -168,7 +165,7 @@ public class DatabaseArchive {
                 List<Map<String, Object>> columns = new ArrayList<>();
                 // SELECT * skips invisible columns. Name all non-generated columns explicitly.
                 var fields = MySqlSchema.writableColumns(connection, db, name);
-                String projection = String.join(",", fields.stream().map(field -> identifier(field.name())).toList());
+                String projection = String.join(",", fields.stream().map(MySqlSchema.Column::selectExpression).toList());
                 long rows = 0;
                 try (Statement s =
                         connection.createStatement(
@@ -184,7 +181,7 @@ public class DatabaseArchive {
                             columns.add(
                                     Map.of(
                                             "name",
-                                            md.getColumnName(n),
+                                            fields.get(n - 1).name(),
                                             "type",
                                             type,
                                             "binary",

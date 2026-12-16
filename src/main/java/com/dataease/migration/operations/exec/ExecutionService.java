@@ -23,6 +23,7 @@ import java.util.function.Consumer;
 public class ExecutionService {
     public static final String NO_PLUGIN_REGISTRY_DETAIL = "按本次操作的插件覆盖范围，此环境未启用插件登记模块";
     private static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb",
             "51160d230ba4201a52eff4ea6a6a9be7f878c032c108c842ad93a389c9922100",
             "8df914404ee559430e394fd4085b885aea79afe49bc54f3b717a50efaa850cc6",
             "2546e123d8307c65c7055c3231c8081bc89d53d89053d9a6be3b9c6e070eaa94",
@@ -1082,7 +1083,7 @@ public class ExecutionService {
             Map<String, Object> target, Map<String, String> tc) throws Exception {
         migration.validateDependencies(text(target, "path", ""));
         try (var sourceRoute = database.route(source, sc); var targetRoute = database.route(target, tc)) {
-            migration.validateSchemas(databaseInfo(sourceRoute.instance(), sc), databaseInfo(targetRoute.instance(), tc));
+            migration.validateSchemas(sourceRoute.databaseInfo(sc), targetRoute.databaseInfo(tc));
         }
         backups.validateMigrationResources(source, sc, target, tc);
         try (Connection a = database.connect(source, sc);
@@ -1255,8 +1256,8 @@ public class ExecutionService {
         Consumer<String> safeLog = redact(sc, redact(tc, log));
         try (var sourceRoute = database.route(source, sc); var targetRoute = database.route(target, tc)) {
             MigrationRequest request = new MigrationRequest(
-                    host.server(source, sc), databaseInfo(sourceRoute.instance(), sc),
-                    host.server(target, tc), databaseInfo(targetRoute.instance(), tc), copyLogs);
+                    host.server(source, sc), sourceRoute.databaseInfo(sc),
+                    host.server(target, tc), targetRoute.databaseInfo(tc), copyLogs);
             migration.executeWithSchedulingGuard(request, new MigrationJob(safeLog), progress, () -> {
                 targetWriteStarted.run();
                 safeLog.accept("开始替换目标资源；从此阶段起目标可能已发生写入。");
@@ -1800,7 +1801,10 @@ public class ExecutionService {
             Files.deleteIfExists(local);
         }
         boolean mounted = HostCommands.managedLocal(i);
-        if (mounted && !community) host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
+        if (mounted) {
+            host.capture(i, c, HostCommands.localFiles(i, "archive"));
+            if (!community) host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
+        }
         String removed = mounted ? "contents=$(ls -A -- " + quote(root) + ") && test -z \"$contents\""
                 : "test ! -e " + quote(root);
         host.run(i, c, removed + " && test ! -L " + quote(root)
@@ -1842,21 +1846,6 @@ public class ExecutionService {
         Path realTarget = Path.of(path(parent)).resolve(target.getFileName());
         if (realSource.startsWith(realTarget) || realTarget.startsWith(realSource))
             throw new IllegalArgumentException("新 V3 安装目录与 V2 安装目录重叠，请使用独立目录。");
-    }
-
-    private static DatabaseInfo databaseInfo(Map<String, Object> i, Map<String, String> c) {
-        String h = text(i, "dbHost", text(i, "host", ""));
-        if (h.contains(":")) h = "[" + h + "]";
-        return new DatabaseInfo(
-                "jdbc:mysql://"
-                        + h
-                        + ":"
-                        + text(i, "dbPort", "3306")
-                        + "/"
-                        + text(i, "dbName", "")
-                        + "?connectTimeout=15000&socketTimeout=600000&useSSL=false&allowPublicKeyRetrieval=true",
-                c.getOrDefault("dbUser", text(i, "dbUser", "dataease")),
-                c.getOrDefault("dbPassword", ""));
     }
 
     private static String databaseIdentity(Connection c) throws SQLException {

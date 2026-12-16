@@ -201,6 +201,7 @@ public class ComposeManager {
 
     private String installationDirectory(Map<String, Object> i, Map<String, String> c) throws Exception {
         String directory = quote(path(text(i, "path", "")));
+        if (HostCommands.managedLocal(i)) host.capture(i, c, HostCommands.localFiles(i, "deployment"));
         String actual = OperationDiagnostic.at("读取安装目录", INSTALL_DIRECTORY_CHECK, () ->
                 host.capture(i, c, "if [ ! -e " + directory + " ]; then printf missing;"
                         + " elif [ ! -d " + directory + " ]; then printf not-directory;"
@@ -461,11 +462,8 @@ public class ComposeManager {
                                                                     : "未知";
             i.put("dbType", actualType);
         }
-        if (jdbc != null
-                && (jdbc.startsWith("jdbc:mysql://") || jdbc.startsWith("jdbc:mariadb://"))) {
-            DatabaseConnection d =
-                    DatabaseConnection.fromJdbcUrl(
-                            jdbc.replaceFirst("^jdbc:mariadb:", "jdbc:mysql:"));
+        if (DatabaseConnection.isMySqlUrl(jdbc)) {
+            DatabaseConnection d = DatabaseConnection.fromJdbcUrl(jdbc);
             i.putIfAbsent("dbType", "MySQL");
             i.putIfAbsent("dbHost", d.host());
             i.putIfAbsent("dbPort", d.port());
@@ -529,9 +527,8 @@ public class ComposeManager {
                             && network.get("aliases") instanceof List<?> names)
                         names.forEach(name -> aliases.add(String.valueOf(name)));
             boolean defaultMysqlPort = false;
-            if (jdbc != null
-                    && (jdbc.startsWith("jdbc:mysql://") || jdbc.startsWith("jdbc:mariadb://"))) {
-                var runtime = DatabaseConnection.fromJdbcUrl(jdbc.replaceFirst("^jdbc:mariadb:", "jdbc:mysql:"));
+            if (DatabaseConnection.isMySqlUrl(jdbc)) {
+                var runtime = DatabaseConnection.fromJdbcUrl(jdbc);
                 i.put("databaseRouteVerified", aliases.contains(runtime.host()));
                 defaultMysqlPort = runtime.port() == 3306;
             }
@@ -652,6 +649,10 @@ public class ComposeManager {
                 || !(base + "/" + ETCD_DATA).equals(mount.get("Source"))
                 || !"/bitnami/etcd".equals(mount.get("Destination")))
             throw new IllegalArgumentException("etcd 数据挂载与原厂部署不一致，请核对安装目录下 data/etcd_data 的读写挂载。");
+        if (captureState && HostCommands.managedLocal(instance)) {
+            host.capture(instance, credentials, HostCommands.localFiles(instance, "gateway-check"));
+            captureState = false; // The agent checked the private etcd files.
+        }
         String data = quote(base + "/" + ETCD_DATA);
         String hash = host.capture(instance, credentials, "cd " + quote(base)
                 + " && test ! -L " + data + " && test \"$(realpath -- " + data + ")\" = " + data
@@ -881,7 +882,7 @@ public class ComposeManager {
                 verifyIsolation(i, c);
                 awaitGuard(i, c, log);
             }
-            if (isManagedEnterprise(i) && previous.containsAll(services)) awaitEnterpriseGateway(i, c);
+            if (isManagedEnterprise(i) && previous.containsAll(services)) awaitEnterprise(i, c, false, log);
         } catch (Exception failure) {
             if (isolated) stopAfterFailedStart(i, c, log, failure);
             throw failure;
@@ -912,6 +913,8 @@ public class ComposeManager {
                 String source = path(text(mount, "Source", ""));
                 if (!Path.of(source).startsWith(Path.of(path(text(i, "path", "")))))
                     throw new IllegalStateException("内置 MySQL 数据挂载与实例安装目录不一致。");
+                // A non-root local JVM uses the scoped Docker archive endpoint for a stopped MySQL.
+                if (HostCommands.managedLocal(i)) break;
                 String file = quote(source + "/auto.cnf");
                 String identity = host.capture(i, c, "if [ -f " + file + " ] && [ -r " + file
                         + " ]; then cat " + file + "; fi");
@@ -963,7 +966,7 @@ public class ComposeManager {
             throw new IllegalStateException("应用未启动");
         if (isManagedEnterprise(i)) {
             try {
-                awaitEnterpriseGateway(i, c);
+                awaitEnterprise(i, c, false, log);
             } catch (Exception failure) {
                 try { stop(i, c, line -> {}); }
                 catch (Exception stopFailure) { failure.addSuppressed(stopFailure); }
@@ -1102,7 +1105,7 @@ public class ComposeManager {
                     host.run(i, c, run + "etcd", line -> {});
                     awaitEtcd(i, c);
                     host.run(i, c, run + "api task-actuator apisix", line -> {});
-                    awaitEnterpriseDependencies(i, c);
+                    awaitEnterprise(i, c, true, log);
                 }
                 log.accept("启动 DataEase 应用，等待运行核验。");
                 host.run(i, c, run + quote(app), line -> {});
@@ -1122,7 +1125,7 @@ public class ComposeManager {
             log.accept("等待应用内自动任务保护组件就绪。");
             awaitGuard(i, c, log);
             if (enterprise) {
-                awaitEnterpriseGateway(i, c);
+                awaitEnterprise(i, c, false, log);
                 if (isolated) verifyIsolation(i, c);
                 else verifyEnterprisePublishedPorts(i, c);
                 log.accept(isolated ? "企业版各服务已在内部网络就绪，APISIX 入口未发布，Quartz 保持待机"
@@ -1236,13 +1239,13 @@ public class ComposeManager {
             awaitEtcd(i, c);
             log.accept("启动 APISIX、截图服务与同步执行器，检查服务响应。");
             host.run(i, c, up + "api task-actuator apisix", line -> {});
-            awaitEnterpriseDependencies(i, c);
+            awaitEnterprise(i, c, true, log);
             log.accept("启动 DataEase，等待应用和调度保护组件就绪。");
             host.run(i, c, up + "dataease", line -> {});
             if (isolated) verifyIsolation(i, c);
             awaitGuard(i, c, log);
             log.accept("核验 APISIX 路由和实际端口。");
-            awaitEnterpriseGateway(i, c);
+            awaitEnterprise(i, c, false, log);
             if (isolated) verifyIsolation(i, c);
             else {
                 verifyEnterprisePublishedPorts(i, c);
@@ -1451,10 +1454,6 @@ public class ComposeManager {
             throw new IllegalArgumentException("企业版服务 " + name + " 的权限、网络或端口配置超出受管范围。");
     }
 
-    private void awaitEnterpriseDependencies(Map<String, Object> i, Map<String, String> c) throws Exception {
-        awaitEnterprise(i, c, true);
-    }
-
     private void awaitEtcd(Map<String, Object> i, Map<String, String> c) throws Exception {
         String etcd = containerId(i, c, "etcd");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
@@ -1481,20 +1480,27 @@ public class ComposeManager {
         }
     }
 
-    private void awaitEnterpriseGateway(Map<String, Object> i, Map<String, String> c) throws Exception {
-        awaitEnterprise(i, c, false);
-    }
-
-    private void awaitEnterprise(Map<String, Object> i, Map<String, String> c, boolean dependenciesOnly) throws Exception {
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(2);
+    private void awaitEnterprise(Map<String, Object> i, Map<String, String> c, boolean dependenciesOnly,
+            Consumer<String> log) throws Exception {
+        long started = System.nanoTime();
+        long deadline = started + java.util.concurrent.TimeUnit.MINUTES.toNanos(2);
+        long nextReport = 0;
+        int attempts = 0;
         Exception last = null;
         do {
             try {
+                attempts++;
                 verifyEnterprise(i, c, dependenciesOnly);
                 return;
             } catch (IllegalStateException | IllegalArgumentException notReady) {
                 if (notReady instanceof CommandFailure failure && failure.hostRefused()) throw failure;
                 last = notReady;
+                long seconds = java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started);
+                if (seconds >= nextReport) {
+                    log.accept("第 " + attempts + " 次核验，已等待 " + seconds + " 秒 · "
+                            + (dependenciesOnly ? "等待企业版配套服务就绪" : "等待企业版配套服务和网关首页响应"));
+                    nextReport = seconds + 15;
+                }
                 Thread.sleep(1500);
             }
         } while (System.nanoTime() < deadline);
