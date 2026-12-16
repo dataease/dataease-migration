@@ -13,17 +13,26 @@ import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.Map;
+import java.util.UUID;
 
 @RestControllerAdvice
 public final class OperationsErrors {
     private static final Logger LOGGER = LoggerFactory.getLogger(OperationsErrors.class);
+    private final PlatformLogs logs;
+
+    public OperationsErrors(PlatformLogs logs) {
+        this.logs = logs;
+    }
 
     @ExceptionHandler(OperationsApiException.class)
-    public ResponseEntity<Map<String, String>> operations(OperationsApiException exception) {
+    public ResponseEntity<?> operations(OperationsApiException exception, HttpServletRequest request) {
+        if (exception.diagnostic() != null)
+            return diagnosed(exception.status(), exception.getMessage(), exception.diagnostic(), exception, request);
         return ResponseEntity.status(exception.status())
                 .body(Map.of("message", exception.getMessage()));
     }
@@ -71,16 +80,28 @@ public final class OperationsErrors {
     }
 
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, String>> internal(
+    public ResponseEntity<Map<String, Object>> internal(
             Exception exception, HttpServletRequest request) {
-        // Exception messages may include a remote command or JDBC URL. Keep them out of HTTP
-        // responses and this audit line.
-        LOGGER.error(
-                "Operations request failed: {} {} ({})",
-                request.getMethod(),
-                request.getRequestURI(),
-                exception.getClass().getSimpleName());
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("message", "操作失败，请查看服务端日志并核对连接与任务状态"));
+        var diagnostic = OperationDiagnostic.find(exception);
+        if (diagnostic == null)
+            diagnostic = new OperationDiagnostic("处理运维请求", "服务端未能完成本次请求。",
+                    "请在运维中心服务日志中按诊断编号查找对应记录。", "");
+        return diagnosed(HttpStatus.INTERNAL_SERVER_ERROR, diagnostic.summary(), diagnostic, exception, request);
+    }
+
+    private ResponseEntity<Map<String, Object>> diagnosed(HttpStatus status, String message,
+            OperationDiagnostic diagnostic, Exception exception, HttpServletRequest request) {
+        String reference = UUID.randomUUID().toString();
+        boolean serverFailure = status.is5xxServerError();
+        if (serverFailure) {
+            StackTraceElement[] frames = exception.getStackTrace();
+            LOGGER.error("Operations failure [{}] {} {} ({} at {})", reference, request.getMethod(),
+                    request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), exception.getClass().getSimpleName(),
+                    frames.length == 0 ? "unknown" : frames[0]);
+        }
+        logs.publish(serverFailure ? PlatformLogs.Level.ERROR : PlatformLogs.Level.WARN,
+                "接口请求", diagnostic.retainedMessage(), reference);
+        return ResponseEntity.status(status).body(Map.of("message", message,
+                "diagnostic", diagnostic.view(reference)));
     }
 }

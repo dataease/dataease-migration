@@ -13,15 +13,20 @@ export default function TaskExecution({ task, active, initialStage }) {
   const selectedIndex = logView?.stage ?? (logView === null && !active ? failureIndex : -1);
   const selected = stages[selectedIndex];
   const unlocatedError = !active && failureIndex < 0 ? task.error : "";
+  const showUnlocatedError = unlocatedError && (logView === null || logView?.error);
   const followLogs = selectedIndex < 0 && (logView?.follow ?? !unlocatedError);
   const { rows, anchors } = useMemo(() => taskLogView(task, task.stages || []), [task]);
   const selectedAnchor = anchors.get(selectedIndex);
+  const diagnostic = selectedIndex === failureIndex && task.state === "failed" && task.failureDiagnostic;
   const selectedError = selected && (
-    (["failed", "unknown", "interrupted"].includes(selected.status) && (selected.detail || selected.message))
+    (diagnostic && [diagnostic.step, diagnostic.code, diagnostic.reason, diagnostic.check].filter(Boolean).join(" · "))
+    || (["failed", "unknown", "interrupted"].includes(selected.status) && (selected.detail || selected.message))
     || (selectedIndex === failureIndex ? task.error : "")
   );
   const activity = active ? taskActivity(task) : null;
   const runningDetail = task.currentCheck ? activity?.title : activity?.detail;
+  const problemLabel = task.state === "reconciliation_required" || selected?.status === "unknown"
+    ? "待核查原因" : "失败原因";
 
   useLayoutEffect(() => {
     const pane = logPane.current;
@@ -34,11 +39,11 @@ export default function TaskExecution({ task, active, initialStage }) {
     const observer = new ResizeObserver(follow);
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [rows, followLogs]);
+  }, [rows, followLogs, logView]);
 
   useLayoutEffect(() => {
     const pane = logPane.current;
-    if (!pane || (selectedIndex < 0 && (!unlocatedError || logView))) return;
+    if (!pane || (selectedIndex < 0 && !showUnlocatedError)) return;
     const row = selectedAnchor && pane.querySelector(`[data-log-anchor="${selectedAnchor}"]`);
     const reveal = () => {
       pane.scrollTop = row ? row.offsetTop : 0;
@@ -48,14 +53,14 @@ export default function TaskExecution({ task, active, initialStage }) {
     const observer = new ResizeObserver(reveal);
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [selectedIndex, selectedAnchor, unlocatedError, logView]);
+  }, [selectedIndex, selectedAnchor, showUnlocatedError, logView]);
 
   return (
     <div className="task-execution">
       <section className="task-pane">
         <header className="task-pane-head"><h3>执行阶段</h3></header>
         <TaskStageList stages={stages}
-          focusedIndex={focusedIndex}
+          focusedIndex={selected ? selectedIndex : focusedIndex}
           selectedIndex={selectedIndex}
           empty={active ? "等待执行阶段" : "暂无阶段记录"}
           canSelect={(stage, index) => Boolean(stage.startedAt || anchors.has(index) || stage.status === "failed")}
@@ -64,9 +69,15 @@ export default function TaskExecution({ task, active, initialStage }) {
       <section className="task-pane task-log-pane">
         <header className="task-pane-head">
           <h3>执行日志</h3>
-          <Button small onClick={() => setLogView({ follow: !followLogs })}>
+          {active ? <Button small onClick={() => setLogView(followLogs ? { follow: false } : null)}>
             {followLogs ? "暂停跟随" : "跟随最新日志"}
-          </Button>
+          </Button> : <div className="button-row">
+            {(failureIndex >= 0 || unlocatedError) && <Button small onClick={() =>
+              setLogView(failureIndex >= 0 ? { stage: failureIndex } : { error: true })}>
+              {task.state === "reconciliation_required" ? "定位待核查原因" : "定位失败原因"}
+            </Button>}
+            {rows.length > 0 && <Button small onClick={() => setLogView({ follow: true })}>日志末尾</Button>}
+          </div>}
         </header>
         {selected ? <p className="task-log-activity" title={stageTitle(selected)}>{stageTitle(selected)}</p>
           : runningDetail && <p className="task-log-activity" title={runningDetail} aria-live="polite">{runningDetail}</p>}
@@ -80,19 +91,19 @@ export default function TaskExecution({ task, active, initialStage }) {
             lastLogTop.current = pane.scrollTop;
           }}>
           {unlocatedError && <p className="task-log-missing">
-            <span className="task-log-error">失败原因 · {unlocatedError}</span>
+            <span className="task-log-error">{problemLabel} · {unlocatedError}</span>
           </p>}
           {selected && !selectedAnchor && <p className="task-log-missing">
-            {selectedError && <span className="task-log-error">失败原因 · {selectedError}</span>}
+            {selectedError && <span className="task-log-error">{problemLabel} · {selectedError}</span>}
             该阶段的起始日志不在保留记录中。
           </p>}
           {rows.length ? <pre>{rows.map((row) => <React.Fragment key={row.key}>
-            <span data-log-anchor={row.key}
+            <span data-log-anchor={row.key} title={row.timestamp}
               className={`task-log-line ${row.kind ? `task-log-marker ${markerClass[row.kind] || ""}` : ""}${row.checkStatus ? ` task-log-check-${row.checkStatus}` : ""}`}>
               {row.text}
             </span>
             {row.key === selectedAnchor && selectedError &&
-              <span className="task-log-line task-log-error">失败原因 · {selectedError}</span>}
+              <span className="task-log-line task-log-error">{problemLabel} · {selectedError}</span>}
           </React.Fragment>)}</pre> : <p className="task-pane-empty">{active ? "等待日志输出" : "暂无日志记录"}</p>}
         </div>
       </section>

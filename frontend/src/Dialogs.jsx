@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "./ui";
 import {
   Button,
@@ -6,6 +6,8 @@ import {
   Field,
   Check,
   Notice,
+  ErrorNotice,
+  OpenPlatformLogs,
   Modal,
   OperationFooter,
   CredentialFields,
@@ -18,21 +20,24 @@ import {
 } from "./components";
 import { api, post, put, uploadFile } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, instanceEnvironment } from "./instanceEnvironment";
 import TaskExecution from "./TaskExecution";
 
 export function Login({ session, onLogin }) {
   const [password, setPassword] = useState(""),
     [confirm, setConfirm] = useState(""),
+    [setupCode, setSetupCode] = useState(""),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const needsCode = session.setupRequired && session.setupCodeRequired;
   const submit = async (event) => {
     event.preventDefault();
+    if (busy || (needsCode && !setupCode.trim())) return;
     if (
       session.setupRequired &&
-      (password.length < 8 || password !== confirm)
+      (password.length < 8 || password.length > 256 || password !== confirm)
     ) {
-      setError("请设置至少 8 个字符的密码，并确认两次输入一致。");
+      setError("请设置 8–256 个字符的密码，并确认两次输入一致。");
       return;
     }
     setBusy(true);
@@ -41,9 +46,16 @@ export function Login({ session, onLogin }) {
       await post(session.setupRequired ? "/session/setup" : "/session/login", {
         username: "admin",
         password,
+        ...(needsCode && { setupCode: setupCode.trim() }),
       });
       await onLogin();
     } catch (error) {
+      if (error.status === 409) {
+        setPassword("");
+        setConfirm("");
+        setSetupCode("");
+        await onLogin();
+      }
       setError(error.message);
     } finally {
       setBusy(false);
@@ -60,16 +72,37 @@ export function Login({ session, onLogin }) {
         <h1>{session.setupRequired ? "初始化管理员" : "管理员登录"}</h1>
         <p>
           {session.setupRequired
-            ? "首次使用，请在运维服务器本机设置管理员密码。"
+            ? "请为 admin 设置密码（8–256 个字符）"
             : "登录后管理实例与运维任务。"}
         </p>
         <form onSubmit={submit}>
-          <Field
-            label="管理员账号"
-            value="admin"
-            readOnly
-            autoComplete="username"
-          />
+          {session.setupRequired ? (
+            <input type="hidden" value="admin" autoComplete="username" />
+          ) : (
+            <Field label="管理员账号" value="admin" readOnly autoComplete="username" />
+          )}
+          {needsCode && (
+            <>
+              <Field
+                label="一次性初始化码"
+                type="password"
+                autoComplete="one-time-code"
+                placeholder="输入从服务器获取的初始化码"
+                value={setupCode}
+                onChange={(event) => setSetupCode(event.target.value)}
+                required
+              />
+              <details className="setup-code-help">
+                <summary>如何获取初始化码？</summary>
+                <p>在服务器上按部署方式执行，服务重启后请重新获取。</p>
+                <strong>Docker Compose 部署目录</strong>
+                <code>docker compose exec migration setup-code</code>
+                <strong>单独运行 Docker 容器</strong>
+                <code>docker exec dataease-migration setup-code</code>
+                <p>使用 JAR 时，请查看运维数据目录下的 setup-code 文件。</p>
+              </details>
+            </>
+          )}
           <Field
             label={session.setupRequired ? "设置密码" : "密码"}
             type="password"
@@ -88,13 +121,13 @@ export function Login({ session, onLogin }) {
               value={confirm}
               onChange={(event) => setConfirm(event.target.value)}
             />
-          )}{" "}
+          )}
           {error && (
             <p className="account-error" role="alert">
               {error}
             </p>
           )}
-          <Button primary type="submit" disabled={busy || !password}>
+          <Button primary type="submit" disabled={busy || !password || (needsCode && !setupCode.trim())}>
             {busy ? "正在处理…" : session.setupRequired ? "设置并登录" : "登录"}
           </Button>
         </form>
@@ -103,23 +136,27 @@ export function Login({ session, onLogin }) {
   );
 }
 export function PasswordDialog({ onClose, onSaved }) {
+  const formId = useId();
   const [currentPassword, setCurrent] = useState(""),
     [newPassword, setNext] = useState(""),
     [confirm, setConfirm] = useState(""),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const submit = async () => {
+  const submit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
     if (newPassword.length < 8 || newPassword !== confirm) {
       setError("新密码至少 8 个字符，且两次输入应一致。");
       return;
     }
+    setError("");
     setBusy(true);
     try {
       await put("/session/password", { currentPassword, newPassword });
       await post("/session/logout");
       onSaved();
     } catch (error) {
-      setError(error.message);
+      setError(error);
     } finally {
       setBusy(false);
     }
@@ -135,48 +172,54 @@ export function PasswordDialog({ onClose, onSaved }) {
           <Button disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button primary disabled={busy} onClick={submit}>
+          <Button primary type="submit" form={formId} disabled={busy || !currentPassword || !newPassword || !confirm}>
             保存并重新登录
           </Button>
         </>
       }
     >
-      <Field
-        label="当前密码"
-        type="password"
-        autoComplete="current-password"
-        value={currentPassword}
-        onChange={(event) => setCurrent(event.target.value)}
-      />
-      <Field
-        label="新密码"
-        type="password"
-        autoComplete="new-password"
-        value={newPassword}
-        onChange={(event) => setNext(event.target.value)}
-      />
-      <Field
-        label="确认新密码"
-        type="password"
-        autoComplete="new-password"
-        value={confirm}
-        onChange={(event) => setConfirm(event.target.value)}
-      />
-      {error && <Notice tone="red">{error}</Notice>}
+      <form id={formId} onSubmit={submit}>
+        <Field
+          label="当前密码"
+          type="password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(event) => setCurrent(event.target.value)}
+        />
+        <Field
+          label="新密码"
+          type="password"
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(event) => setNext(event.target.value)}
+        />
+        <Field
+          label="确认新密码"
+          type="password"
+          autoComplete="new-password"
+          value={confirm}
+          onChange={(event) => setConfirm(event.target.value)}
+        />
+        <ErrorNotice error={error} />
+      </form>
     </Modal>
   );
 }
-export function ConnectDialog({ instance, registerHost = false, onClose, onSaved }) {
+const defaultInstallPaths = { v2: "/opt/dataease2.0", v3: "/opt/dataease3.0" };
+
+export function ConnectDialog({ instance, registerHost = false, containerized = false, localManagement = false,
+  localHost, localInstallPaths = defaultInstallPaths, adoptionPath, onClose, onSaved }) {
   const hostOnly = registerHost || instance?.status === "未安装";
+  const pairing = !!instance?.needsHostConnection;
   const [config, setConfig] = useState(
     instance
-      ? { ...instance }
+      ? { ...instance, ...(pairing ? { connection: "ssh", host: "" } : {}) }
       : {
-          name: "",
-          environment: "",
-          connection: "ssh",
+          name: localHost?.name || "",
+          environment: localHost?.environment || "",
+          connection: localHost ? "local" : "ssh",
           host: "",
-          path: "/opt/dataease3.0",
+          path: localHost ? localHost.adoptionPath || localInstallPaths.v3 : defaultInstallPaths.v3,
           dbType: "MySQL",
           dbHost: "",
           dbPort: 3306,
@@ -191,7 +234,7 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
       sshPassword: "",
       privateKey: "",
       passphrase: "",
-      hostKey: instance?.hostKey || "",
+      hostKey: instance?.hostFingerprint || instance?.hostKey || "",
       dbUser: instance?.dbUser || "",
       dbPassword: "",
     }),
@@ -200,6 +243,14 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const epoch = useRef(0);
+  const resultPanel = useRef(null);
+  const installPaths = config.connection === "local" ? localInstallPaths : defaultInstallPaths;
+  const directory = config.path?.trim().replace(/\/+$/, "");
+  const unmounted = containerized && localManagement && config.connection === "local" && directory?.startsWith("/")
+    && ![installPaths.v2, installPaths.v3].some((path) => path.startsWith(directory));
+  useEffect(() => {
+    if (probe) resultPanel.current?.scrollIntoView({ block: "nearest" });
+  }, [probe]);
   const change = (setter, value) => {
     epoch.current += 1;
     setter(value);
@@ -207,42 +258,62 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
     setError("");
   };
   const inspect = async () => {
-    if (
+    if (pairing && !config.host.trim()) {
+      setError("请填写运维中心所在宿主机的内网 IP 或主机名。");
+      return;
+    }
+    if (!instance && (
       !config.name.trim() ||
       !INSTANCE_ENVIRONMENTS.includes(config.environment)
-    ) {
-      setError("请填写实例名称并选择环境标识。");
+    )) {
+      setError(hostOnly ? "请填写服务器名称并选择环境标识。" : "请填写实例名称并选择环境标识。");
+      return;
+    }
+    if (!hostOnly && !instance && !directory?.startsWith("/")) {
+      setError("请输入或选择 DataEase 安装目录的绝对路径。");
       return;
     }
     const requestEpoch = epoch.current;
     setBusy(true);
     setError("");
     try {
-      const authentication = hostOnly ? credentials : {
-        ...credentials,
-        dbUser: config.dbUser || credentials.dbUser,
-        dbPassword: config.dbPassword || credentials.dbPassword,
-      };
+      const { dbUser, dbPassword, keyName, ...ssh } = credentials;
+      const authentication = config.connection === "ssh" ? ssh : {};
       if (instance) {
+        if (!hostOnly) Object.assign(authentication, { dbUser, dbPassword });
         const updated = await put(`/instances/${instance.id}/connection`, {
+          instanceRevision: instance.revision ?? 0,
+          ...(pairing ? { connection: "ssh", host: config.host.trim() } : {}),
           credentials: authentication,
         });
         await onSaved(updated);
         return;
       }
+      const target = {
+        name: config.name, environment: config.environment, connection: config.connection,
+        host: config.connection === "local" ? "127.0.0.1" : config.host,
+      };
+      if (!hostOnly) target.path = directory;
+      if (!hostOnly && advanced) {
+        Object.assign(target, {
+          dbType: config.dbType, dbName: config.dbName,
+          dbHost: config.dbHost, dbPort: config.dbPort,
+        });
+        Object.assign(authentication, { dbUser: config.dbUser, dbPassword: config.dbPassword });
+      }
       const result = await post("/instances/probe", {
         mode: registerHost ? "host" : undefined,
-        config: {
-          ...config,
-          host: config.connection === "local" ? "127.0.0.1" : config.host,
-        },
+        config: target,
         credentials: authentication,
       });
       if (requestEpoch !== epoch.current) return;
       if (registerHost) await register(result);
-      else setProbe(result);
+      else {
+        setConfig((previous) => ({ ...previous, path: result.instance.path }));
+        setProbe(result);
+      }
     } catch (error) {
-      if (requestEpoch === epoch.current) setError(error.message);
+      if (requestEpoch === epoch.current) setError(error);
     } finally {
       setBusy(false);
     }
@@ -256,10 +327,12 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
   };
   const save = async () => {
     setBusy(true);
+    setError("");
     try {
       await register(probe);
     } catch (error) {
-      setError(error.message);
+      if (error.status === 410) setProbe(null);
+      setError(error);
     } finally {
       setBusy(false);
     }
@@ -267,9 +340,10 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
   const detected = probe?.instance;
   return (
     <Modal
-      title={instance ? `连接设置 · ${instance.name}` : registerHost ? "添加新实例" : "接入已有实例"}
+      title={instance ? `连接设置 · ${instance.name}` : registerHost ? "添加服务器" : "接入已有实例"}
       onClose={onClose}
       busy={busy}
+      busyLabel={instance || registerHost ? "正在验证连接" : probe ? "正在接入实例" : "正在识别部署并核对数据库"}
       actions={
         <>
           <Button disabled={busy} onClick={onClose}>
@@ -285,7 +359,7 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
               : instance
                 ? "验证并保存"
                 : registerHost
-                  ? "验证并添加"
+                  ? containerized && config.connection === "local" ? "添加服务器" : "验证并添加"
                   : probe
                   ? "确认接入"
                   : "测试并识别"}
@@ -295,52 +369,62 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
     >
       <div className="form-grid">
         <Field
-          label="实例名称"
+          label={hostOnly ? "服务器名称" : "实例名称"}
           readOnly={!!instance}
           value={config.name}
           onChange={(event) =>
             change(setConfig, { ...config, name: event.target.value })
           }
         />
-        <Field label="环境标识">
-          <Select
-            aria-label="环境标识"
-            value={config.environment || ""}
-            disabled={!!instance}
-            onChange={(event) =>
-              change(setConfig, { ...config, environment: event.target.value })
-            }
-          >
-            <option value="">请选择环境</option>
-            {INSTANCE_ENVIRONMENTS.map((item) => (
-              <option key={item}>{item}</option>
-            ))}
-          </Select>
-        </Field>
+        {instance ? (
+          <Field label="环境标识" value={instanceEnvironment(instance)} readOnly />
+        ) : (
+          <Field label="环境标识">
+            <Select
+              aria-label="环境标识"
+              value={config.environment || ""}
+              onChange={(event) =>
+                change(setConfig, { ...config, environment: event.target.value })
+              }
+            >
+              <option value="">请选择环境</option>
+              {INSTANCE_ENVIRONMENTS.map((item) => (
+                <option key={item}>{item}</option>
+              ))}
+            </Select>
+          </Field>
+        )}
       </div>
-      {!instance && (
+      {!instance && !localHost && (registerHost ? !localManagement : localManagement || !containerized) && (
         <Field label="连接方式">
           <Select
             aria-label="连接方式"
             value={config.connection}
-            onChange={(event) =>
-              change(setConfig, { ...config, connection: event.target.value })
-            }
+            onChange={(event) => {
+              const connection = event.target.value;
+              if (connection === config.connection) return;
+              const path = connection === "local" ? adoptionPath || localInstallPaths.v3 : defaultInstallPaths.v3;
+              change(setConfig, { ...config, connection, path });
+            }}
           >
-            <option value="ssh">远程服务器 · SSH</option>
+            <option value="ssh">{containerized ? "服务器 · SSH" : "远程服务器 · SSH"}</option>
             <option value="local">运维中心所在服务器</option>
           </Select>
         </Field>
       )}
       {config.connection === "local" ? (
         <Notice>
-          {hostOnly ? "通过运维中心服务运行账户验证本机连接。" : "本机指运维中心服务所在的服务器，由服务运行账户读取安装目录。"}
+          {localManagement ? "直接读取运维中心所在服务器的安装目录，无需 SSH。"
+            : containerized ? "可先登记本机，无需 SSH。安装或还原前，再连接运维中心所在的宿主机。"
+            : hostOnly ? "通过运维中心服务运行账户验证本机连接。" : "本机指运维中心服务所在的服务器，由服务运行账户读取安装目录。"}
         </Notice>
       ) : (
         <Field
-          label="服务器 IP / 主机名"
+          label={pairing ? "宿主机 IP / 主机名" : "服务器 IP / 主机名"}
+          hint={pairing ? "填写运维中心所在服务器的内网地址。验证通过后，安装和还原会复用此连接。"
+            : containerized && !localManagement && !hostOnly && !instance ? "接入本机时，请填写宿主机的内网地址。" : undefined}
           value={config.host}
-          readOnly={!!instance}
+          readOnly={!!instance && !pairing}
           onChange={(event) =>
             change(setConfig, { ...config, host: event.target.value })
           }
@@ -350,16 +434,19 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
         value={credentials}
         onChange={(value) => change(setCredentials, value)}
         local={config.connection === "local"}
-        saved={!!instance}
+        saved={!!instance && !pairing}
       />
-      {!hostOnly && <Field
-        label="已有安装目录"
-        readOnly={!!instance}
-        value={config.path}
-        onChange={(event) =>
-          change(setConfig, { ...config, path: event.target.value })
-        }
-      />}
+      {!hostOnly && !instance ? (
+        <div className="field">
+          <span><label htmlFor="adopt-directory">已有安装目录</label></span>
+          <Select id="adopt-directory" aria-label="已有安装目录" pickerLabel="选择目录" placeholder="输入安装目录的绝对路径" value={config.path}
+            aria-describedby={unmounted ? "adopt-mount-hint" : undefined}
+            onChange={(event) => change(setConfig, { ...config, path: event.target.value })}>
+            {[installPaths.v2, installPaths.v3].map((path) => <option key={path} value={path}>{path}</option>)}
+          </Select>
+          {unmounted && <small id="adopt-mount-hint">此目录尚未挂载。请在运维中心的 .env 中设置对应的 OPERATIONS_LOCAL_V2_DIR 或 OPERATIONS_LOCAL_V3_DIR，再执行 docker compose up -d。</small>}
+        </div>
+      ) : !hostOnly && <Field label="已有安装目录" readOnly value={config.path} />}
       {!hostOnly && (instance ? (
         <>
           <Field
@@ -420,23 +507,24 @@ export function ConnectDialog({ instance, registerHost = false, onClose, onSaved
         </>
       ))}
       {detected && (
-        <section className="discovery-result">
+        <section className="discovery-result" ref={resultPanel} role="status">
           <strong>实例识别成功</strong>
           <Facts
             rows={[
               ["版本", detected.version],
+              ["应用状态", detected.status],
+              ["业务端口", detected.port],
+              ["架构", detected.arch],
+              ["安装目录", detected.path],
               [
                 "元数据库",
                 `${detected.dbType} · ${detected.dbHost}:${detected.dbPort} / ${detected.dbName}`,
               ],
-              ["架构", detected.arch],
-              ["应用状态", detected.status],
-              ["安装目录", detected.path],
             ]}
           />
         </section>
       )}
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
@@ -462,7 +550,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
       );
       await onSaved(result);
     } catch (error) {
-      setError(error.message);
+      setError(error);
     } finally {
       setTransfer(null);
     }
@@ -535,7 +623,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
         {transfer.phase === "uploading" && transfer.percent != null &&
           <span aria-label="文件上传进度">{transfer.percent}%</span>}
       </div>}
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
@@ -563,7 +651,7 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
       link.remove();
       onSaved();
     } catch (error) {
-      setError(error.message);
+      setError(error);
     } finally {
       setBusy(false);
     }
@@ -619,7 +707,7 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
       <p className="wf-help">
         下载后请存放到其他服务器或存储设备。平台不会将下载操作视为已完成异机保护。
       </p>
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
   );
 }
@@ -655,7 +743,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
         if (reset) onChanged?.();
       }
     } catch (failure) {
-      setError(failure.message);
+      setError(failure);
     } finally {
       submitting.current = false;
       setPassword("");
@@ -695,7 +783,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
       }>
       <Facts rows={[["实例", instance.name], ["服务器", instance.host]]} />
       {uninstall && (
-        <Notice tone="amber">移除该实例的容器、专用网络和闲置镜像，归档原数据。实例和连接设置会保留，状态变为「未安装」。Docker、Compose 和共享镜像会保留。</Notice>
+        <Notice tone="amber">移除实例容器、专用网络和当前独占镜像，归档原数据。历史版本与共享镜像保留。保留服务器登记、连接设置、Docker 和 Compose。卸载最后一个实例后，服务器显示为「未安装」。</Notice>
       )}
       {reset && !initialAdmin && <Notice tone="amber">此操作会替换目标实例的 DataEase admin 密码。新密码登录验证通过后可查看。</Notice>}
       {initialAdmin ? (
@@ -709,8 +797,31 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
           </div>
         </>
       ) : uninstall ? passwordField : <form id={formId} onSubmit={confirm}>{passwordField}</form>}
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
     </Modal>
+  );
+}
+
+function MigrationIssue({ task, canRecover, target }) {
+  const openLogs = useContext(OpenPlatformLogs);
+  const diagnostic = task.failureDiagnostic;
+  const recovery = canRecover ? "如需回退，使用下方的「还原目标保护备份」。"
+    : task.dataChanged && task.currentTarget === false ? "当前目标与任务记录不再对应，请先核对实例和恢复点。"
+    : task.dataChanged && target && !target.recoveryRequired ? "请以实例管理中的当前状态为准。"
+    : task.dataChanged ? "请先核对当前目标和保护备份，避免重复覆盖。" : "";
+  return (
+    <section className="migration-issue" role="alert" aria-label="迁移失败诊断">
+      <div className="migration-issue-head">
+        <strong>失败 · {task.failureStage || diagnostic?.step || "迁移"}{diagnostic?.code && <span> · {diagnostic.code}</span>}</strong>
+        {diagnostic?.reference && openLogs && (
+          <button type="button" className="link" onClick={() => openLogs(diagnostic.reference)}>查看对应平台日志</button>
+        )}
+      </div>
+      <div className="migration-issue-reason">{diagnostic?.reason || task.failureReason || task.error}</div>
+      {diagnostic?.check && <div className="migration-observation">{diagnostic.check}</div>}
+      <div><b>影响</b>{task.migrationImpact}</div>
+      {(diagnostic?.advice || recovery) && <div><b>建议</b>{diagnostic?.advice}{recovery}</div>}
+    </section>
   );
 }
 
@@ -726,10 +837,16 @@ export function TaskDialog({
   onAutomation,
   onInstanceAdmin,
 }) {
-  const [releaseMode, setReleaseMode] = useState(task.acceptance?.releaseMode || "isolated");
+  const [releaseChoice, setReleaseChoice] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const acceptance = task.acceptance || {};
+  const plannedInstall = task.kind === "install" && !!task.installAccess;
+  const plannedMigration = task.kind === "migrate" && !!task.migrationAccess;
+  const releaseMode = plannedMigration ? acceptance.releaseMode ?? task.migrationAccess
+    : releaseChoice ?? acceptance.releaseMode ?? "isolated";
+  const installedPort = plannedInstall && task.targetInstanceSnapshot?.port;
+  const businessEntry = task.targetInstanceSnapshot?.port ? `业务端口 ${task.targetInstanceSnapshot.port}` : "业务入口";
   const acceptanceReady = acceptance.automatedPassed === true;
   const running = taskInProgress(task);
   const uninstalling = state.tasks.some((item) => item.kind === "uninstall" && item.targetId === task.targetId
@@ -738,15 +855,17 @@ export function TaskDialog({
   const registeredTarget = task.currentTarget === false ? null
     : state.instances.find((item) => item.id === task.targetId);
   const target = registeredTarget || task.targetInstanceSnapshot;
-  const execute = async (action) => {
+  const retryInstall = plannedInstall && awaitingDecision && registeredTarget?.status === "待验收"
+    && registeredTarget.accessMode === "isolated";
+  const execute = async (action, mode = releaseMode) => {
     setBusy(true);
     setError("");
     try {
       await post(`/tasks/${task.id}/acceptance/${action}`, action === "complete"
-        ? { releaseMode, confirmRelease: true } : {});
+        ? { releaseMode: mode, confirmRelease: true } : {});
       await onRefresh();
     } catch (error) {
-      setError(error.message);
+      setError(error);
     } finally {
       setBusy(false);
     }
@@ -757,6 +876,7 @@ export function TaskDialog({
     && protection && protection.restoreMode !== "manual"
     && state.tasks.find((item) => item.targetId === task.targetId && item.currentTarget !== false && item.dataChanged)?.targetBackupId === protectionId;
   const requiresReconciliation = task.state === "reconciliation_required";
+  const migrationIssue = task.kind === "migrate" && task.state === "failed" && task.migrationImpact;
   const showAdminPassword = ["install", "migrate", "restore"].includes(task.kind)
     && registeredTarget?.canViewDataEaseAdmin;
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
@@ -795,9 +915,16 @@ export function TaskDialog({
             <Button disabled={busy} onClick={onClose}>
               关闭
             </Button>
-            {awaitingDecision && (
+            {retryInstall && (
+              <Button primary disabled={busy} onClick={() => execute("complete")}>
+                {releaseMode === "open" ? "重新核验并开放" : "重新核验并保持隔离"}
+              </Button>
+            )}
+            {awaitingDecision && !plannedInstall && (
               <Button primary disabled={busy || !acceptanceReady} onClick={() => execute("complete")}>
-                {releaseMode === "open" ? "完成验收并开放访问" : "完成验收，保持隔离"}
+                {plannedMigration
+                  ? releaseMode === "open" ? "确认验收并开放" : "确认验收并保持隔离"
+                  : releaseMode === "open" ? "完成验收并开放访问" : "完成验收，保持隔离"}
               </Button>
             )}
           </OperationFooter>
@@ -823,18 +950,24 @@ export function TaskDialog({
           </div>
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
-            {task.upgradeRecovered
+            {migrationIssue
+              ? <MigrationIssue task={task} canRecover={canRecover} target={registeredTarget} />
+              : task.upgradeRecovered
               ? <Notice>已回退到升级前的版本和数据，实例保持隔离运行。</Notice>
               : task.error && <Notice tone="red">{task.error}</Notice>}
-            {((task.status === "失败" && !task.upgradeRecovered && !["release", "backup", "check", "service", "uninstall"].includes(task.kind)) ||
+            {((task.status === "失败" && !migrationIssue && !task.upgradeRecovered && !["release", "backup", "check", "service", "uninstall"].includes(task.kind)) ||
               task.state === "reconciliation_required") && (
               <Notice tone="amber">
                 {task.state === "reconciliation_required"
                   ? "执行是否结束尚未确认，请先核查现场状态，暂不重试或恢复。"
                   : task.kind === "automation"
                     ? "自动任务变更未完成。请刷新实时清单核对调度状态，已经开始的任务可能继续执行。"
+                  : task.pendingTargetRemoved
+                    ? "未创建 V3，已撤销临时登记。核对源 V2 状态并处理失败原因后可重试。"
                   : task.sameHostMigration
                     ? "源 V2 数据保留。请在实例管理核对源应用状态，必要时启动原 V2。若已创建独立 V3，可检查失败日志后卸载该 V3 再重试。"
+                  : task.incompleteDeployment
+                    ? "如需重试，请先在实例详情中核对目标，选择「卸载 DataEase」归档本次部署。服务器将保留，可重新安装或还原。"
                   : task.dataChanged
                     ? canRecover
                       ? "目标已发生变更，未自动回滚。可使用本任务保留的目标保护备份恢复变更前状态。"
@@ -853,10 +986,12 @@ export function TaskDialog({
               ) && (
                 <Notice>
                   {task.restorePurpose === "rehearsal" ? "演练已通过，业务入口关闭，自动任务继续暂停。"
-                    : task.acceptance?.releaseMode === "open"
-                      ? "业务入口已开放，可按需恢复自动任务。"
-                      : "已保持隔离运行，业务入口关闭，自动任务继续暂停。"}
-                  {task.acceptance?.releaseMode === "open" && onAutomation && (
+                    : acceptance.releaseMode === "open"
+                      ? installedPort ? `安装完成，业务端口 ${installedPort} 已开放。自动任务保持暂停。` : "业务入口已开放，可按需恢复自动任务。"
+                      : plannedInstall
+                        ? "安装完成，业务端口保持关闭。需要时可在实例管理中点击「开放业务访问」。"
+                        : "已保持隔离运行，业务入口关闭，自动任务继续暂停。"}
+                  {task.acceptance?.releaseMode === "open" && registeredTarget?.canManageAutomation && onAutomation && (
                     <Button small onClick={() => onAutomation(task.targetId)}>
                       管理自动任务
                     </Button>
@@ -878,7 +1013,33 @@ export function TaskDialog({
               </>
             )}
             {task.status === "待验收" && uninstalling && <Notice>该实例正在处理卸载，请在任务中心查看卸载任务。</Notice>}
-            {awaitingDecision && (
+            {retryInstall && releaseMode === "open" && (
+              <Button small disabled={busy} onClick={() => execute("complete", "isolated")}>
+                重新核验并保持隔离
+              </Button>
+            )}
+            {awaitingDecision && plannedMigration && (
+              <Notice tone={acceptanceReady ? "blue" : "amber"}>
+                {!acceptanceReady ? (
+                  <>
+                    请先处理未通过的核验项，业务验收尚未完成。
+                    <Button small disabled={busy} onClick={() => execute("check")}>重新核验</Button>
+                  </>
+                ) : releaseMode === "open" ? (
+                  <>
+                    请确认迁移结果。复核通过后开放 V3 {businessEntry}，自动任务保持暂停。
+                    {task.stages?.some((stage) => stage.status === "failed") && (
+                      <Button small disabled={busy} onClick={() => execute("complete", "isolated")}>
+                        改为验收并保持隔离
+                      </Button>
+                    )}
+                  </>
+                ) : task.restorePurpose === "rehearsal"
+                  ? "请确认迁移结果。演练环境继续隔离，自动任务保持暂停。"
+                  : "请确认迁移结果。V3 将保持隔离，之后可在实例管理中开放业务访问。"}
+              </Notice>
+            )}
+            {awaitingDecision && !plannedInstall && !plannedMigration && (
               <section className="lc-acceptance">
                 <h3>{task.restorePurpose === "rehearsal" ? "演练验收" : "验收后的访问策略"}</h3>
                 {task.kind === "restore" && !registeredTarget?.canViewDataEaseAdmin && (
@@ -892,7 +1053,7 @@ export function TaskDialog({
                 )}
                 {task.restorePurpose !== "rehearsal" && <Field label="访问策略">
                   <Select aria-label="验收后的访问策略" value={releaseMode}
-                    onChange={(event) => setReleaseMode(event.target.value)}>
+                    onChange={(event) => setReleaseChoice(event.target.value)}>
                     <option value="isolated">保持隔离</option>
                     <option value="open">开放业务访问</option>
                   </Select>
@@ -905,7 +1066,7 @@ export function TaskDialog({
                 </Notice>
               </section>
             )}
-            {error && <Notice tone="red">{error}</Notice>}
+            <ErrorNotice error={error} />
             <details className="task-compact-meta">
               <summary>任务信息</summary>
               <Facts rows={[[timeLabel, taskTime], ["任务编号", task.id]]} />
@@ -936,16 +1097,22 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
       setCatalog(actual);
       setSelected(actual.jobs.filter((job) => job.enabled && job.available).map((job) => job.id));
     } catch (failure) {
-      if (generation === loadGeneration.current) { setCatalog(null); setError(failure.message); }
+      if (generation === loadGeneration.current) { setCatalog(null); setError(failure); }
     }
     finally { if (generation === loadGeneration.current) setBusy(false); }
   };
   useEffect(() => { load(); return () => { loadGeneration.current++; }; }, [instance.id]);
+  const alreadyPaused = catalog?.schedulingSuspended ?? catalog?.schedulersPaused;
+  const unchanged = catalog && (selected.length
+    ? catalog.jobs.every((job) => Boolean(job.enabled) === selected.includes(job.id))
+    : alreadyPaused);
   const updateSelection = (selection) => {
+    setConfirmName("");
     setSelected(selection);
     reset();
   };
   const confirm = async () => {
+    if (!catalog || busy || unchanged || confirmName !== instance.name) return;
     setBusy(true); setError("");
     try {
       const result = await submit({
@@ -953,19 +1120,19 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
         selectedJobs: selected, confirmTargetName: confirmName,
       });
       if (result?.task) onQueued(result.task);
-    } catch (failure) { setError(failure.message); }
+    } catch (failure) { setError(failure); }
     finally { setBusy(false); }
   };
   return (
     <Modal title="管理自动任务" busy={busy} busyLabel={progress ? null : "读取实际调度状态"} onClose={onClose} actions={<>
       <Button disabled={busy} onClick={onClose}>取消</Button>
       <Button disabled={busy} onClick={load}>刷新实际状态</Button>
-      <Button primary disabled={busy || !catalog || confirmName !== instance.name} onClick={confirm}>
-        {selected.length ? "确认恢复所选任务" : "确认全部暂停"}
+      <Button primary disabled={busy || !catalog || unchanged || confirmName !== instance.name} onClick={confirm}>
+        {unchanged ? (selected.length ? "未更改选择" : "已全部暂停") : selected.length ? "确认恢复所选任务" : "确认全部暂停"}
       </Button>
     </>}>
       <Facts rows={[["操作实例", instance.name], ["环境", instance.environment || instance.tag || "—"], ["服务器", instance.host || "—"]]} />
-      {error && <Notice tone="red">{error}</Notice>}
+      <ErrorNotice error={error} />
       {catalog && <>
         <Notice>
           仅恢复已在 DataEase 启用且已注册的计划任务。取消选择会暂停后续调度，不会取消已经开始的任务。
@@ -993,8 +1160,8 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
           <p className="muted">另有 {catalog.jobs.filter((job) => job.category === "unsupported").length} 项系统或暂不支持的计划，继续保持暂停。</p>
         )}
         <Notice>应用重启后恢复授权失效，所有自动任务重新暂停；刷新本页可核对实际状态。停用、过期或缺少有效企业授权的任务，请先在 DataEase 处理。</Notice>
-        <Field label={`输入“${instance.name}”确认目标`} value={confirmName}
-          onChange={(event) => setConfirmName(event.target.value)} autoComplete="off" />
+        {!unchanged && <Field label={`输入“${instance.name}”确认目标`} value={confirmName}
+          onChange={(event) => setConfirmName(event.target.value)} autoComplete="off" />}
       </>}
       {progress && <SubmissionProgress progress={progress} />}
     </Modal>

@@ -4,8 +4,18 @@ set -euo pipefail
 script=$(readlink -f -- "$0")
 root=$(cd -- "$(dirname -- "$script")/.." && pwd -P)
 cd -- "$root"
-[[ -d .ops-install-claim && -f .ops-runtime/compose-project ]]
-project=$(cat .ops-runtime/compose-project)
+[[ -d .ops-install-claim && ! -L .ops-install-claim ]]
+community=false
+if [[ "${1:-}" == uninstall && "${2:-}" == --community ]]; then
+    [[ "$(dirname -- "$script")" == "$root/.ops-install-claim" && ! -L .env && ! -L docker-compose.yml ]]
+    grep -qx 'DE_INSTALL_MODE=community' .env
+    project=${3:-}
+    [[ "$project" =~ ^deops-[a-f0-9]{8}-[a-f0-9]{3}$ ]]
+    community=true
+else
+    [[ -f .ops-runtime/compose-project ]]
+    project=$(cat .ops-runtime/compose-project)
+fi
 [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
 network="deops_$project"
 
@@ -15,6 +25,10 @@ compose() {
         engine=(docker compose)
     else
         engine=(docker-compose)
+    fi
+    if [[ "$community" == true ]]; then
+        "${engine[@]}" -p "$project" -f docker-compose.yml "$@"
+        return
     fi
     args=(-p "$project" -f docker-compose.yml -f docker-compose-mysql.yml
           -f docker-compose-apisix.yml -f docker-compose-task.yml -f docker-compose-playwright.yml)
@@ -94,6 +108,17 @@ uninstall() {
     read -r -p "输入 Compose 项目名 $project 确认卸载，安装目录将归档: " confirmation
     [[ "$confirmation" == "$project" ]] || return 1
     [[ ! -L .ops-install-claim && ! -L .ops-runtime && ! -L .ops-runtime/compose-project ]]
+    if [[ "$community" == true ]]; then
+        [[ "$(compose config --services | sort)" == $'dataease\nmysql' ]]
+        if [[ -n "${4:-}" ]]; then
+            # A new installation can be interrupted after MySQL starts but before
+            # the app is created. Only accept the exact container recorded then.
+            [[ "$4" =~ ^[a-f0-9]{64}$ && "$(project_containers)" == "$4" ]]
+            [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$4")" == mysql ]]
+        else
+            [[ "$(project_containers | wc -l)" -eq 2 ]]
+        fi
+    fi
     verify_runtime_paths
     engine_id=$(docker info --format '{{.ID}}')
     [[ -n "$engine_id" ]]
@@ -134,9 +159,17 @@ uninstall() {
     [[ "$(docker info --format '{{.ID}}')" == "$engine_id" ]]
     compose version --short >/dev/null
     umask 077
-    archive=$(mktemp -d "$(dirname -- "$root")/.dataease-uninstalled-XXXXXXXX")
-    cd -- "$archive"
-    mv -- "$root" "$archive/"
+    if [[ "${OPERATIONS_LOCAL_HOST:-}" == true && -S /run/dataease-host/docker.sock ]]; then
+        # A bind mount cannot be renamed. Archive its contents, including hidden files.
+        archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
+        cd -- "$archive"
+        shopt -s dotglob nullglob
+        mv -- "$root"/* "$archive/"
+    else
+        archive=$(mktemp -d "$(dirname -- "$root")/.dataease-uninstalled-XXXXXXXX")
+        cd -- "$archive"
+        mv -- "$root" "$archive/"
+    fi
     link=/usr/local/bin/dectl
     if [[ -L "$link" && "$(readlink -- "$link")" == "$script" ]]; then rm -- "$link"; fi
     printf 'DataEase 已卸载，Docker 与 Compose 保持可用。\n'
@@ -168,7 +201,7 @@ case "$action" in
         esac
         ;;
     uninstall)
-        uninstall
+        uninstall "$@"
         ;;
     *)
         printf '不支持的命令。请查看 dectl --help。\n' >&2

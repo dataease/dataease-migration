@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Button, Field, Select, Facts, Modal, Notice } from "./components";
+import { Button, Field, Select, Facts, Modal, Notice, ErrorNotice } from "./components";
 import { Badge } from "./ui";
 import { ListFooter, TableRegion } from "./ModuleLayout";
 import { api, post } from "./api";
 import "./package-downloads.css";
 
-const labels = { queued: "排队中", checking: "检查下载源", downloading: "下载中", pausing: "暂停中", paused: "已暂停", cancelling: "取消中", cancelled: "已取消", verifying: "校验入库", completed: "已入库", failed: "失败" };
-const active = (item) => ["queued", "checking", "downloading", "pausing", "cancelling", "verifying"].includes(item.state);
+const labels = { queued: "排队中", checking: "检查下载源", downloading: "下载中", pausing: "暂停中", paused: "已暂停", cancelling: "取消中", cancelled: "已取消", waiting_verification: "等待校验", verifying: "校验入库", completed: "已入库", failed: "失败" };
+export const downloadFilters = ["全部", ...Object.values(labels)];
+export const isDownloadActive = (item) => ["queued", "checking", "downloading", "pausing", "cancelling", "waiting_verification", "verifying"].includes(item.state);
 const kindName = (kind) => kind === "plugin" ? "插件包" : "安装 / 升级包";
 const bytes = (value) => {
   if (!Number.isFinite(Number(value)) || Number(value) < 0) return "未知大小";
@@ -34,9 +35,9 @@ export function DownloadRows({ items, onOpen, query, filter }) {
       {rows.map((item) => <tr key={item.id}>
         <td><strong>{item.fileName || (item.sourceLabel !== item.sourceHost ? item.sourceLabel : "未识别文件")}</strong><small>{item.sourceHost}</small></td>
         <td>{kindName(item.kind)}</td>
-        <td>{item.state === "verifying" ? "文件已下载"
+        <td>{["waiting_verification", "verifying"].includes(item.state) ? "文件已下载"
           : item.state === "downloading" || item.receivedBytes > 0 ? <Progress item={item} /> : "—"}</td>
-        <td><Badge tone={item.state === "completed" ? "green" : item.state === "failed" ? "red" : active(item) ? "blue" : "gray"}>{active(item) && <span className="task-spinner" aria-hidden="true" />}{labels[item.state]}</Badge>
+        <td><Badge tone={item.state === "completed" ? "green" : item.state === "failed" ? "red" : isDownloadActive(item) ? "blue" : "gray"}>{isDownloadActive(item) && <span className="task-spinner" aria-hidden="true" />}{labels[item.state]}</Badge>
           {item.state === "downloading" && item.usedThreads > 0 && <small>{item.usedThreads} 线程</small>}
         </td>
         <td>{speed(item)}{item.state === "downloading" && <small>{remaining(item)}</small>}</td>
@@ -55,7 +56,7 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated }) {
   const load = async () => {
     const seq = ++generation.current; setLoading(true); setError("");
     try { const list = await api("/marketplace/plugins"); if (seq === generation.current) setCatalogue(list); }
-    catch (failure) { if (seq === generation.current) setError(failure.message); }
+    catch (failure) { if (seq === generation.current) setError(failure); }
     finally { if (seq === generation.current) setLoading(false); }
   };
   useEffect(() => { if (source === "market" && catalogue === null) load(); return () => { generation.current++; }; }, [source]);
@@ -65,12 +66,12 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated }) {
   const submit = async () => {
     setSubmitting(true); setError("");
     try { await onCreated(await post("/downloads", source === "market" ? { source, appId, versionId, threads: Number(threads) } : { source, kind, url, fileName, sha256, threads: Number(threads) })); }
-    catch (failure) { setError(failure.message); }
+    catch (failure) { setError(failure); }
     finally { setSubmitting(false); }
   };
   return <Modal title="在线获取软件包" busy={submitting} onClose={onClose} actions={<><Button disabled={submitting} onClick={onClose}>取消</Button><Button primary disabled={submitting || (source === "market" ? !version : !url.trim())} onClick={submit}>{submitting ? "创建中…" : "加入下载任务"}</Button></>}>
     <div className="tabs pd-source-tabs">{[["url", "下载地址"], ["market", "应用市场插件"]].map(([value, label]) => <button key={value} className={source === value ? "selected" : ""} onClick={() => { setSource(value); setError(""); }}>{label}</button>)}</div>
-    {error && <Notice tone="red">{error}</Notice>}
+    <ErrorNotice error={error} />
     {source === "url" ? <>
       <Field label="软件包类型"><Select aria-label="软件包类型" value={kind} onChange={(e) => setKind(e.target.value)}><option value="package">安装 / 升级包</option><option value="plugin">插件包</option></Select></Field>
       <Field label="下载地址" hint="填写文件的直接下载 URL，支持授权后的临时链接。" type="url" value={url} autoComplete="off" spellCheck={false} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/dataease-offline.tar.gz" />
@@ -99,29 +100,36 @@ export function DownloadDetailDialog({ item, onClose, onRefresh, onMedia }) {
     try {
       if (name === "remove") { await api(`/downloads/${item.id}`, { method: "DELETE" }); await onRefresh(); onClose(); }
       else { await post(`/downloads/${item.id}/actions`, { action: name, ...(updating && url.trim() ? { url } : {}) }); setUpdating(false); setUrl(""); setConfirm(""); await onRefresh(); }
-    } catch (failure) { setError(failure.message); }
+    } catch (failure) { setError(failure); }
     finally { setWaiting(false); }
   };
-  const stoppable = ["queued", "checking", "downloading"].includes(item.state), resumable = ["paused", "failed"].includes(item.state);
-  const confirmation = { cancel: ["取消下载并删除临时文件？", "确认取消"], restart: ["重新下载将清除当前断点，从头获取文件。", "确认重新下载"], remove: ["移除下载记录及断点文件？已入库的软件包会保留。", "确认移除"] }[confirm];
+  const awaitingVerification = item.state === "waiting_verification";
+  const stoppable = awaitingVerification || ["queued", "checking", "downloading"].includes(item.state), resumable = ["paused", "failed"].includes(item.state);
+  const active = isDownloadActive(item);
+  const confirmation = {
+    cancel: stoppable && [awaitingVerification ? "取消入库并删除已下载的临时文件？" : "取消下载并删除临时文件？", "确认取消"],
+    restart: !active && item.state !== "completed" && ["重新下载将清除当前断点，从头获取文件。", "确认重新下载"],
+    remove: !active && ["移除下载记录及断点文件？已入库的软件包会保留。", "确认移除"],
+  }[confirm];
   return <Modal title="下载任务详情" busy={waiting} onClose={onClose} actions={confirmation ? <><Button disabled={waiting} onClick={() => setConfirm("")}>返回</Button><Button primary disabled={waiting} onClick={() => action(confirm)}>{confirmation[1]}</Button></> : <>
     <Button disabled={waiting} onClick={onClose}>关闭</Button>
-    {stoppable && <><Button disabled={waiting} onClick={() => action("pause")}>暂停下载</Button><Button disabled={waiting} onClick={() => setConfirm("cancel")}>取消下载</Button></>}
-    {resumable && <><Button disabled={waiting} onClick={() => setUpdating(!updating)}>更新下载地址</Button>{!item.restartRequired && <Button primary disabled={waiting || (updating && !url.trim())} onClick={() => action("resume")}>{item.downloadComplete ? "重试校验入库" : "继续下载"}</Button>}</>}
-    {!active(item) && item.state !== "completed" && <Button disabled={waiting} onClick={() => setConfirm("restart")}>重新下载</Button>}
-    {!active(item) && <Button disabled={waiting} onClick={() => setConfirm("remove")}>移除记录</Button>}
+    {stoppable && <><Button disabled={waiting} onClick={() => action("pause")}>{awaitingVerification ? "暂停入库" : "暂停下载"}</Button><Button disabled={waiting} onClick={() => setConfirm("cancel")}>{awaitingVerification ? "取消入库" : "取消下载"}</Button></>}
+    {resumable && <><Button disabled={waiting} onClick={() => setUpdating(!updating)}>更新下载地址</Button>{!item.restartRequired && !(updating && item.downloadComplete) && <Button primary disabled={waiting || (updating && !url.trim())} onClick={() => action("resume")}>{item.downloadComplete ? (item.state === "paused" ? "继续校验入库" : "重试校验入库") : "继续下载"}</Button>}</>}
+    {!active && item.state !== "completed" && <Button disabled={waiting || (updating && !url.trim())} onClick={() => setConfirm("restart")}>重新下载</Button>}
+    {!active && <Button disabled={waiting} onClick={() => setConfirm("remove")}>移除记录</Button>}
     {item.state === "completed" && <Button primary onClick={() => onMedia(item.mediaId)}>查看软件包</Button>}
   </>}>
     {confirmation && <Notice tone="amber">{confirmation[0]}</Notice>}
     <Facts rows={[["文件", item.fileName || "尚未识别"], ["类型", kindName(item.kind)], ["来源", item.sourceHost],
-      ...(!active(item) ? [["状态", labels[item.state]]] : [])]} />
-    {active(item) && (
+      ...(!active ? [["状态", labels[item.state]]] : [])]} />
+    {active && (
       <div className="wf-check-progress" role="status">
         <strong><span className="task-spinner" aria-hidden="true" />{labels[item.state]}</strong>
+        {awaitingVerification && <span>文件已下载，校验通过后将自动入库。</span>}
         {item.state === "verifying" && <span>文件已下载，正在校验内容并入库。</span>}
       </div>
     )}
-    {(item.state === "downloading" || (!active(item) && item.receivedBytes > 0)) && <Progress item={item} />}
+    {(item.state === "downloading" || (!active && item.receivedBytes > 0)) && <Progress item={item} />}
     {item.state === "downloading" && <Facts rows={[
       ["当前速度", speed(item)], ["预计剩余", remaining(item)],
       ["下载线程", item.usedThreads ? `${item.usedThreads} / 请求 ${item.threads}` : "—"],
@@ -129,11 +137,11 @@ export function DownloadDetailDialog({ item, onClose, onRefresh, onMedia }) {
     {(item.sha256 || item.expectedSha256) && <Facts rows={[
       [item.sha256 ? "SHA-256" : "预期 SHA-256", item.sha256 || item.expectedSha256],
     ]} />}
-    {item.transferNote && <Notice>{item.transferNote}</Notice>}
+    {item.transferNote && !item.downloadComplete && <Notice>{item.transferNote}</Notice>}
     {item.state === "completed" && <Notice>已完成下载并入库。软件包状态：{item.mediaStatus}。</Notice>}
     {item.error && <Notice tone="red">{item.error}</Notice>}
     {item.cleanupPending && <Notice tone="amber">临时文件未完全清理，可移除下载记录后重试清理。</Notice>}
-    {error && <Notice tone="red">{error}</Notice>}
-    {updating && <Field label="新的下载地址" type="url" autoFocus autoComplete="off" value={url} onChange={(e) => setUrl(e.target.value)} hint="继续时会重新核对文件身份；源文件变化后须重新下载。" />}
+    <ErrorNotice error={error} />
+    {updating && <Field label="新的下载地址" type="url" autoFocus autoComplete="off" value={url} onChange={(e) => setUrl(e.target.value)} hint={item.downloadComplete ? "文件已下载完整，更换地址后需重新下载。" : "继续时会重新核对文件身份；源文件变化后须重新下载。"} />}
   </Modal>;
 }

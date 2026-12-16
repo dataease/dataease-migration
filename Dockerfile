@@ -1,5 +1,12 @@
 ARG JAVA_BASE_IMAGE=registry.cn-qingdao.aliyuncs.com/dataease/alpine-openjdk21-jre
 
+FROM --platform=$BUILDPLATFORM ${JAVA_BASE_IMAGE} AS agent-build
+ARG TARGETARCH
+RUN apk add --no-cache go
+COPY docker/host-agent.go src/main/resources/operations/vendor-dectl.sh /build/
+RUN digest=$(sha256sum /build/vendor-dectl.sh | cut -d' ' -f1) && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X main.dectlHash=$digest" -o /de-host-agent /build/host-agent.go
+
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-build
 WORKDIR /build/frontend
 
@@ -27,7 +34,10 @@ STOPSIGNAL SIGTERM
 
 WORKDIR /opt/apps
 
-RUN apk add --no-cache bash tar docker-cli docker-cli-compose
+RUN apk add --no-cache bash tar docker-cli docker-cli-compose curl iproute2 coreutils findutils util-linux procps
+COPY --from=agent-build /de-host-agent /usr/local/sbin/de-host-agent
+COPY --chmod=0755 src/main/resources/operations/migration-dectl.sh /usr/local/sbin/de-migration-dectl
+COPY --chmod=0755 docker/setup-code /usr/local/bin/setup-code
 
 COPY --from=application-build /build/target/dataease-migration-${APP_VERSION}.jar /opt/apps/app.jar
 COPY plugins /opt/apps/plugins
@@ -40,6 +50,6 @@ ENV OPERATIONS_DATA_DIRECTORY=/opt/apps/data/operations
 
 VOLUME ["/opt/apps/data/operations"]
 
-HEALTHCHECK --interval=15s --timeout=5s --retries=20 --start-period=30s CMD nc -zv 127.0.0.1 8080
+HEALTHCHECK --interval=15s --timeout=5s --retries=20 --start-period=30s CMD nc -zv "${SERVER_ADDRESS:-127.0.0.1}" "${SERVER_PORT:-8080}"
 
 CMD ["/deployments/run-java.sh"]

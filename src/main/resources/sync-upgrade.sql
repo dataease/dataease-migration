@@ -34,13 +34,7 @@ WHERE JSON_VALID(parameter)
   AND JSON_TYPE(JSON_EXTRACT(parameter, '$.source.datasource')) = 'OBJECT'
   AND JSON_TYPE(JSON_EXTRACT(parameter, '$.target.datasource')) = 'OBJECT';
 
--- 全新迁移后先暂停定时任务；V2 已停止后遗留的手动运行态则改为完成。
--- 合并为一次更新，减少任务表扫描和事务日志写入。
-UPDATE per_sync_task_info
-SET `_status` = CASE WHEN scheduler_type <> 'NONE' THEN 'SUSPEND' ELSE 'DONE' END,
-    trigger_next_time = -1
-WHERE scheduler_type <> 'NONE'
-   OR (scheduler_type = 'NONE' AND `_status` IN ('RUNNING', 'Running', 'running'));
+-- 业务状态由迁移服务按是否具备运行时调度保护在同一事务中转换。
 
 -- 历史日志量可能达到百万级。运行中日志转换由迁移服务单独执行并读取受影响行数，
 -- 避免为了迁移前后统计再对 per_sync_task_log 做额外全表扫描。

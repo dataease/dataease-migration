@@ -66,6 +66,12 @@ public final class OperationsController {
         return ResponseEntity.status(201).body(operations.register(input));
     }
 
+    @DeleteMapping("/instances/{id}")
+    public ResponseEntity<Void> removeInstance(@PathVariable String id, @RequestBody Map<String, Object> input) {
+        operations.removeInstance(id, input);
+        return ResponseEntity.noContent().build();
+    }
+
     @PutMapping("/instances/{id}/connection")
     public Map<String, Object> connection(
             @PathVariable String id, @RequestBody Map<String, Object> input) throws Exception {

@@ -2,13 +2,13 @@ package com.dataease.migration.service;
 
 import com.dataease.migration.model.DatabaseConnection;
 import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import org.springframework.stereotype.Component;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -16,8 +16,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 通过 JDBC 复制 MySQL 结构和数据。
@@ -34,17 +32,15 @@ public class JdbcDatabaseMigrator {
      * 每 20 批提交一次，减少逐批提交的 fsync 开销；用 BATCH_SIZE 计算可保证提交前没有待执行批次。
      */
     private static final int COMMIT_INTERVAL = BATCH_SIZE * 20;
-    private static final String BACKTICK_IDENTIFIER = "`(?:``|[^`])*`";
-    private static final Pattern SQL_TOKENS = sqlTokens(false, false);
-    private static final Pattern SQL_TOKENS_ANSI = sqlTokens(true, false);
-    private static final Pattern SQL_TOKENS_NO_ESCAPES = sqlTokens(false, true);
-    private static final Pattern SQL_TOKENS_ANSI_NO_ESCAPES = sqlTokens(true, true);
 
     public void migrate(DatabaseInfo source, DatabaseInfo target, MigrationJob job) throws SQLException {
         DatabaseConnection sourceConnection = DatabaseConnection.fromJdbcUrl(source.jdbcUrl());
         DatabaseConnection targetConnection = DatabaseConnection.fromJdbcUrl(target.jdbcUrl());
         try (Connection sourceDb = connect(source, false); Connection targetDb = connect(target, true)) {
+            MySqlSchema.useUtc(sourceDb);
+            MySqlSchema.useUtc(targetDb);
             sourceDb.setAutoCommit(false);
+            MySqlSchema.preserveZeroIds(targetDb);
             recreateDatabase(targetDb, targetConnection, job);
             targetDb.setAutoCommit(false);
             execute(targetDb, "SET FOREIGN_KEY_CHECKS = 0");
@@ -54,15 +50,23 @@ public class JdbcDatabaseMigrator {
                 List<String> tables = findObjects(sourceDb, sourceConnection.database(), "BASE TABLE");
                 job.log("正在迁移 " + tables.size() + " 个数据表结构。");
                 for (String table : tables) {
-                    createObject(sourceDb, targetDb, "TABLE", sourceConnection.database(), targetConnection.database(), table);
+                    try {
+                        createObject(sourceDb, targetDb, "TABLE", sourceConnection.database(), targetConnection.database(), table);
+                    } catch (SQLException failure) {
+                        throw tableFailure("复制表结构", table, failure);
+                    }
                 }
 
                 for (String table : tables) {
-                    copyTableData(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), table, job);
+                    try {
+                        copyTableData(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), table, job);
+                    } catch (SQLException failure) {
+                        throw tableFailure("复制表数据", table, failure);
+                    }
                 }
 
-                migrateViews(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), job);
                 migrateRoutines(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), job);
+                migrateViews(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), job);
                 migrateTriggers(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), job);
                 migrateEvents(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), job);
                 targetDb.commit();
@@ -74,6 +78,14 @@ public class JdbcDatabaseMigrator {
                 targetDb.setAutoCommit(true);
             }
         }
+    }
+
+    private static SQLException tableFailure(String step, String table, SQLException failure) {
+        var detail = OperationDiagnostic.find(failure);
+        String check = table.matches("[a-zA-Z0-9_]{1,64}") ? "数据表 " + table : "当前数据表";
+        return new OperationDiagnostic(step, detail == null ? "无法完成" + check + "的读写。" : detail.reason(),
+                detail == null ? "检查源库读取权限、目标库写入权限和两端 MySQL 日志。" : detail.advice(),
+                detail == null ? "" : detail.code(), true, check).asSqlFailure(failure);
     }
 
     private Connection connect(DatabaseInfo database, boolean optimizeBatchWrites) throws SQLException {
@@ -92,6 +104,7 @@ public class JdbcDatabaseMigrator {
         // TINYINT(1) is a numeric SQL type, not restricted to 0/1. Preserve its
         // physical values instead of letting Connector/J coerce them to Boolean.
         properties.setProperty("tinyInt1isBit", "false");
+        properties.setProperty("yearIsDateType", "false");
         if (optimizeBatchWrites) {
             properties.setProperty("rewriteBatchedStatements", "true");
             properties.setProperty("useServerPrepStmts", "false");
@@ -127,12 +140,9 @@ public class JdbcDatabaseMigrator {
 
     private void copyTableData(Connection source, Connection target, String sourceDatabase, String targetDatabase,
                                String table, MigrationJob job) throws SQLException {
-        List<Column> columns = migratableColumns(source, sourceDatabase, table);
-        if (columns.isEmpty()) {
-            return;
-        }
-        String sourceTable = qualifiedName(sourceDatabase, table);
-        String targetTable = qualifiedName(targetDatabase, table);
+        var columns = MySqlSchema.writableColumns(source, sourceDatabase, table);
+        String sourceTable = MySqlSchema.qualifiedName(sourceDatabase, table);
+        String targetTable = MySqlSchema.qualifiedName(targetDatabase, table);
         String quotedColumns = String.join(", ", columns.stream().map(c -> ShellEscaper.sqlIdentifier(c.name())).toList());
         String placeholders = String.join(", ", columns.stream().map(column -> "?").toList());
         String select = "SELECT " + quotedColumns + " FROM " + sourceTable;
@@ -148,11 +158,19 @@ public class JdbcDatabaseMigrator {
                 int pendingBatchRows = 0;
                 while (rows.next()) {
                     for (int index = 0; index < columns.size(); index++) {
-                        if (columns.get(index).tinyInteger()) {
-                            int value = rows.getInt(index + 1);
-                            if (rows.wasNull()) write.setNull(index + 1, java.sql.Types.TINYINT);
-                            else write.setInt(index + 1, value);
-                        } else write.setObject(index + 1, rows.getObject(index + 1));
+                        int position = index + 1;
+                        switch (columns.get(index).type()) {
+                            case "tinyint", "year" -> {
+                                int value = rows.getInt(position);
+                                if (rows.wasNull()) write.setNull(position, java.sql.Types.INTEGER);
+                                else write.setInt(position, value);
+                            }
+                            // MySQL TIME includes signed durations beyond 24 hours and microseconds.
+                            case "time", "timestamp" -> write.setString(position, rows.getString(position));
+                            // An unsigned BIGINT can exceed Long.MAX_VALUE in a rewritten JDBC batch.
+                            case "bigint" -> write.setBigDecimal(position, rows.getBigDecimal(position));
+                            default -> write.setObject(position, rows.getObject(position));
+                        }
                     }
                     write.addBatch();
                     rowCount++;
@@ -197,31 +215,14 @@ public class JdbcDatabaseMigrator {
         return String.format(Locale.ROOT, "%.2f 秒", elapsedMillis / 1_000.0);
     }
 
-    private record Column(String name, boolean tinyInteger) {}
-
-    private List<Column> migratableColumns(Connection connection, String database, String table) throws SQLException {
-        List<Column> columns = new ArrayList<>();
-        try (PreparedStatement query = connection.prepareStatement(
-                "SELECT COLUMN_NAME,GENERATION_EXPRESSION,DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS"
-                        + " WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION")) {
-            query.setString(1, database); query.setString(2, table);
-            try (ResultSet result = query.executeQuery()) {
-                while (result.next()) {
-                    String expression = result.getString(2);
-                    if (expression == null || expression.isBlank())
-                        columns.add(new Column(result.getString(1), "tinyint".equalsIgnoreCase(result.getString(3))));
-                }
-            }
-        }
-        return columns;
-    }
-
     private void migrateViews(Connection source, Connection target, String sourceDatabase, String targetDatabase,
                               MigrationJob job) throws SQLException {
+        List<String> views = new ArrayList<>();
         for (String view : findObjects(source, sourceDatabase, "VIEW")) {
             job.log("正在迁移视图：" + view + "。");
-            createObject(source, target, "VIEW", sourceDatabase, targetDatabase, view);
+            views.add(MySqlSchema.read(source, "VIEW", sourceDatabase, view).sql());
         }
+        MySqlSchema.createViews(target, views, sourceDatabase, targetDatabase);
     }
 
     private void migrateRoutines(Connection source, Connection target, String sourceDatabase, String targetDatabase,
@@ -268,46 +269,8 @@ public class JdbcDatabaseMigrator {
 
     private void createObject(Connection source, Connection target, String type, String sourceDatabase,
                               String targetDatabase, String object) throws SQLException {
-        CreateDefinition definition = showCreate(source, type, sourceDatabase, object);
-        String sql = rewriteDatabaseReference(definition, sourceDatabase, targetDatabase);
-        if (definition.sqlMode() == null) {
-            execute(target, sql);
-            return;
-        }
-        // Stored objects retain the SQL mode active when their body is created.
-        execute(target, "SET @de_migration_previous_sql_mode = @@SESSION.sql_mode");
-        try (PreparedStatement mode = target.prepareStatement("SET SESSION sql_mode = ?")) {
-            mode.setString(1, definition.sqlMode());
-            mode.execute();
-            execute(target, sql);
-        } finally {
-            execute(target, "SET SESSION sql_mode = @de_migration_previous_sql_mode");
-        }
-    }
-
-    private CreateDefinition showCreate(Connection connection, String type, String database, String object)
-            throws SQLException {
-        String statement = "SHOW CREATE " + type + " " + qualifiedName(database, object);
-        try (Statement query = connection.createStatement(); ResultSet result = query.executeQuery(statement)) {
-            if (!result.next()) {
-                throw new SQLException("无法读取 " + type + " 定义：" + object);
-            }
-            ResultSetMetaData metadata = result.getMetaData();
-            String sql = null;
-            String sqlMode = null;
-            for (int column = 1; column <= metadata.getColumnCount(); column++) {
-                String label = metadata.getColumnLabel(column);
-                if (label.startsWith("Create ") || label.contains("Statement")) {
-                    sql = result.getString(column);
-                } else if ("sql_mode".equalsIgnoreCase(label)) {
-                    sqlMode = result.getString(column);
-                }
-            }
-            if (sql == null) {
-                throw new SQLException("数据库未返回对象创建语句：" + object);
-            }
-            return new CreateDefinition(sql, sqlMode);
-        }
+        var definition = MySqlSchema.read(source, type, sourceDatabase, object);
+        MySqlSchema.create(target, definition, sourceDatabase, targetDatabase);
     }
 
     private void execute(Connection connection, String sql) throws SQLException {
@@ -315,51 +278,4 @@ public class JdbcDatabaseMigrator {
             statement.execute(sql);
         }
     }
-
-    private String qualifiedName(String database, String object) {
-        return ShellEscaper.sqlIdentifier(database) + "." + ShellEscaper.sqlIdentifier(object);
-    }
-
-    private String rewriteDatabaseReference(CreateDefinition definition, String sourceDatabase, String targetDatabase) {
-        if (sourceDatabase.equals(targetDatabase)) {
-            return definition.sql();
-        }
-        List<String> modes = definition.sqlMode() == null ? List.of() : List.of(definition.sqlMode().split(","));
-        boolean ansiQuotes = modes.contains("ANSI_QUOTES");
-        boolean noEscapes = modes.contains("NO_BACKSLASH_ESCAPES");
-        Pattern tokens = ansiQuotes ? (noEscapes ? SQL_TOKENS_ANSI_NO_ESCAPES : SQL_TOKENS_ANSI)
-                : (noEscapes ? SQL_TOKENS_NO_ESCAPES : SQL_TOKENS);
-        String backtickName = ShellEscaper.sqlIdentifier(sourceDatabase);
-        String doubleQuotedName = '"' + sourceDatabase.replace("\"", "\"\"") + '"';
-        String replacement = Matcher.quoteReplacement(ShellEscaper.sqlIdentifier(targetDatabase));
-        Matcher matcher = tokens.matcher(definition.sql());
-        StringBuilder rewritten = new StringBuilder();
-        while (matcher.find()) {
-            String name = matcher.group("qualifier");
-            if (sourceDatabase.equals(name) || backtickName.equals(name) || (ansiQuotes && doubleQuotedName.equals(name))) {
-                matcher.appendReplacement(rewritten, replacement);
-            }
-        }
-        return matcher.appendTail(rewritten).toString();
-    }
-
-    private static Pattern sqlTokens(boolean ansiQuotes, boolean noEscapes) {
-        String singleQuotedString = quotedToken('\'', !noEscapes);
-        String doubleQuotedToken = quotedToken('"', !ansiQuotes && !noEscapes);
-        String quotedNames = ansiQuotes ? BACKTICK_IDENTIFIER + "|" + doubleQuotedToken : BACKTICK_IDENTIFIER;
-        String bareName = "[\\p{Alnum}_$\\x{0080}-\\x{FFFF}]++";
-        String comments = "/\\*.*?\\*/|(?:#|--(?=\\s)).*?(?=\\R|\\z)";
-        // Match literals and comments as a whole before considering identifiers.
-        return Pattern.compile("(?s)" + comments + "|" + singleQuotedString
-                + (ansiQuotes ? "" : "|" + doubleQuotedToken)
-                + "|(?<qualifier>" + quotedNames + "|" + bareName + ")(?=\\s*\\.)|" + quotedNames + "|" + bareName);
-    }
-
-    private static String quotedToken(char quote, boolean backslashEscapes) {
-        String escape = backslashEscapes ? "\\\\.|" : "";
-        String ordinary = "[^" + quote + (backslashEscapes ? "\\\\" : "") + "]++";
-        return quote + "(?:" + quote + quote + "|" + escape + ordinary + ")*+" + quote;
-    }
-
-    private record CreateDefinition(String sql, String sqlMode) {}
 }

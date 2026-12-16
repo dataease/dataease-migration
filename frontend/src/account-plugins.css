@@ -136,15 +136,17 @@
   margin-top: 14px !important;
 }
 .admin-login {
-  min-height: 100dvh;
+  height: 100dvh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   padding: 40px 20px;
   background: radial-gradient(ellipse at 50% 22%, #eef4ff 0%, #f5f6f7 60%);
 }
 .login-brand {
+  margin-top: auto;
+  flex: none;
   display: flex;
   align-items: center;
   gap: 18px;
@@ -162,6 +164,8 @@
   letter-spacing: 1px;
 }
 .login-card {
+  flex: none;
+  margin-bottom: auto;
   width: 420px;
   max-width: 100%;
   padding: 36px;
@@ -193,6 +197,45 @@
   width: 100%;
   height: 40px;
   margin-top: 26px;
+}
+.setup-code-help {
+  margin-top: 8px;
+  font-size: var(--text-support-size);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+.setup-code-help summary {
+  color: var(--text-link);
+  cursor: pointer;
+}
+.setup-code-help p {
+  margin: 8px 0;
+}
+.setup-code-help code {
+  display: block;
+  margin: 4px 0 10px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #f4f6fa;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+@media (max-height: 760px) {
+  .admin-login {
+    padding-block: 16px;
+  }
+  .login-brand {
+    margin-bottom: 16px;
+  }
+  .login-symbol {
+    display: none;
+  }
+  .admin-login .login-card {
+    padding-block: 22px;
+  }
+  .login-card > p {
+    margin-bottom: 14px;
+  }
 }
 .login-demo {
   display: flex;
