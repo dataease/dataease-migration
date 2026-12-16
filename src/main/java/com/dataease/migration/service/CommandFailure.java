@@ -14,6 +14,8 @@ import java.util.regex.Pattern;
 public final class CommandFailure extends IllegalStateException {
     private static final Pattern YAML_LINE = Pattern.compile("\\bline (\\d{1,6})\\b");
     private static final Pattern SHELL_NOT_FOUND = Pattern.compile("(?:^|/)(?:sh|bash):.*: not found");
+    private static final Pattern AGENT_MARKER = Pattern.compile("\\[DEOPS_HOST:([A-Z_]{1,24}):([A-Z_]{1,24})\\]");
+    private static final String HOST_AGENT = "本机执行组件";
     private final String kind;
     private final int exitCode;
     private final String reason;
@@ -31,6 +33,7 @@ public final class CommandFailure extends IllegalStateException {
     public int exitCode() { return exitCode; }
     public String reason() { return reason; }
     public String advice() { return advice; }
+    public boolean hostRefused() { return HOST_AGENT.equals(kind); }
 
     public static void readLines(InputStream input, Consumer<String> lines) {
         try (var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
@@ -43,12 +46,22 @@ public final class CommandFailure extends IllegalStateException {
 
     public static final class Output {
         private Problem problem;
+        private String agentAction;
+        private AgentProblem agentProblem;
         private String yamlLine;
         private boolean hasOutput;
 
         public void inspect(String line) {
             // Keep only a known category and, for YAML, the numeric line number.
-            String value = line.substring(0, Math.min(line.length(), 4096)).toLowerCase(Locale.ROOT);
+            String sample = line.substring(0, Math.min(line.length(), 4096));
+            if (agentProblem == null && sample.contains("[DEOPS_HOST:")) {
+                var marker = AGENT_MARKER.matcher(sample);
+                if (marker.find()) {
+                    agentAction = actionName(marker.group(1));
+                    agentProblem = AgentProblem.fromCode(marker.group(2));
+                }
+            }
+            String value = sample.toLowerCase(Locale.ROOT);
             if (value.isBlank()) return;
             hasOutput = true;
             Problem found = classify(value);
@@ -61,6 +74,8 @@ public final class CommandFailure extends IllegalStateException {
         }
 
         public CommandFailure failure(boolean remote, int exitCode) {
+            if (!remote && agentProblem != null)
+                return new CommandFailure(HOST_AGENT, exitCode, "无法" + agentAction + "。" + agentProblem.reason, agentProblem.advice);
             Problem diagnosed = problem;
             if (diagnosed == null) diagnosed = switch (exitCode) {
                 case 126 -> Problem.PERMISSION;
@@ -76,6 +91,29 @@ public final class CommandFailure extends IllegalStateException {
                         "请检查目标服务器的工作目录、数据卷和 Docker 存储所在分区的可用容量、inode 与配额。");
             return new CommandFailure(remote ? "远程命令" : "本机命令", exitCode, reason, diagnosed.advice);
         }
+    }
+
+    // Translate only fixed codes. Docker and Compose may wrap the same refusal
+    // in different messages that also contain private paths and command output.
+    private static String actionName(String action) {
+        return switch (action) {
+            case "CREATE" -> "创建容器";
+            case "JSON" -> "读取容器信息";
+            case "LOGS" -> "读取容器日志";
+            case "STATS" -> "读取容器资源用量";
+            case "START" -> "启动容器";
+            case "STOP", "KILL" -> "停止容器";
+            case "RESTART" -> "重启容器";
+            case "RENAME" -> "重命名容器";
+            case "WAIT" -> "等待容器退出";
+            case "CONTAINER" -> "操作容器";
+            case "ARCHIVE" -> "传输容器文件";
+            case "EXEC" -> "在容器内执行命令";
+            case "NETWORK" -> "配置容器网络";
+            case "IMAGE" -> "操作镜像";
+            case "DECTL" -> "更新本机 dectl";
+            default -> "执行本机 Docker 操作";
+        };
     }
 
     private static Problem classify(String value) {
@@ -115,6 +153,47 @@ public final class CommandFailure extends IllegalStateException {
         if (value.contains("command not found") || value.endsWith(": not found") && SHELL_NOT_FOUND.matcher(value).find())
             return Problem.COMMAND_MISSING;
         return null;
+    }
+
+    private enum AgentProblem {
+        ROOT("容器的 Compose 工作目录不在本机纳管范围内。",
+                "请核对实际安装目录与运维中心挂载的 V2、V3 目录，更新挂载后重新启动 Compose 服务。"),
+        CONFIG("容器引用的 Compose 文件不在安装目录内或经过符号链接。", "请核对启动该容器时使用的 Compose 文件及覆盖文件。"),
+        LABEL("容器的 Compose 项目或服务标签缺失或格式无效。", "请核对是否由原安装目录下的 Compose 配置启动。"),
+        ONE_OFF("该容器是 Compose 临时任务。", "请使用正式部署的服务容器。"),
+        PROJECT_RECORD("安装目录中的项目记录无法读取或格式无效。", "请核对原部署文件的完整性与读取权限。"),
+        PROJECT("容器所属的 Compose 项目与安装目录中的部署记录不一致。",
+                "请核对启动容器时使用的项目名和所选安装目录，确认没有混用 V2、V3 的部署文件。"),
+        IMAGE("无法将该镜像识别为受支持的 DataEase 组件。", "请核对 Compose 中的镜像名称及离线包版本。"),
+        INSPECT("Docker 未返回目标容器信息，无法确认归属。", "请核对容器是否已被删除或重建，刷新实例状态后再试。"),
+        PRIVILEGED("服务要求以特权模式启动。", "请检查服务的 privileged 设置，以及运维中心生成的 Compose 覆盖配置是否生效。"),
+        PRIVILEGE("服务要求使用受限的宿主机权限。", "请核对网络、进程隔离、设备和附加权限设置。"),
+        MOUNT("挂载或文件路径超出安装目录、包含符号链接或使用了不支持的挂载方式。",
+                "请核对 Compose 挂载源，使用该实例目录下的实际文件或子目录。"),
+        NETWORK("无法确认网络属于当前部署。", "请核对网络的驱动类型、项目标签和隔离配置。"),
+        NETWORK_PROJECT("容器与网络属于不同的 Compose 项目。", "请核对网络配置，确保 V2 与 V3 分别使用自己的网络。"),
+        NETWORK_BUSY("网络仍有容器连接，无法移除。", "请核对剩余容器的归属，确认没有其他服务在使用该网络。"),
+        IMAGE_DELETE("镜像不满足单独清理条件。", "请核对镜像标签和使用情况，保留共享镜像。"),
+        EXEC("该服务不支持本次容器内命令。", "请核对服务角色和版本，确认运维中心与 host-agent 使用同一版本的镜像。"),
+        ARCHIVE("文件不在该服务允许传输的范围内。", "请核对目标容器的服务角色与版本。"),
+        SCRIPT("未找到可验证的 dectl 脚本或脚本校验不一致。", "请核对安装文件是否完整，并确认两个运维容器使用相同镜像。"),
+        OCCUPIED("宿主机已有同名命令，未覆盖。", "请先核对现有 dectl 所属版本和实际指向。"),
+        LINK("未能确认 dectl 的归属或更新结果。", "请检查现有命令指向和宿主机命令目录的写入权限。"),
+        ENGINE("本机执行组件无法访问 Docker 服务。", "请核对 Docker 服务和 host-agent 的套接字挂载。"),
+        REQUEST("本机执行组件不支持该请求。", "请核对运维中心与 host-agent 的版本，并查看 host-agent 日志。");
+
+        final String reason;
+        final String advice;
+
+        AgentProblem(String reason, String advice) {
+            this.reason = reason;
+            this.advice = advice;
+        }
+
+        static AgentProblem fromCode(String code) {
+            try { return valueOf(code); }
+            catch (IllegalArgumentException unknown) { return REQUEST; }
+        }
     }
 
     private enum Problem {

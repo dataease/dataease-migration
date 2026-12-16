@@ -74,7 +74,10 @@ public class HostCommands {
             """;
 
     static final boolean HOST_AGENT = "true".equals(System.getenv("OPERATIONS_LOCAL_HOST"));
-    static final String HOST_CONTROL = "curl --noproxy '*' -fsS --max-time 5 --unix-socket /run/dataease-host/docker.sock ";
+    // An explicit opt-out also protects previously registered local instances
+    // when a Compose deployment reuses its data volume in remote-only mode.
+    public static final boolean REMOTE_ONLY = "false".equals(System.getenv("OPERATIONS_LOCAL_HOST"));
+    static final String HOST_CONTROL = "curl --noproxy '*' --fail-with-body -sS --max-time 5 --unix-socket /run/dataease-host/docker.sock ";
     static final String LOCAL_V2 = installationRoot("OPERATIONS_LOCAL_V2_DIR", "/opt/dataease2.0");
     static final String LOCAL_V3 = installationRoot("OPERATIONS_LOCAL_V3_DIR", "/opt/dataease3.0");
     static final List<String> LOCAL_ROOTS = List.of(LOCAL_V2, LOCAL_V3);
@@ -118,7 +121,11 @@ public class HostCommands {
 
     static String localDectl(String root, String action) {
         if (!LOCAL_ROOTS.contains(root)) throw new IllegalArgumentException("请使用本机已挂载的安装目录。");
-        return HOST_CONTROL + "-X POST http://localhost/deops/dectl/" + (root.equals(LOCAL_V2) ? "v2" : "v3") + "/" + action;
+        // Keep the response on stdout for successful calls. On failure send the
+        // agent's marker to stderr where capture() classifies command errors.
+        return "(result=$(" + HOST_CONTROL + "-X POST "
+                + quote("http://localhost/deops/dectl/" + (root.equals(LOCAL_V2) ? "v2" : "v3") + "/" + action)
+                + ") && printf '%s' \"$result\" || { rc=$?; printf '%s\\n' \"$result\" >&2; exit \"$rc\"; })";
     }
     public static final String COMPOSE =
             "sh -c 'if docker compose version >/dev/null 2>&1; then exec docker compose \"$@\"; "
@@ -145,6 +152,9 @@ public class HostCommands {
                                         ? "password"
                                         : "key"));
         String mode = text(instance, "connection", "ssh");
+        if (REMOTE_ONLY && !"ssh".equals(mode))
+            throw OperationDiagnostic.failure("连接服务器", "运维中心部署方式", "当前仅支持通过 SSH 管理服务器。",
+                    "请使用 SSH 连接，或切回默认的双容器部署以管理本机。");
         if (managedLocal(instance) && !text(instance, "path", "").isBlank()
                 && !LOCAL_ROOTS.contains(text(instance, "path", "")))
             throw OperationDiagnostic.failure("读取安装目录", "核对本机 Compose 挂载",
