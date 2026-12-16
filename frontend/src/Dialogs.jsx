@@ -207,7 +207,7 @@ export function PasswordDialog({ onClose, onSaved }) {
 }
 const defaultInstallPaths = { v2: "/opt/dataease2.0", v3: "/opt/dataease3.0" };
 
-export function ConnectDialog({ instance, registerHost = false, containerized = false, localManagement = false,
+export function ConnectDialog({ instance, registerHost = false, containerized = false, localManagement = false, remoteOnly = false,
   localHost, localInstallPaths = defaultInstallPaths, adoptionPath, onClose, onSaved }) {
   const hostOnly = registerHost || instance?.status === "未安装";
   const pairing = !!instance?.needsHostConnection;
@@ -395,7 +395,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
           </Field>
         )}
       </div>
-      {!instance && !localHost && (registerHost ? !localManagement : localManagement || !containerized) && (
+      {!instance && !localHost && !remoteOnly && (registerHost ? !localManagement : localManagement || !containerized) && (
         <Field label="连接方式">
           <Select
             aria-label="连接方式"
@@ -422,7 +422,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
         <Field
           label={pairing ? "宿主机 IP / 主机名" : "服务器 IP / 主机名"}
           hint={pairing ? "填写运维中心所在服务器的内网地址。验证通过后，安装和还原会复用此连接。"
-            : containerized && !localManagement && !hostOnly && !instance ? "接入本机时，请填写宿主机的内网地址。" : undefined}
+            : !remoteOnly && containerized && !localManagement && !hostOnly && !instance ? "接入本机时，请填写宿主机的内网地址。" : undefined}
           value={config.host}
           readOnly={!!instance && !pairing}
           onChange={(event) =>

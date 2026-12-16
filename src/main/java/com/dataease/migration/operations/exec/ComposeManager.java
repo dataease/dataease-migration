@@ -1466,8 +1466,19 @@ public class ComposeManager {
     }
 
     private boolean etcdReady(Map<String, Object> i, Map<String, String> c, String id) throws Exception {
-        return "ready".equals(host.capture(i, c, "docker exec " + quote(id)
-                + " etcdctl endpoint health >/dev/null 2>&1 && printf ready || printf unavailable"));
+        return "ready".equals(probeService(i, c, "docker exec " + quote(id)
+                + " etcdctl endpoint health >/dev/null && printf ready"));
+    }
+
+    // A starting service can be probed again. Retrying a denied Docker request
+    // would just hide the agent's explanation behind a readiness timeout.
+    private String probeService(Map<String, Object> i, Map<String, String> c, String command) throws Exception {
+        try {
+            return host.capture(i, c, command);
+        } catch (CommandFailure failure) {
+            if (failure.hostRefused()) throw failure;
+            return "";
+        }
     }
 
     private void awaitEnterpriseGateway(Map<String, Object> i, Map<String, String> c) throws Exception {
@@ -1482,6 +1493,7 @@ public class ComposeManager {
                 verifyEnterprise(i, c, dependenciesOnly);
                 return;
             } catch (IllegalStateException | IllegalArgumentException notReady) {
+                if (notReady instanceof CommandFailure failure && failure.hostRefused()) throw failure;
                 last = notReady;
                 Thread.sleep(1500);
             }
@@ -1501,12 +1513,12 @@ public class ComposeManager {
         if (!etcdReady(i, c, ids.get("etcd")))
             throw new IllegalStateException("企业版 etcd 未通过健康检查。");
         String api = "docker exec " + quote(ids.get("api")) + " curl -sS --max-time 4 -o /dev/null ";
-        String result = host.capture(i, c, api + "-w '%{http_code}' http://127.0.0.1:3000/health 2>/dev/null || :");
+        String result = probeService(i, c, api + "-w '%{http_code}' http://127.0.0.1:3000/health");
         if (!result.equals("200")) throw new IllegalStateException("企业版截图服务未通过健康检查。");
-        result = host.capture(i, c, api + "-w '%{http_code}' http://sync-task-actuator:9001/ 2>/dev/null || :");
+        result = probeService(i, c, api + "-w '%{http_code}' http://sync-task-actuator:9001/");
         if (!result.matches("[234][0-9]{2}")) throw new IllegalStateException("企业版同步执行器尚未响应。");
-        result = host.capture(i, c, api + "-w '%{http_code}' http://apisix:"
-                + (dependenciesOnly ? "9180/apisix/admin/routes" : "9080/") + " 2>/dev/null || :");
+        result = probeService(i, c, api + "-w '%{http_code}' http://apisix:"
+                + (dependenciesOnly ? "9180/apisix/admin/routes" : "9080/"));
         if (dependenciesOnly ? !result.matches("200|401|403") : !result.matches("[23][0-9]{2}"))
             throw new IllegalStateException(dependenciesOnly ? "企业版 APISIX 管理服务尚未就绪。"
                     : "企业版 APISIX 未能转发 DataEase 首页，请检查网关路由。");

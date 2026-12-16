@@ -518,7 +518,7 @@ public class ExecutionService {
     }
 
     public boolean localManagement() {
-        return "Linux".equals(System.getProperty("os.name")) && (!containerized() || HostCommands.HOST_AGENT);
+        return !HostCommands.REMOTE_ONLY && "Linux".equals(System.getProperty("os.name")) && (!containerized() || HostCommands.HOST_AGENT);
     }
 
     public Map<String, String> localInstallPaths() {
