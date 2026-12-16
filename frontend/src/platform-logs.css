@@ -1,0 +1,142 @@
+.ap-dialog.platform-logs-dialog {
+  width: 1000px;
+}
+.live-dialog-overlay:has(> .platform-logs-dialog) {
+  z-index: 1300;
+}
+.platform-logs-dialog .ap-dialog-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  padding-block: 12px;
+}
+.platform-logs-dialog .dialog-fields,
+.platform-log-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.platform-logs-dialog .dialog-fields {
+  gap: 12px;
+}
+.platform-logs-dialog .platform-log-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 124px auto;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.platform-log-search input {
+  width: 100%;
+  min-width: 0;
+  box-shadow: none;
+}
+.platform-log-search:focus-within {
+  border-color: var(--blue);
+}
+.platform-log-filters .custom-select {
+  min-width: 0;
+  width: 100%;
+}
+.platform-log-list {
+  overflow: hidden;
+  border: 1px solid #e0e5ed;
+  border-radius: 6px;
+}
+.platform-log-list .table-wrap {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.platform-log-table {
+  min-width: 600px;
+  table-layout: fixed;
+}
+.platform-log-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-top: 0;
+  box-shadow: inset 0 -1px #eff0f2;
+  height: 38px;
+}
+.platform-log-table th,
+.platform-log-table td {
+  padding-inline: 12px;
+}
+.platform-log-table th:first-child {
+  width: 164px;
+}
+.platform-log-table th:nth-child(2),
+.platform-log-table th:nth-child(3) {
+  width: 90px;
+}
+.platform-log-table td {
+  padding-block: 10px;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.platform-log-table time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.platform-log-table td small {
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.platform-log-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+  padding: 12px;
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 540px) {
+  .platform-logs-dialog .platform-log-filters {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .platform-log-search {
+    grid-column: 1 / -1;
+  }
+  .platform-logs-dialog .operation-footer-context {
+    width: 100%;
+  }
+  .platform-log-table,
+  .platform-log-table tbody {
+    display: block;
+    min-width: 0;
+  }
+  .platform-log-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .platform-log-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 6px 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid #eff0f2;
+  }
+  .platform-log-table td {
+    padding: 0;
+    border: 0;
+  }
+  .platform-log-table td:last-child {
+    grid-column: 1 / -1;
+  }
+  .platform-log-table time {
+    white-space: normal;
+  }
+}

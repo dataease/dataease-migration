@@ -21,6 +21,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -98,6 +99,21 @@ public final class OperationsStore {
         }
     }
 
+    // Verification can outlive a retention run or a concurrent recheck. Never upsert a
+    // stale backup, or copy identities / metadata back from an imported manifest.
+    public synchronized Optional<Map<String, Object>> recordBackupCheck(Map<String, Object> snapshot, String status) {
+        if (!(snapshot.get("id") instanceof String id)) return Optional.empty();
+        var current = find("backups", id);
+        if (current.isEmpty()) return Optional.empty();
+        var record = current.get();
+        for (String field : List.of("artifactPath", "sha256", "verificationRevision"))
+            if (!java.util.Objects.equals(record.get(field), snapshot.get(field))) return Optional.empty();
+        record.put("status", status);
+        record.put("verificationRevision", java.util.UUID.randomUUID().toString());
+        record.put("lastCheckedAt", Instant.now().toString());
+        return Optional.of(put("backups", id, record));
+    }
+
     public synchronized void remove(String collection, String id) {
         requireCollection(collection);
         try (PreparedStatement delete = database.prepareStatement(
@@ -114,10 +130,34 @@ public final class OperationsStore {
         saveInstancesAndTask(List.of(instance), task);
     }
 
-    public synchronized void saveInstancesAndTask(List<Map<String, Object>> instances, Map<String, Object> task) {
+    public synchronized void registerInstance(Map<String, Object> instance, String probeId) {
         try {
             database.setAutoCommit(false);
             try {
+                put("instances", String.valueOf(instance.get("id")), instance);
+                remove("probes", probeId);
+                database.commit();
+            } catch (SQLException | RuntimeException failure) {
+                database.rollback();
+                throw failure;
+            } finally {
+                database.setAutoCommit(true);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot register the inspected instance", failure);
+        }
+    }
+
+    public synchronized void saveInstancesAndTask(List<Map<String, Object>> instances, Map<String, Object> task) {
+        saveInstancesAndTask(instances, task, null);
+    }
+
+    public synchronized void saveInstancesAndTask(List<Map<String, Object>> instances, Map<String, Object> task,
+            String consumedPrecheckId) {
+        try {
+            database.setAutoCommit(false);
+            try {
+                if (consumedPrecheckId != null) remove("prechecks", consumedPrecheckId);
                 for (var instance : instances) put("instances", String.valueOf(instance.get("id")), instance);
                 put("tasks", String.valueOf(task.get("id")), task);
                 database.commit();
@@ -129,6 +169,39 @@ public final class OperationsStore {
             }
         } catch (SQLException failure) {
             throw new IllegalStateException("Cannot persist instances and task", failure);
+        }
+    }
+
+    // Drop only this job's provisional row. The target directory and credentials of
+    // the original host are never touched. A claimed or registered deployment is retained.
+    public synchronized boolean discardPendingMigrationTarget(Map<String, Object> task) {
+        if (!(task.get("command") instanceof Map<?, ?> command)
+                || !"failed".equals(task.get("state")) || !"migrate".equals(task.get("kind"))
+                || !"same-host".equals(command.get("targetMode")) || Boolean.TRUE.equals(task.get("dataChanged"))
+                || Boolean.TRUE.equals(task.get("deploymentStarted"))
+                || !(command.get("newTargetId") instanceof String id) || !id.equals(task.get("targetId"))
+                || id.equals(task.get("instanceId")) || !(command.get("sameHostTargetProject") instanceof String project)
+                || project.isBlank()) return false;
+        var row = find("instances", id).orElse(Map.of());
+        if (!"待安装".equals(row.get("status")) || !project.equals(row.get("composeProject"))
+                || row.containsKey("connectionProfile") || row.containsKey("databaseIdentity")) return false;
+        try {
+            database.setAutoCommit(false);
+            try {
+                remove("instances", id);
+                task.put("pendingTargetRemoved", true);
+                task.put("targetUnchanged", true);
+                put("tasks", String.valueOf(task.get("id")), task);
+                database.commit();
+                return true;
+            } catch (SQLException | RuntimeException failure) {
+                database.rollback();
+                throw failure;
+            } finally {
+                database.setAutoCommit(true);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot discard pending migration target", failure);
         }
     }
 
@@ -157,6 +230,89 @@ public final class OperationsStore {
             }
         } catch (SQLException failure) {
             throw new IllegalStateException("Cannot persist uninstallation result", failure);
+        }
+    }
+
+    public synchronized void removeInstance(String id, String connectionReference, Map<String, Object> replacement) {
+        try {
+            database.setAutoCommit(false);
+            try {
+                if (replacement.isEmpty()) remove("instances", id);
+                else put("instances", id, replacement);
+                for (String collection : List.of("plans", "healthPlans"))
+                    for (var plan : list(collection))
+                        if (id.equals(plan.get("instanceId"))) remove(collection, String.valueOf(plan.get("id")));
+                if (!connectionReference.isBlank()) put("retiredConnections", connectionReference, Map.of());
+                database.commit();
+            } catch (SQLException | RuntimeException failure) {
+                database.rollback();
+                throw failure;
+            } finally {
+                database.setAutoCommit(true);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot remove instance and schedules", failure);
+        }
+    }
+
+    synchronized void appendPlatformLog(PlatformLogs.Level level, String source, String message,
+            String reference, Instant time, Instant cutoff, int capacity) throws SQLException {
+        database.setAutoCommit(false);
+        try (PreparedStatement insert = database.prepareStatement(
+                "INSERT INTO platform_logs (time, level, source, message, reference) VALUES (?, ?, ?, ?, ?)");
+                PreparedStatement trim = database.prepareStatement("""
+                        DELETE FROM platform_logs WHERE time < ?
+                            OR sequence <= (SELECT sequence FROM platform_logs WHERE time >= ?
+                                ORDER BY sequence DESC LIMIT 1 OFFSET ?)
+                        """)) {
+            insert.setLong(1, time.toEpochMilli());
+            insert.setString(2, level.name());
+            insert.setString(3, source);
+            insert.setString(4, message);
+            insert.setString(5, reference);
+            insert.executeUpdate();
+            trim.setLong(1, cutoff.toEpochMilli());
+            trim.setLong(2, cutoff.toEpochMilli());
+            trim.setInt(3, capacity);
+            trim.executeUpdate();
+            database.commit();
+        } catch (SQLException failure) {
+            database.rollback();
+            throw failure;
+        } finally {
+            database.setAutoCommit(true);
+        }
+    }
+
+    synchronized void prunePlatformLogs(Instant cutoff) throws SQLException {
+        try (PreparedStatement delete = database.prepareStatement("DELETE FROM platform_logs WHERE time < ?")) {
+            delete.setLong(1, cutoff.toEpochMilli());
+            delete.executeUpdate();
+        }
+    }
+
+    synchronized List<PlatformLogs.Entry> platformLogs(String level, String query, long before, Instant cutoff,
+            int limit) throws SQLException {
+        try (PreparedStatement select = database.prepareStatement("""
+                SELECT sequence, time, level, source, message, reference FROM platform_logs
+                WHERE sequence < ? AND time >= ? AND (? = '' OR level = ?)
+                    AND (? = '' OR instr(lower(message), lower(?)) > 0
+                        OR instr(lower(reference), lower(?)) > 0 OR instr(lower(source), lower(?)) > 0)
+                ORDER BY sequence DESC LIMIT ?
+                """)) {
+            select.setLong(1, before);
+            select.setLong(2, cutoff.toEpochMilli());
+            select.setString(3, level);
+            select.setString(4, level);
+            for (int index = 5; index <= 8; index++) select.setString(index, query);
+            select.setInt(9, limit);
+            try (ResultSet rows = select.executeQuery()) {
+                List<PlatformLogs.Entry> entries = new ArrayList<>();
+                while (rows.next()) entries.add(new PlatformLogs.Entry(rows.getLong(1),
+                        Instant.ofEpochMilli(rows.getLong(2)), rows.getString(3), rows.getString(4),
+                        rows.getString(5), rows.getString(6)));
+                return entries;
+            }
         }
     }
 
@@ -193,6 +349,20 @@ public final class OperationsStore {
             }
             candidate = DriverManager.getConnection("jdbc:sqlite:" + file.toUri().toASCIIString());
             prepareDatabase(candidate, directory.resolve("records"), initialized);
+            // An additive table allows old binaries to keep reading an existing data volume.
+            try (Statement statement = candidate.createStatement()) {
+                statement.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS platform_logs (
+                            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                            time INTEGER NOT NULL,
+                            level TEXT NOT NULL,
+                            source TEXT NOT NULL,
+                            message TEXT NOT NULL,
+                            reference TEXT NOT NULL
+                        ) STRICT
+                        """);
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS platform_logs_time ON platform_logs(time)");
+            }
             if (!initialized)
                 OperationsFiles.writePrivate(marker, STORAGE_MARKER.getBytes(StandardCharsets.UTF_8));
             return candidate;

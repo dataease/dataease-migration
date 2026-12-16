@@ -1,6 +1,7 @@
 package com.dataease.migration.service;
 
 import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -75,12 +76,56 @@ public class PluginMigrationService {
     }
 
     public void validateBundledPlugins(String targetInstallPath) {
+        bundledPlugins(targetInstallPath);
+    }
+
+    private List<PluginDefinition> bundledPlugins(String targetInstallPath) {
         try {
-            loadPlugins(BASE_PLUGIN_IDS, basePluginJars(), targetInstallPath);
-            loadPlugins(SYNC_PLUGIN_IDS, syncPluginJars(), targetInstallPath);
+            var bundled = new ArrayList<>(loadPlugins(BASE_PLUGIN_IDS, basePluginJars(), targetInstallPath));
+            bundled.addAll(loadPlugins(SYNC_PLUGIN_IDS, syncPluginJars(), targetInstallPath));
+            return bundled;
         } catch (IOException | RuntimeException unavailable) {
-            throw new IllegalArgumentException("迁移所需的内置V3插件缺失或无效，请检查发行包及插件目录配置", unavailable);
+            String reason = "运维中心随包发布的 V3 迁移插件缺失、不可读或无效。";
+            String advice = "请使用完整发行包。JAR 方式请检查 plugins 目录或 MIGRATION_PLUGINS_DIRECTORY 配置。";
+            var diagnostic = new OperationDiagnostic("核对迁移插件", reason, advice, "");
+            throw new IllegalArgumentException(reason + advice, diagnostic.asFailure(unavailable));
         }
+    }
+
+    // Only bundled replacements are copied. Never leave a V2 registration pointing to
+    // a missing JAR, or automatically run an unapproved JAR from the media library.
+    public void validateSourcePlugins(Connection source, String targetInstallPath) throws SQLException {
+        var replacements = bundledPlugins(targetInstallPath);
+        var matched = new java.util.HashSet<String>();
+        List<String> missing = new ArrayList<>();
+        try (var query = source.prepareStatement("SELECT name, module_name, version FROM xpack_plugin ORDER BY id")) {
+            query.setQueryTimeout(10);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String name = rows.getString(1), module = rows.getString(2);
+                    var matches = replacements.stream().filter(p ->
+                            p.moduleName().equals(module) || p.name().equals(name)).toList();
+                    String label = pluginLabel(name, rows.getString(3));
+                    if (matches.isEmpty()) {
+                        missing.add(label);
+                    } else if (matches.size() != 1 || !matched.add(matches.get(0).moduleName())) {
+                        throw new IllegalArgumentException("V2 插件“" + label + "”的名称或模块与其他登记冲突。请先在 V2 核对重复插件。");
+                    }
+                }
+            }
+        }
+        if (!missing.isEmpty()) {
+            String names = String.join("、", missing.stream().limit(3).toList());
+            throw new IllegalArgumentException("V2 有 " + missing.size() + " 个插件没有随迁移工具提供的 V3 替代包：" + names
+                    + "。不会复制 V2 插件到 V3。请先在 V2 核对业务依赖。仍在使用时请保留原环境并联系插件提供方；"
+                    + "确认已不再使用时，可备份后在 V2 卸载对应插件再迁移。");
+        }
+    }
+
+    public static String pluginLabel(String name, String version) {
+        name = name == null ? "" : name.strip();
+        if (!name.matches("[\\p{L}\\p{M}\\p{N} ._+()（）-]{1,80}")) name = "未命名插件";
+        return version != null && version.matches("[vV]?\\d[0-9A-Za-z.+_-]{0,31}") ? name + " " + version : name;
     }
 
     public void updatePlugins(DatabaseInfo target, String targetInstallPath, MigrationJob job) throws Exception {

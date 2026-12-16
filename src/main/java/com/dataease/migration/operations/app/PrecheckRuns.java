@@ -1,9 +1,9 @@
 package com.dataease.migration.operations.app;
 
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.core.OperationsApiException;
+import com.dataease.migration.operations.core.PlatformLogs;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -15,9 +15,9 @@ import java.util.concurrent.*;
 
 @Component
 public final class PrecheckRuns {
-    private static final Logger LOG = LoggerFactory.getLogger(PrecheckRuns.class);
     private static final Duration RETENTION = Duration.ofMinutes(10);
     private final OperationsService operations;
+    private final PlatformLogs logs;
     private final Map<String, Run> runs = new ConcurrentHashMap<>();
     private final ExecutorService worker = new ThreadPoolExecutor(
             2, 2, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
@@ -27,8 +27,9 @@ public final class PrecheckRuns {
                 return thread;
             });
 
-    public PrecheckRuns(OperationsService operations) {
+    public PrecheckRuns(OperationsService operations, PlatformLogs logs) {
         this.operations = operations;
+        this.logs = logs;
     }
 
     public synchronized Map<String, Object> start(String owner, Map<String, Object> command) {
@@ -63,10 +64,15 @@ public final class PrecheckRuns {
                     : operations.precheck(command, run::event);
             run.finish(submit ? "submission" : "precheck", result);
         } catch (OperationsApiException failure) {
-            run.fail(failure.getMessage());
+            if (failure.diagnostic() != null)
+                logs.publish(PlatformLogs.Level.WARN, "预检查", failure.diagnostic().retainedMessage(), run.id);
+            run.fail(failure.getMessage(), failure.diagnostic());
         } catch (Exception failure) {
-            LOG.warn("Precheck failed ({})", failure.getClass().getSimpleName());
-            run.fail("预检查未完成，请核对配置后重新检查。");
+            var diagnostic = OperationDiagnostic.find(failure);
+            if (diagnostic == null) diagnostic = new OperationDiagnostic(run.failedStep(),
+                    "服务端未能完成检查。", "请在运维中心服务日志中按诊断编号查找对应记录。", "");
+            logs.publish(PlatformLogs.Level.ERROR, "预检查", diagnostic.retainedMessage(), run.id);
+            run.fail(diagnostic.summary(), diagnostic);
         }
     }
 
@@ -92,6 +98,7 @@ public final class PrecheckRuns {
         private String state = "queued", current = "", error = "";
         private String resultKey;
         private Map<String, Object> result;
+        private OperationDiagnostic diagnostic;
         private Instant expires;
 
         private Run(String owner) {
@@ -120,10 +127,15 @@ public final class PrecheckRuns {
             expires = Instant.now().plus(RETENTION);
         }
 
-        private synchronized void fail(String message) {
+        private synchronized String failedStep() {
+            return current.isBlank() ? "处理预检查" : current;
+        }
+
+        private synchronized void fail(String message, OperationDiagnostic diagnostic) {
             state = "failed";
             current = "";
             error = message;
+            this.diagnostic = diagnostic;
             expires = Instant.now().plus(RETENTION);
         }
 
@@ -139,6 +151,7 @@ public final class PrecheckRuns {
             snapshot.put("checks", List.copyOf(checks));
             if (result != null) snapshot.put(resultKey, result);
             if (!error.isBlank()) snapshot.put("error", error);
+            if (diagnostic != null) snapshot.put("diagnostic", diagnostic.view(id));
             return snapshot;
         }
     }

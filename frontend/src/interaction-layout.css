@@ -440,6 +440,28 @@ body {
   min-width: 0;
   padding-block: 6px;
 }
+.field .editable-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.field .editable-select input {
+  flex: 1;
+  height: 36px;
+  min-width: 0;
+  margin: 0;
+  font: inherit;
+  cursor: text;
+}
+.field .editable-select .button {
+  height: 36px;
+  flex: none;
+  white-space: nowrap;
+}
+.field .editable-select .button[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
 .wf-modal .field > .custom-select > span,
 .ap-dialog .field > .custom-select > span {
   overflow: visible;
@@ -576,6 +598,32 @@ body {
 .ap-dialog-body > .notice:first-child,
 .pk-upload-body > .notice:first-child {
   margin-top: 0;
+}
+.operation-error {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.operation-error-reason {
+  display: block;
+}
+.operation-error-details {
+  color: #384657;
+  margin: 8px 0 0;
+  font-size: var(--text-support-size);
+}
+.operation-error-details > summary {
+  width: fit-content;
+  color: #2557bf;
+  cursor: pointer;
+}
+.operation-error-details .detail-list {
+  margin: 8px 0 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 12px;
+}
+.operation-error-log-link {
+  min-height: 28px;
+  margin-top: 6px;
 }
 .ap-dialog-body .plugin-upload,
 .pk-upload-body .pk-upload-zone {

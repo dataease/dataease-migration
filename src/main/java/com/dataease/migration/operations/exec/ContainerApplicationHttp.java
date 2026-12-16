@@ -12,7 +12,9 @@ import java.util.jar.*;
 
 /** An ephemeral, private HTTP channel over the saved local/SSH Docker management connection. */
 final class ContainerApplicationHttp implements AutoCloseable {
-    record Response(int status, byte[] body) {}
+    record Response(int status, byte[] body, String probeFailure) {
+        Response(int status, byte[] body) { this(status, body, ""); }
+    }
 
     private final HostCommands host;
     private final Map<String, Object> instance;
@@ -87,6 +89,13 @@ final class ContainerApplicationHttp implements AutoCloseable {
         return request(path, token, upload, filename, null, null);
     }
 
+    int port() { return port; }
+    String containerId() { return container; }
+
+    Response probeGuard() throws Exception {
+        return request(ApplicationIsolationGuard.ENDPOINT, "", null, null, null, null, true);
+    }
+
     Response control(String body) throws Exception {
         return request(ApplicationIsolationGuard.ENDPOINT, "", null, null, body, null);
     }
@@ -101,7 +110,13 @@ final class ContainerApplicationHttp implements AutoCloseable {
 
     private Response request(String path, String token, Path upload, String filename, String body, String jsonPost)
             throws Exception {
+        return request(path, token, upload, filename, body, jsonPost, false);
+    }
+
+    private Response request(String path, String token, Path upload, String filename, String body, String jsonPost, boolean probe)
+            throws Exception {
         Properties properties = new Properties();
+        if (probe) properties.setProperty("probe", "true");
         properties.setProperty("port", String.valueOf(port));
         properties.setProperty("path", path);
         properties.setProperty("token", token);
@@ -167,18 +182,28 @@ final class ContainerApplicationHttp implements AutoCloseable {
                                     + quote(remote + "/request.sealed")
                                     + " "
                                     + quote(oneTimeKey));
-            String[] lines = result.split("\\r?\\n", 2);
-            if (lines.length < 1 || !lines[0].matches("[1-5][0-9]{2}"))
-                throw new SocketException("容器内应用接口连接未确认，请检查应用启动状态和接口路径");
-            try {
-                return new Response(
-                        Integer.parseInt(lines[0]),
-                        lines.length > 1 ? Base64.getDecoder().decode(lines[1]) : new byte[0]);
-            } catch (IllegalArgumentException invalid) {
-                throw new SocketException("容器内应用接口响应不完整");
-            }
+            return parseResponse(result, probe);
         } finally {
             Files.deleteIfExists(request);
+        }
+    }
+
+    static Response parseResponse(String output, boolean probe) throws SocketException {
+        // JAVA_TOOL_OPTIONS may enable startup output. Only accept a single framed response.
+        String prefix = ContainerHttpBridge.RESPONSE_PREFIX;
+        var frames = output.lines().filter(line -> line.startsWith(prefix)).limit(2).toList();
+        String[] fields = frames.size() == 1 ? frames.get(0).substring(prefix.length()).split(":", 2) : new String[0];
+        if (fields.length != 2 || !fields[0].matches("[1-5][0-9]{2}")) {
+            if (!probe) throw new SocketException("容器内应用接口连接未确认，请检查应用启动状态和接口路径");
+            String reason = fields.length == 2 && fields[0].equals("0") && fields[1].matches("[A-Z_]{1,32}")
+                    ? fields[1] : "BRIDGE_ERROR";
+            return new Response(0, new byte[0], reason);
+        }
+        try {
+            return new Response(Integer.parseInt(fields[0]), Base64.getDecoder().decode(fields[1]));
+        } catch (IllegalArgumentException invalid) {
+            if (probe) return new Response(0, new byte[0], "INCOMPLETE_RESPONSE");
+            throw new SocketException("容器内应用接口响应不完整");
         }
     }
 

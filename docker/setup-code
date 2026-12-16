@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+cd "${OPERATIONS_DATA_DIRECTORY:?}"
+if [ -f administrator.json ]; then
+    echo '管理员已初始化，请直接登录。' >&2
+    exit 1
+fi
+if [ ! -s setup-code ]; then
+    echo '初始化码尚未生成，请在运维中心启动完成后重试。' >&2
+    exit 1
+fi
+cat setup-code

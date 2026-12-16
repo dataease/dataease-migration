@@ -3,8 +3,14 @@ package com.dataease.migration.operations.exec;
 import static com.dataease.migration.operations.exec.HostCommands.*;
 
 import com.dataease.migration.operations.core.OperationsFiles;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.media.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
@@ -19,6 +25,8 @@ import java.util.function.Consumer;
 final class OfflineComposeInstaller {
     private static final String PREPARE_IMAGES = "准备并核验离线镜像";
     private static final String WRITE_CONFIG = "写入部署配置和资源";
+    private static final String BASE64_OPTION = "-XX:-UseBASE64Intrinsics";
+    private static final String VENDOR_TOOL_OPTIONS = "${JAVA_TOOL_OPTIONS:-} " + BASE64_OPTION;
 
     static List<String> stageTitles(boolean upgrade) {
         return List.of(PREPARE_IMAGES, WRITE_CONFIG, verifyEnvironmentStage(upgrade));
@@ -86,7 +94,7 @@ final class OfflineComposeInstaller {
     private Map<String, Object> deploymentInputs(Map<String, Object> pkg) throws Exception {
         Path root = Path.of(text(pkg, "contentRoot", ""));
         var result = new TreeMap<String, Object>();
-        var yaml = new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(new org.yaml.snakeyaml.LoaderOptions()));
+        var yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
         for (String file : VENDOR_COMPOSE_FILES) {
             Object data = yaml.load(Files.readString(MediaService.safeChild(root, "dataease/" + file)));
             var structure = json.convertValue(data, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
@@ -169,6 +177,20 @@ final class OfflineComposeInstaller {
                 importPhase, rollback);
     }
 
+    void checkDirectory(Map<String, Object> config, Map<String, String> credentials, String target,
+            boolean claim) throws Exception {
+        String result = host.capture(config, credentials, "umask 077; d=" + quote(target)
+                + "; if [ -L \"$d\" ]; then echo occupied; elif [ -e \"$d\" ] && "
+                + "{ [ ! -d \"$d\" ] || ! entries=$(ls -A -- \"$d\") || [ -n \"$entries\" ]; }; then echo occupied; "
+                + (claim ? "elif ! mkdir -p -- \"$d\" || [ -L \"$d\" ] || ! mkdir -- \"$d/.ops-install-claim\"; then echo denied; " : "")
+                + "else echo ready; fi");
+        if (!"ready".equals(result.strip()))
+            throw OperationDiagnostic.failure("核对安装目录", "独立安装目录",
+                    "occupied".equals(result.strip()) ? "目标安装目录非空、不可读取或为符号链接，未覆盖已有文件。"
+                            : "无法独占目标安装目录，目录已被占用或当前连接无写入权限。",
+                    "请核对目标服务器的安装目录和权限，选择独立空目录后重新预检查。");
+    }
+
     @SuppressWarnings("unchecked")
     void install(
             Map<String, Object> pkg,
@@ -202,6 +224,7 @@ final class OfflineComposeInstaller {
         } else if (!"已停止"
                 .equals(compose.inspect(config, new LinkedHashMap<>(credentials)).get("status")))
             throw new IllegalArgumentException("升级前须确认应用停止");
+        if (!upgrade) checkDirectory(config, credentials, target, false);
         String remote = "/tmp/deops-offline-" + UUID.randomUUID();
         host.run(config, credentials, "umask 077; mkdir " + quote(remote), line -> {});
         try {
@@ -280,27 +303,11 @@ final class OfflineComposeInstaller {
                 upload(
                         config,
                         credentials,
-                        json.writeValueAsBytes(ComposeManager.literalConfig(cfg)),
+                        communityCompose(content, cfg, text(config, "applicationService", "")),
                         target + "/" + config.get("composeFile"));
             } else {
-                // A second mkdir claims the empty directory; concurrent/partially installed targets
-                // fail closed.
-                host.run(
-                        config,
-                        credentials,
-                        "test ! -L "
-                                + quote(target)
-                                + " && { test ! -e "
-                                + quote(target)
-                                + " || { test -d "
-                                + quote(target)
-                                + " && test -z \"$(ls -A "
-                                + quote(target)
-                                + ")\"; }; } && umask 077 && mkdir -p "
-                                + quote(target)
-                                + " && mkdir "
-                                + quote(target + "/.ops-install-claim"),
-                        line -> {});
+                checkDirectory(config, credentials, target, true);
+                progress.directoryClaimed();
                 String parent = Path.of(target).getParent().toString();
                 String canonicalParent =
                         host.capture(config, credentials, "cd " + quote(parent) + " && pwd -P");
@@ -366,6 +373,23 @@ final class OfflineComposeInstaller {
                 /* Task records retain uncertain outcomes. */
             }
         }
+    }
+
+    // Community deployments generate their own Compose file. Keep interpolation for the known
+    // vendor option only, after escaping ordinary values such as database passwords.
+    private byte[] communityCompose(Path content, Map<String, Object> deployment, String service) throws Exception {
+        ObjectNode rendered = json.valueToTree(ComposeManager.literalConfig(deployment));
+        var yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        Object source = yaml.load(Files.readString(MediaService.safeChild(content, "dataease/docker-compose.yml")));
+        String options = json.valueToTree(source).at("/services/dataease/environment/JAVA_TOOL_OPTIONS").asText("").strip();
+        if (VENDOR_TOOL_OPTIONS.equals(options) || BASE64_OPTION.equals(options)) {
+            var env = rendered.path("services").path(service).withObjectProperty("environment");
+            String current = env.path("JAVA_TOOL_OPTIONS").asText("").strip();
+            if (current.isEmpty()) env.put("JAVA_TOOL_OPTIONS", options);
+            else if (!Arrays.asList(current.split("\\s+")).contains(BASE64_OPTION))
+                env.put("JAVA_TOOL_OPTIONS", current + " " + BASE64_OPTION);
+        }
+        return json.writeValueAsBytes(rendered);
     }
 
     private void createDeployment(
@@ -501,8 +525,7 @@ final class OfflineComposeInstaller {
         upload(
                 config,
                 c,
-                json.writeValueAsBytes(
-                        ComposeManager.literalConfig(deployment)),
+                communityCompose(content, deployment, "dataease"),
                 target + "/docker-compose.yml");
         upload(
                 config,
@@ -541,7 +564,8 @@ final class OfflineComposeInstaller {
         updateVendorDectl(config, credentials, target);
         uploadText(config, credentials, target, ".ops-runtime/compose-project", text(config, "composeProject", "") + "\n");
         host.run(config, credentials, "chmod 700 " + quote(launcher)
-                + (sameHost ? "" : " && ln -s -- " + quote(launcher) + " /usr/local/bin/dectl"), line -> {});
+                + (sameHost ? "" : HostCommands.managedLocal(config)
+                        ? " && " + HostCommands.localDectl(target, "link") : " && ln -s -- " + quote(launcher) + " /usr/local/bin/dectl"), line -> {});
     }
 
     private void updateVendorDectl(Map<String, Object> config, Map<String, String> credentials, String target) throws Exception {
@@ -899,7 +923,8 @@ final class OfflineComposeInstaller {
             } catch (java.sql.SQLException unavailable) {
                 if (System.nanoTime() >= until)
                     throw new IllegalStateException(ComposeManager.isVendorEnterprise(i)
-                            ? "内置 MySQL 未就绪或 SSH 转发未连通，请核对容器状态与 SSH 转发权限。"
+                            ? "local".equals(i.get("connection")) ? "本机内置 MySQL 未就绪，请核对容器状态和容器网络。"
+                            : "内置 MySQL 未就绪或 SSH 转发未连通，请核对容器状态与 SSH 转发权限。"
                             : "新MySQL未在限定时间内就绪，应用保持停止");
                 Thread.sleep(1000);
             }

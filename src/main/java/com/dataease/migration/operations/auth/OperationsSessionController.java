@@ -29,17 +29,14 @@ public final class OperationsSessionController {
 
     @GetMapping
     public Map<String, Object> current(HttpServletRequest request) {
-        return auth.session(request)
-                .map(this::details)
-                .orElseGet(
-                        () ->
-                                Map.of(
-                                        "authenticated",
-                                        false,
-                                        "setupRequired",
-                                        auth.setupRequired(),
-                                        "username",
-                                        "admin"));
+        var session = auth.session(request);
+        if (session.isPresent()) return details(session.get());
+        boolean setup = auth.setupRequired();
+        return Map.of(
+                "authenticated", false,
+                "setupRequired", setup,
+                "setupCodeRequired", setup && auth.requiresSetupCode(request),
+                "username", "admin");
     }
 
     @PostMapping(value = "/setup", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -47,7 +44,8 @@ public final class OperationsSessionController {
             @RequestBody Map<String, String> body,
             HttpServletRequest request,
             HttpServletResponse response) {
-        OperationsAuthService.Session session = auth.setup(body.get("password"), request);
+        OperationsAuthService.Session session =
+                auth.setup(body.get("password"), body.get("setupCode"), request);
         writeCookie(response, request, session.token(), Duration.ofHours(8));
         return details(session);
     }
@@ -79,7 +77,7 @@ public final class OperationsSessionController {
         if (!body.containsKey("currentPassword") || !body.containsKey("newPassword"))
             throw OperationsApiException.badRequest("请填写当前密码和新密码");
         OperationsAuthService.Session session =
-                auth.changePassword(body.get("currentPassword"), body.get("newPassword"));
+                auth.changePassword(body.get("currentPassword"), body.get("newPassword"), request);
         writeCookie(response, request, session.token(), Duration.ofHours(8));
         return details(session);
     }

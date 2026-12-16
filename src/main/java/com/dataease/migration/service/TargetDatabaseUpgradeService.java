@@ -1,6 +1,7 @@
 package com.dataease.migration.service;
 
 import com.dataease.migration.model.DatabaseInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.support.EncodedResource;
@@ -68,10 +69,37 @@ public class TargetDatabaseUpgradeService {
             optional.appendTail(supported);
             ScriptUtils.executeSqlScript(connection,
                     new EncodedResource(new ByteArrayResource(supported.toString().getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8));
+            int repaired = repairMissingChartOptions(connection, tables);
+            if (repaired > 0) job.log("已补齐 " + repaired + " 条图表或发布快照缺失的高级配置。");
             insertCrossDatasetSetting(connection, job);
             if (!enterprise) recordCommunityCoreUpgrade(connection);
         }
         job.log("目标端数据库升级 SQL 执行完成。");
+    }
+
+    // Some V2 chart APIs persisted the JSON literal null when the editor omitted
+    // advanced options. V3 reads functionCfg from both working and published charts.
+    private static final String DEFAULT_CHART_OPTIONS = """
+            {"functionCfg":{"sliderShow":false,"sliderRange":[0,10],"sliderBg":"#FFFFFF",
+            "sliderFillBg":"#BCD6F1","sliderTextColor":"#999999","emptyDataStrategy":"breakLine",
+            "emptyDataCustomValue":"","emptyDataFieldCtrl":[]},"assistLineCfg":{"enable":false,"assistLine":[]},
+            "threshold":{"enable":false,"gaugeThreshold":"","liquidThreshold":"","labelThreshold":[],
+            "tableThreshold":[],"textLabelThreshold":[],"lineLabelThreshold":[]},
+            "scrollCfg":{"open":false,"row":1,"interval":2000,"step":50},"areaMapping":{},
+            "useGlobalAreaMapping":false,"bubbleCfg":{"enable":false,"speed":1,"rings":1,"type":"wave"}}
+            """.strip();
+
+    static int repairMissingChartOptions(Connection connection, Set<String> tables) throws SQLException {
+        int repaired = 0;
+        for (String table : List.of("core_chart_view", "snapshot_core_chart_view")) {
+            if (!tables.contains(table)) continue;
+            try (var update = connection.prepareStatement("UPDATE " + table
+                    + " SET senior=? WHERE senior IS NULL OR TRIM(senior) IN ('', 'null')")) {
+                update.setString(1, DEFAULT_CHART_OPTIONS);
+                repaired += update.executeUpdate();
+            }
+        }
+        return repaired;
     }
 
     private static void recordCommunityCoreUpgrade(Connection connection) throws SQLException {
@@ -90,15 +118,29 @@ public class TargetDatabaseUpgradeService {
     }
 
     public void validateSourceAndTarget(DatabaseInfo source, DatabaseInfo target) throws SQLException {
-        try (Connection a = DriverManager.getConnection(source.jdbcUrl(), source.username(), source.password());
-                Connection b = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password())) {
+        try (Connection a = connectForCheck(source, "V2 源端");
+                Connection b = connectForCheck(target, "V3 目标端")) {
             Set<String> sourceTables = tables(a);
             validateCore(sourceTables);
             Set<String> targetTables = tables(b);
             boolean targetEnterprise = !Collections.disjoint(targetTables, Set.of("per_org", "per_user", "per_role"));
             if (targetEnterprise) hasPermissions(targetTables, V3_PERMISSION_TABLES);
             if (hasPermissions(sourceTables) != targetEnterprise)
-                throw new SQLException("源目标的社区版/企业版权限能力不同，首版不自动转换版本类型，请准备相同类型的V3目标");
+                throw new OperationDiagnostic("核对版本类型",
+                        targetEnterprise ? "V2 源库未检测到企业版权限表，V3 目标库为企业版。"
+                                : "V2 源库为企业版，V3 目标库未检测到企业版权限表。",
+                        "核对两端元数据库，选择与 V2 相同版本类型的 V3 目标。", "").asSqlFailure(null);
+        }
+    }
+
+    private static Connection connectForCheck(DatabaseInfo database, String side) throws SQLException {
+        try {
+            return DriverManager.getConnection(database.jdbcUrl(), database.username(), database.password());
+        } catch (SQLException failure) {
+            var detail = OperationDiagnostic.find(failure);
+            if (detail == null) throw failure;
+            throw new OperationDiagnostic(side + " MySQL 连接", detail.reason(), detail.advice(), detail.code())
+                    .asSqlFailure(failure);
         }
     }
 
@@ -114,7 +156,9 @@ public class TargetDatabaseUpgradeService {
     private static void validateCore(Set<String> names) throws SQLException {
         Set<String> missing = new TreeSet<>(CORE_TABLES);
         missing.removeAll(names);
-        if (!missing.isEmpty()) throw new SQLException("V2核心元数据表不完整，缺少：" + String.join("、", missing));
+        if (!missing.isEmpty()) throw new OperationDiagnostic("核对 V2 核心元数据表",
+                "缺少 " + String.join("、", missing) + "。",
+                "确认所选数据库是 V2 元数据库，并核对表的读取权限和备份完整性。", "").asSqlFailure(null);
     }
 
     private static boolean hasPermissions(Set<String> names) throws SQLException {
@@ -126,7 +170,8 @@ public class TargetDatabaseUpgradeService {
         if (present > 0 && present < required.size()) {
             Set<String> missing = new TreeSet<>(required);
             missing.removeAll(names);
-            throw new SQLException("企业版权限表不完整，缺少：" + String.join("、", missing));
+            throw new OperationDiagnostic("核对" + (required == V3_PERMISSION_TABLES ? " V3 " : " V2 ") + "企业版权限表",
+                    "缺少 " + String.join("、", missing) + "。", "检查该端企业版初始化记录及权限表的可见性。", "").asSqlFailure(null);
         }
         return present != 0;
     }

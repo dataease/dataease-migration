@@ -1,4 +1,4 @@
-export const INSTANCE_ENVIRONMENTS = ["生产", "预发布", "测试"];
+export const INSTANCE_ENVIRONMENTS = ["生产", "预发布", "测试", "开发"];
 
 export function instanceEnvironment(instance) {
   if (INSTANCE_ENVIRONMENTS.includes(instance?.environment))
