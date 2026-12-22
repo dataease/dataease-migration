@@ -130,7 +130,7 @@ export function CleanupDialog({ onClose, onDone, onRefresh }) {
       setConfirm(false); setError(failure); setChosen([]); setData(null); onRefresh();
     } finally { setBusy(false); }
   };
-  return <Modal title={confirm ? "确认清理软件包" : "清理空间"} className="cleanup-dialog"
+  return <Modal title={confirm ? "确认清理软件包" : "清理空间"} helpTopic="packages" className="cleanup-dialog"
     onClose={onClose} busy={busy} busyLabel="正在清理" actions={<>
       <Button disabled={busy} onClick={confirm ? () => setConfirm(false) : onClose}>{confirm ? "返回" : "取消"}</Button>
       {error ? <Button primary onClick={() => { setError(null); setAttempt(v => v + 1); }}>重新读取</Button> :

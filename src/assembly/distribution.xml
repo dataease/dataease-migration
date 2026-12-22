@@ -10,6 +10,14 @@
     <includeBaseDirectory>true</includeBaseDirectory>
     <fileSets>
         <fileSet>
+            <directory>${project.basedir}/docs</directory>
+            <includes>
+                <include>*.md</include>
+                <include>images/*.png</include>
+            </includes>
+            <outputDirectory>docs</outputDirectory>
+        </fileSet>
+        <fileSet>
             <directory>${project.build.directory}</directory>
             <includes>
                 <include>${project.build.finalName}.jar</include>

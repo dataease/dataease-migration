@@ -37,6 +37,10 @@ const names = {
   check: "健康检查",
   plugin: "安装插件",
 };
+export const workflowHelp = {
+  install: "install-dataease", upgrade: "upgrade", migrate: "migration",
+  backup: "backups", restore: "restore", check: "health", plugin: "plugins",
+};
 const builtinAdapter = "dataease-compose-v1";
 const isV2 = (version) => /^v?2\./i.test(version || "");
 const isV3Target = (version) => version === "dev-v3" || /^v?3\.\d+\.\d+$/i.test(version || "");
@@ -938,6 +942,7 @@ export default function Workflow({
     <>
       <WizardFrame
         title={names[kind]}
+        helpTopic={workflowHelp[kind]}
         identity={
           kind === "restore"
             ? `备份：${backup?.name} · ${backup?.version}`
