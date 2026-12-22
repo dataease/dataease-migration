@@ -14,7 +14,6 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
-import java.security.PublicKey;
 import java.sql.*;
 import java.util.*;
 import java.util.function.Consumer;
@@ -361,15 +360,11 @@ public class ExecutionService {
         if (stopped) {
             add.accept(check("entry", "DataEase公共接口", false, "应用已停止，未请求登录接口。"));
         } else {
-            try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
-                var response = transport.request("/de2api/dekey", "", null, null);
-                int code = response.status();
-                boolean valid = code == 200 && validPublicKey(response.body());
-                add.accept(
-                        check("entry", "DataEase公共接口", valid,
-                                code != 200 ? "DataEase 登录公钥接口返回 HTTP " + code + "，请检查应用状态和访问路径。"
-                                        : valid ? "登录公钥接口返回 HTTP 200，已验证 RSA 公钥格式。"
-                                        : "登录公钥接口返回 HTTP 200，但公钥格式无效。请检查应用版本和 /dekey 接口响应。"));
+            try (var transport = new ContainerApplicationHttp(host, compose, deployment.instance(), c)) {
+                var login = DataEaseLogin.prepare(transport, json, "/de2api");
+                add.accept(check("entry", "DataEase公共接口", true, login.keyCheckSummary()));
+            } catch (OperationsApiException invalid) {
+                add.accept(check("entry", "DataEase公共接口", false, invalid.getMessage()));
             } catch (Exception unavailable) {
                 add.accept(check("entry", "DataEase公共接口", false, "容器内应用入口不可用，请核对启动、端口与部署上下文"));
             }
@@ -402,9 +397,10 @@ public class ExecutionService {
             if (response.status() != 200)
                 return check("business-port", title, false, "端口 " + port + " 的登录接口返回 HTTP "
                         + response.status() + "，请检查 /de2api/dekey 路由和应用状态。");
-            boolean valid = validPublicKey(response.body());
-            return check("business-port", title, valid, valid ? "宿主机端口 " + port + " 登录接口正常。"
-                    : "端口 " + port + " 返回内容不是有效登录公钥，请核对端口映射和网关路由。");
+            DataEaseLogin.parseKey(json, response.body());
+            return check("business-port", title, true, "宿主机端口 " + port + " 可读取 DataEase 登录公钥。");
+        } catch (OperationsApiException invalid) {
+            return check("business-port", title, false, "端口 " + port + " 返回的登录公钥无效，请核对端口映射和网关路由。");
         } catch (Exception unavailable) {
             String problem = unavailable instanceof java.net.SocketTimeoutException ? "响应超时" : "无法连接";
             return check("business-port", title, false, "宿主机端口 " + port + " " + problem
@@ -1080,7 +1076,7 @@ public class ExecutionService {
             throws Exception {
         if (!DataEaseVersionValidator.isSupportedV2Source(text(source, "version", "")))
             throw new IllegalArgumentException("无法确认源版本符合迁移要求。请选择 v2.10.26 及以上的 V2 实例。");
-        if (!text(target, "version", "").matches("v?3\\.\\d+\\.\\d+"))
+        if (!DataEaseVersionValidator.isV3Target(text(target, "version", "")))
             throw new IllegalArgumentException("目标必须为已安装的精确V3版本");
         if (!text(source, "dbType", "").equals("MySQL")
                 || !text(target, "dbType", "").equals("MySQL"))
@@ -1816,7 +1812,7 @@ public class ExecutionService {
     // Never infer ownership of another installation's CLI from the IP address alone.
     public static boolean migrationDectlPair(Map<String, Object> source, Map<String, Object> target) {
         return ComposeManager.isVendorEnterprise(target)
-                && text(target, "version", "").matches("v?3[.][0-9]+[.][0-9]+")
+                && DataEaseVersionValidator.isV3Target(text(target, "version", ""))
                 && text(source, "version", "").matches("v?2[.][0-9]+[.][0-9]+")
                 && !text(source, "hostIdentity", "").isBlank()
                 && source.get("hostIdentity").equals(target.get("hostIdentity"))
@@ -2115,34 +2111,18 @@ public class ExecutionService {
         };
     }
 
-    private boolean validPublicKey(byte[] response) {
-        try {
-            parseLoginKey(json, response);
-            return true;
-        } catch (java.security.GeneralSecurityException | IllegalArgumentException invalid) {
-            return false;
-        }
-    }
-
-    private static String publicKeyEnvelope(ObjectMapper json, byte[] response) {
-        if (response.length > 8192) return "";
-        String value = new String(response, java.nio.charset.StandardCharsets.UTF_8).trim();
-        try {
-            var body = json.readTree(response);
-            if (body == null) return "";
-            if (body.isTextual()) value = body.asText();
-            else if (body.isObject() && Set.of(0, 200).contains(body.path("code").asInt(-1))
-                    && body.path("data").isTextual()) value = body.path("data").asText();
-            else return "";
-        } catch (com.fasterxml.jackson.core.JacksonException plainKey) {
-            // The native String endpoint may omit a JSON envelope.
-        } catch (java.io.IOException unavailable) { return ""; }
-        return value;
-    }
-
     public void initializeAdmin(Map<String, Object> i, Map<String, String> c, String password)
             throws Exception {
         compose.verifyGuard(i, c);
+        try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
+            var login = DataEaseLogin.prepare(transport, json, "/de2api");
+            initializeAdminAccount(i, c, password);
+            login.verifiedSession(password, ComposeManager.isManagedEnterprise(i));
+        }
+    }
+
+    private void initializeAdminAccount(Map<String, Object> i, Map<String, String> c, String password)
+            throws Exception {
         try (Connection connection = database.connect(i, c)) {
             if (ComposeManager.managedExternal(i) && !databaseIdentity(connection).equals(i.get("databaseIdentity")))
                 throw new IllegalStateException("外部 MySQL 身份变化，未设置管理员密码。");
@@ -2169,18 +2149,6 @@ public class ExecutionService {
         } catch (SQLException unavailable) {
             throw new IllegalStateException("DataEase admin 账号初始化失败，请核对元数据库。", unavailable);
         }
-        try {
-            verifyAdminLogin(i, c, password);
-        } catch (Exception unavailable) {
-            throw new IllegalStateException("无法用初始密码登录 DataEase，请检查 admin 账号和登录服务。", unavailable);
-        }
-    }
-
-    public void verifyAdminLogin(Map<String, Object> i, Map<String, String> c, String password) throws Exception {
-        try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
-            verifiedAdminSession(transport, password, loginKey(transport, json, "/de2api"),
-                    ComposeManager.isManagedEnterprise(i));
-        }
     }
 
     public String verifySavedAdminLogin(Map<String, Object> expected, Map<String, String> credentials,
@@ -2198,11 +2166,11 @@ public class ExecutionService {
                 reference = candidates.size() == 1 ? candidates.keySet().iterator().next() : "";
             }
         }
-        if (reference.isBlank()) throw new IllegalArgumentException("已保存的密码与当前账号无法匹配。");
+        if (reference.isBlank()) throw OperationsApiException.conflict("已保存的密码与当前 admin 账号不匹配。请使用现有密码或重置密码。");
         try (var transport = new ContainerApplicationHttp(host, actual, secrets,
                 deployment.applicationContainer(), deployment.composeConfig())) {
-            verifiedAdminSession(transport, candidates.get(reference), loginKey(transport, json, "/de2api"),
-                    ComposeManager.isManagedEnterprise(actual));
+            DataEaseLogin.prepare(transport, json, "/de2api")
+                    .verifiedSession(candidates.get(reference), ComposeManager.isManagedEnterprise(actual));
         }
         return reference;
     }
@@ -2221,22 +2189,24 @@ public class ExecutionService {
             verifyAdminDatabase(expected, actual, secrets, connection);
             var previous = localAdmin(connection);
             String reference = matchingAdminReference(candidates, previous.digest());
-            PublicKey loginKey = loginKey(transport, json, "/de2api");
+            var login = DataEaseLogin.prepare(transport, json, "/de2api");
             String current = reference.isBlank() ? null : candidates.get(reference);
             // The native API checks the old password, evicts the user cache and invalidates the session.
-            String token = current == null ? null : verifiedAdminSession(transport, current, loginKey, true);
+            String token = current == null ? null : login.verifiedSession(current, true);
+            String change = current == null ? null : login.passwordChange(current, generated);
             var next = new AdminAccount(adminPasswordDigest(generated), System.currentTimeMillis());
             Runnable discardReplacement = stagePassword.apply(reference);
             try {
                 if (current != null) {
-                    var result = transport.modifyPassword(token, json.writeValueAsString(Map.of(
-                            "pwd", encryptLoginField(loginKey, current),
-                            "newPwd", encryptLoginField(loginKey, generated))));
+                    var result = transport.modifyPassword(token, change);
                     // Use the actual vendor timestamp for a conditional rollback. Never retry an
                     // ambiguous API write by overwriting the account directly.
                     var stored = localAdmin(connection);
                     if (!stored.digest().equals(next.digest())) {
-                        if (previous.equals(stored)) discardReplacement.run();
+                        if (previous.equals(stored)) {
+                            discardReplacement.run();
+                            throw OperationsApiException.conflict("原密码未变。" + login.passwordChangeFailure(result));
+                        }
                         throw OperationsApiException.conflict("DataEase 未确认修改管理员密码（HTTP "
                                 + result.status() + "）。请核对账号状态后再查看已验证的密码。");
                     }
@@ -2254,7 +2224,7 @@ public class ExecutionService {
             try {
                 // Adopted and restored instances may have no recoverable old credential.
                 if (current == null) invalidateAdminCache(transport);
-                verifiedAdminSession(transport, generated, loginKey, true);
+                login.verifiedSession(generated, true);
             } catch (Exception unverified) {
                 if (unverified instanceof InterruptedException) Thread.currentThread().interrupt();
                 try {
@@ -2265,8 +2235,8 @@ public class ExecutionService {
                         } catch (Exception unavailable) {
                             if (unavailable instanceof InterruptedException) Thread.currentThread().interrupt();
                         }
-                        throw OperationsApiException.conflict("新密码未通过登录或业务接口验证，已恢复原密码。"
-                                + "如仍提示会话失效，请重启 DataEase 应用后重试。");
+                        throw OperationsApiException.conflict("已恢复原密码。" + (unverified instanceof OperationsApiException
+                                ? unverified.getMessage() : "新密码校验失败，请检查 DataEase 运行状态。"));
                     }
                 } catch (SQLException rollback) {
                     unverified.addSuppressed(rollback);
@@ -2283,23 +2253,6 @@ public class ExecutionService {
         var result = transport.control(json.writeValueAsString(Map.of("operation", "invalidateAdminCache")));
         if (result.status() != 200 || !json.readTree(result.body()).path("invalidated").asBoolean())
             throw OperationsApiException.conflict("DataEase 管理员缓存刷新失败。");
-    }
-
-    private String verifiedAdminSession(ContainerApplicationHttp transport, String password, PublicKey key,
-            boolean enterprise) throws Exception {
-        String token = loginAdmin(transport, json, "/de2api", password, key);
-        if (!enterprise) return token;
-        // Login reads the database, while protected requests validate the token against the
-        // cached user. An unlicensed instance also returns a valid status (e.g. no_record).
-        var response = transport.validateLicense("/de2api", token);
-        var body = response.status() == 200 ? json.readTree(response.body()) : null;
-        if (body != null && body.has("code")) {
-            body = Set.of(0, 200).contains(body.path("code").asInt(-1)) ? body.path("data") : null;
-        }
-        if (body == null || !body.path("status").isTextual() || body.path("status").asText().isBlank())
-            throw OperationsApiException.conflict("DataEase 已返回登录令牌，但业务接口核验未通过（HTTP "
-                    + response.status() + "）。请检查应用状态，如会话失效请重启应用后重试。");
-        return token;
     }
 
     private ComposeManager.DeploymentInspection adminDeployment(Map<String, Object> expected,
@@ -2365,62 +2318,6 @@ public class ExecutionService {
     private static String adminPasswordDigest(String password) throws java.security.NoSuchAlgorithmException {
         return HexFormat.of().formatHex(MessageDigest.getInstance("MD5")
                 .digest(password.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    static String adminSession(ContainerApplicationHttp transport, ObjectMapper json, String prefix,
-            String password) throws Exception {
-        return loginAdmin(transport, json, prefix, password, loginKey(transport, json, prefix));
-    }
-
-    private static PublicKey loginKey(ContainerApplicationHttp transport, ObjectMapper json, String prefix)
-            throws Exception {
-        var key = transport.request(prefix + "/dekey", "", null, null);
-        if (key.status() != 200)
-            throw OperationsApiException.conflict("无法读取 DataEase 登录公钥，接口返回 HTTP " + key.status() + "。请检查应用状态和 API 前缀。");
-        try {
-            return parseLoginKey(json, key.body());
-        } catch (java.security.GeneralSecurityException | IllegalArgumentException invalid) {
-            throw OperationsApiException.conflict("无法解析 DataEase 登录公钥，请检查应用版本和 /dekey 接口响应。");
-        }
-    }
-
-    static PublicKey parseLoginKey(ObjectMapper json, byte[] response) throws java.security.GeneralSecurityException {
-        String value = publicKeyEnvelope(json, response);
-        // Newer DataEase releases return the Base64 X.509 key directly.
-        String separator = Base64.getUrlEncoder().encodeToString("-pk_separator-".getBytes(StandardCharsets.UTF_8));
-        int boundary = value.lastIndexOf(separator);
-        if (boundary > 0) value = unwrapLegacyKey(value, boundary, separator);
-        return java.security.KeyFactory.getInstance("RSA").generatePublic(
-                new java.security.spec.X509EncodedKeySpec(Base64.getDecoder().decode(value)));
-    }
-
-    private static String unwrapLegacyKey(String envelope, int boundary, String separator)
-            throws java.security.GeneralSecurityException {
-        byte[] aesKey = envelope.substring(boundary + separator.length()).getBytes(StandardCharsets.UTF_8);
-        var aes = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
-        aes.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
-                new javax.crypto.spec.IvParameterSpec(Arrays.copyOf(
-                        java.security.MessageDigest.getInstance("SHA-256").digest(aesKey), 16)));
-        return new String(aes.doFinal(Base64.getDecoder().decode(envelope.substring(0, boundary))),
-                StandardCharsets.UTF_8).replace("-----BEGIN PUBLIC KEY-----", "")
-                        .replace("-----END PUBLIC KEY-----", "").replaceAll("\\s+", "");
-    }
-
-    private static String encryptLoginField(PublicKey publicKey, String value) throws java.security.GeneralSecurityException {
-        var rsa = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding");
-        rsa.init(javax.crypto.Cipher.ENCRYPT_MODE, publicKey);
-        return Base64.getEncoder().encodeToString(rsa.doFinal(value.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private static String loginAdmin(ContainerApplicationHttp transport, ObjectMapper json, String prefix,
-            String password, PublicKey publicKey) throws Exception {
-        var response = transport.login(prefix, json.writeValueAsString(Map.of(
-                "name", encryptLoginField(publicKey, "admin"),
-                "pwd", encryptLoginField(publicKey, password))));
-        var body = json.readTree(response.body());
-        if (response.status() != 200 || !Set.of(0, 200).contains(body.path("code").asInt(-1))
-                || body.path("data").path("token").asText("").isBlank()) throw new IllegalStateException();
-        return body.path("data").path("token").asText();
     }
 
     private static Map<String, Object> check(String code, String title, boolean ok, String detail) {

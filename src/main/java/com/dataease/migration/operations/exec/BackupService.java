@@ -795,7 +795,7 @@ public class BackupService {
         List<String> configFiles =
                 new ArrayList<>(List.of("conf", "config", ".env", "install.conf"));
         if (ComposeManager.isVendorEnterprise(i))
-            configFiles.addAll(List.of("apisix/apisix_conf", "apisix/plugins", "bin/mysql"));
+            configFiles.addAll(List.of("apisix/apisix_conf", "apisix/plugins", "apisix/hooks", "bin/mysql"));
         if (i.get("composeFiles") instanceof List<?> composeFiles)
             for (Object file : composeFiles) configFiles.add(String.valueOf(file));
         else configFiles.add(text(i, "composeFile", "docker-compose.yml"));

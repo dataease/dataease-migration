@@ -39,6 +39,7 @@ const names = {
 };
 const builtinAdapter = "dataease-compose-v1";
 const isV2 = (version) => /^v?2\./i.test(version || "");
+const isV3Target = (version) => version === "dev-v3" || /^v?3\.\d+\.\d+$/i.test(version || "");
 const versionParts = (value) => /^v?[23]\.\d{1,8}\.\d{1,8}$/i.test(value || "")
   ? value.replace(/^v/i, "").split(".").map(Number) : null;
 const compareVersions = (first, second) => {
@@ -118,8 +119,8 @@ export default function Workflow({
         || !source || source.operationLimits?.sameHost || !isV2(source.version) || !versionParts(source.version)
         || compareVersions(source.version, "v2.10.26") < 0 || source.dbType !== "MySQL"
         || source.deploymentAdapter !== VENDOR_ENTERPRISE_ADAPTER || source.dbMode === "external"
-        || state.instances.some((item) => !emptyHost(item) && /^v?3\./.test(item.version))) return [];
-    return state.packages.filter((item) => /^v?3\.\d+\.\d+$/.test(item.version) && item.edition === "enterprise"
+        || state.instances.some((item) => !emptyHost(item) && isV3Target(item.version))) return [];
+    return state.packages.filter((item) => isV3Target(item.version) && item.edition === "enterprise"
       && item.adapter === builtinAdapter && item.status === "已校验" && item.installSupported !== false
       && item.arch === source.arch && (!item.purposes || item.purposes.includes("install")));
   };
@@ -165,7 +166,7 @@ export default function Workflow({
     [error, setError] = useState(""),
     [upload, setUpload] = useState(false);
   const existingMigration = kind === "migrate" && targetMode === "managed";
-  const v3Targets = kind === "migrate" ? state.instances.filter((item) => !emptyHost(item) && /^v?3\./.test(item.version)) : [];
+  const v3Targets = kind === "migrate" ? state.instances.filter((item) => !emptyHost(item) && isV3Target(item.version)) : [];
   const [config, setConfig] = useState({
     name: "",
     environment: "测试",
@@ -262,7 +263,7 @@ export default function Workflow({
   if (kind === "migrate" && step > 0) {
     if (!source || !isV2(source.version) || source.archivedByMigrationTo)
       targetError = "V2 源实例已变化，请返回上一步重新选择。";
-    else if (existingMigration && (!/^v?3\./.test(target?.version) || emptyHost(target)))
+    else if (existingMigration && (!isV3Target(target?.version) || emptyHost(target)))
       targetError = "V3 目标实例已变化，请返回上一步重新选择。";
   }
   useEffect(() => {
@@ -515,7 +516,7 @@ export default function Workflow({
       if (
         kind === "migrate" &&
         targetMode === "manual" &&
-        !/^v?3\.\d+\.\d+$/i.test(config.version.trim())
+        !isV3Target(config.version.trim())
       )
         return setError(
           "请填写目标已经安装的 V3 实际版本。本向导不会安装 V3。",
@@ -592,7 +593,7 @@ export default function Workflow({
     if (item.installSupported === false) return kind === "plugin" ? "请上传含受支持插件描述的原始 JAR" : "不支持自动部署";
     if ((kind === "install" || sameHostMigration) && item.purposes?.length && !item.purposes.includes("install"))
       return "此包不支持新安装";
-    if (sameHostMigration && (!/^v?3\.\d+\.\d+$/.test(item.version) || item.edition !== "enterprise" ||
+    if (sameHostMigration && (!isV3Target(item.version) || item.edition !== "enterprise" ||
         item.adapter !== builtinAdapter))
       return "需要 V3 企业版完整安装包";
     if (sameHostMigration && source?.arch && item.arch !== source.arch)
@@ -603,6 +604,8 @@ export default function Workflow({
       !item.dbTypes.includes("MySQL")
     )
       return "当前自动部署仅支持 MySQL";
+    if (kind === "upgrade" && (item.version === "dev-v3" || source?.version === "dev-v3"))
+      return "dev-v3 是开发版本，不支持普通离线升级";
     if (kind === "restore" && !sameVersion(item.version, backup?.version))
       return `需要 ${backup.version} 离线包`;
     if (kind === "restore" && item.arch !== backup?.arch) return "架构不匹配";
@@ -639,7 +642,7 @@ export default function Workflow({
     : mediaUnavailable(media) ? "原回退包不可用，请在软件包管理中重新校验。" : "";
   const packageSelect = () => {
     const packages = kind === "plugin" ? state.plugins
-      : sameHostMigration ? state.packages.filter((item) => /^v?3\./.test(item.version) && item.edition === "enterprise")
+      : sameHostMigration ? state.packages.filter((item) => isV3Target(item.version) && item.edition === "enterprise")
       : freshRestore ? restorePackages : state.packages;
     return (
       <>

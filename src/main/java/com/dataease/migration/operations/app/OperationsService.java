@@ -2779,6 +2779,9 @@ public final class OperationsService {
         if (!Set.of("verified", "已校验").contains(text(verified, "status")))
             throw bad(text(verified, "validationMessage").isBlank() ? "离线包尚未通过校验。" : text(verified, "validationMessage"));
         if (kind.equals("upgrade")) {
+            if (DataEaseVersionValidator.DEV_V3.equals(text(pkg, "version"))
+                    || DataEaseVersionValidator.DEV_V3.equals(text(source, "version")))
+                throw bad("dev-v3 是开发版本，不支持普通离线升级。");
             if (!major(text(pkg, "version")).equals(major(text(source, "version"))))
                 throw bad("普通升级必须在相同主版本内，V2 → V3 请使用迁移。");
             if (ComposeManager.isManagedEnterprise(target) != "enterprise".equals(verified.get("edition"))
@@ -2869,7 +2872,7 @@ public final class OperationsService {
             throw bad(protectionCoverageBlock(source));
         String issue = sameHostSourceIssue(source);
         if (!issue.isBlank()) throw bad(issue);
-        if (!ComposeManager.isVendorEnterprise(target) || !text(pkg, "version").matches("v?3\\.\\d+\\.\\d+"))
+        if (!ComposeManager.isVendorEnterprise(target) || !DataEaseVersionValidator.isV3Target(text(pkg, "version")))
             throw bad("请选择 V3 企业版完整离线安装包。");
         requireEnvironment(text(target, "environment"));
         if (text(target, "name").isBlank() || text(target, "name").equals(text(source, "name")))
@@ -5093,9 +5096,10 @@ public final class OperationsService {
         boolean sameHost = sameHostMigration(command);
         if (kind.equals("migrate") && !sameHost) {
             String version = text(target, "version").trim();
-            if (!version.matches("[vV]?3\\.\\d+\\.\\d+"))
+            if (!DataEaseVersionValidator.isV3Target(version))
                 throw bad("请填写目标已安装的 V3 完整版本，例如 v3.3.1。");
-            target.put("version", "v" + version.replaceFirst("^[vV]", ""));
+            target.put("version", DataEaseVersionValidator.DEV_V3.equals(version)
+                    ? version : "v" + version.replaceFirst("^[vV]", ""));
         }
         if (sameHost) {
             var source = source(command);
@@ -5193,7 +5197,8 @@ public final class OperationsService {
         return !vacant(instance) && "MySQL".equals(text(instance, "dbType"))
                 && (!text(instance, "databaseService").isBlank() || ComposeManager.managedExternal(instance))
                 && !text(instance, "hostIdentity").isBlank() && !text(instance, "databaseIdentity").isBlank()
-                && text(instance, "version").matches("v?[23]\\.\\d+\\.\\d+");
+                && (DataEaseVersionValidator.isV3Target(text(instance, "version"))
+                        || text(instance, "version").matches("v?2\\.\\d+\\.\\d+"));
     }
 
     private static boolean locksInstance(Map<String, Object> task, String id) {
@@ -5266,9 +5271,11 @@ public final class OperationsService {
                 String reference = execution.verifySavedAdminLogin(operation.instance(), secrets(operation.instance()),
                     candidates);
                 return Map.of("username", "admin", "password", candidates.get(reference));
+            } catch (OperationsApiException invalid) {
+                throw invalid;
             } catch (Exception unverifiable) {
                 if (hasInterruptCause(unverifiable)) Thread.currentThread().interrupt();
-                throw conflict("未能核实已保存的密码可登录并访问 DataEase。请确认应用正常运行，或重置管理员密码。");
+                throw conflict("暂时无法验证已保存的密码。请检查实例连接和 DataEase 运行状态。");
             }
         } finally {
             adminOperations.remove(id);
