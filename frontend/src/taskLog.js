@@ -9,6 +9,121 @@ export function stageTitle(stage) {
   return stage.title || stage.name || "";
 }
 
+// Keep stage clicks at the start. The failure shortcut goes straight to the
+// first blocked check or the end marker, before any recovery stages.
+export function failureAnchor(rows, start) {
+  if (!start) return null;
+  const from = rows.findIndex(row => row.key === start);
+  if (from < 0) return null;
+  for (let i = from + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.checkStatus === "blocked" || row.kind === "失败" || row.kind === "状态待确认") return row.key;
+    if (row.kind) break;
+  }
+  return null;
+}
+
+// Older tasks record both the deadline and the full probe trace in the
+// diagnostic. Only shorten this exact known message, never guess a port.
+export function failureSummary(task) {
+  const diagnostic = task.failureDiagnostic;
+  const reason = diagnostic?.reason || task.failureReason || task.error;
+  const advice = diagnostic?.advice;
+  if (diagnostic?.step === "核对 APISIX 网关" && reason && !reason.includes("APISIX")) {
+    return { reason: "APISIX 网关" + (reason.startsWith("容器") ? "" : "，") + reason, advice };
+  }
+  const migrationStartup = task.kind === "migrate" &&
+    ["在同一主机准备独立 V3", "隔离启动目标环境", "启动目标环境并暂停自动任务"].includes(task.failureStage);
+  const app = migrationStartup ? "V3" : "DataEase";
+  if (diagnostic?.step === "应用启动与调度核验") {
+    if (/^等待应用调度核验超时（\d+ 秒）。无法连接容器内的应用端口。$/.test(reason)) {
+      const port = diagnostic.check?.match(/容器内端口 (\d+)/)?.[1];
+      return {
+        reason: app + " 启动超时，无法连接容器内的" + (port ? " " + port + " 端口。" : "应用端口。"),
+        advice: "查看 " + app + " 启动日志，检查数据库连接和可用内存。",
+      };
+    }
+    if (migrationStartup && reason?.startsWith("应用启动超时"))
+      return { reason: reason.replace("应用启动超时", "V3 启动超时"), advice };
+  }
+  if (reason === "介质文件不存在或记录路径不匹配" && task.failureStage === "在同一主机准备独立 V3")
+    return { reason: "运维中心无法在登记位置读取 V3 离线包。", advice: "检查离线包是否存在，文件缺失时重新上传。" };
+  if (reason === "备份文件不可访问，请检查运维中心备份卷的挂载、文件和读取权限，再重新校验。")
+    return { reason: "运维中心无法读取备份文件。", advice: "检查备份卷是否已挂载、文件是否可读，再到「备份与还原」重新校验。" };
+  return { reason, advice };
+}
+
+// Keep the original failure in the log, but only suggest the action still relevant now.
+export function recoveryGuide(task, { backup, canRecover, recoveryProgress, target }) {
+  if (task.state === "reconciliation_required") {
+    const interrupted = task.interruptedStage || task.currentStage;
+    const upgrade = task.kind === "upgrade";
+    return {
+      summary: task.upgradeRollbackError ? "升级失败，自动回退中断。"
+        : interrupted ? `「${interrupted}」中断，实例仍锁定。` : "执行状态待核查，实例仍锁定。",
+      action: upgrade
+        ? "停止应用及配套服务，保持 MySQL 可连接。确认没有遗留进程或 SQL 后，点击「核查执行状态」。"
+        : "确认相关应用已停止、没有遗留进程或 SQL 后，点击「核查执行状态」。",
+    };
+  }
+  if (recoveryProgress) return { summary: recoveryProgress };
+  if (task.kind !== "upgrade") return null;
+  const version = backup?.version ? ` ${backup.version}` : "升级前版本";
+  if (task.upgradeRecovered) return { summary: `已自动回退到${version}，数据已恢复，自动任务保持暂停。` };
+  if (canRecover) return {
+    summary: "目标已变更，尚未恢复。",
+    action: `点击「还原目标保护备份」，用升级前的备份恢复到${version}。`,
+  };
+  if (task.dataChanged && task.currentTarget !== false && target?.recoveryRequired && backup && backup.status !== "已校验") {
+    if (backup.status === "版本不一致") return {
+      summary: "保护备份中的应用版本与数据库升级记录不符，无法回退。",
+      action: "请保留现场，核对升级前的其他整体备份。",
+    };
+    return { summary: `保护备份${backup.status}，暂不能回退。`,
+      action: "打开保护备份，先重新校验。" };
+  }
+  if (task.reconciliation?.status === "resolved" && !task.dataChanged && target?.status === "已停止")
+    return { summary: "核查完成，应用已停止，升级尚未写入。", action: "先在实例管理中启动应用，再重新升级。" };
+  return null;
+}
+
+export function migrationImpact(task) {
+  const impact = task.migrationImpact?.replace("已恢复迁移前运行的 V2 服务。", "V2 服务已恢复。");
+  if (impact === "尚未向 V3 复制 V2 数据和资源。V2 服务已恢复。" || impact === "尚未向 V3 复制数据和资源。V2 服务已恢复。")
+    return "V2 服务已恢复，数据和资源尚未复制到 V3。";
+  return impact;
+}
+
+// The marker and the full diagnostic share a single saved log entry.
+// Collapse only its details; retain the original timestamp and text.
+export function logFailurePreview(row) {
+  if (row.kind !== "失败" && row.kind !== "状态待确认") return null;
+  const split = row.text.indexOf("\n");
+  if (split < 0 || row.text.length - split < 70) return null;
+  const detail = row.text.slice(split + 1);
+  const probe = detail.match(/第 (\d+) 次核验，已等待 (\d+) 秒/);
+  const port = detail.match(/容器内端口 (\d+)/)?.[1];
+  const summary = probe && detail.includes("超时") && detail.includes("无法连接容器内")
+    ? "连接超时 · 等待 " + probe[2] + " 秒 · 检查 " + probe[1] + " 次" + (port ? " · 容器内端口 " + port : "")
+    : detail.split(" 检查项 · ")[0].split("。").filter(Boolean).slice(0, 2).join("。");
+  if (!summary || summary.length + 6 >= detail.length) return null;
+  return { marker: row.text.slice(0, split), summary, detail };
+}
+
+// Do not report a prior acceptance check as the cause of a later switch failure.
+export function blockedAcceptance(task) {
+  if (!["failed", "pending_acceptance"].includes(task.state) || task.acceptance?.automatedPassed) return [];
+  const stage = task.stages?.find(row => stageTitle(row) === (task.failureStage || task.currentStage));
+  if (!stage || !acceptanceStages.has(stageTitle(stage)) || stage.status !== "failed") return [];
+  const checks = task.acceptance?.checks || [];
+  if (Date.parse(task.acceptance?.checkedAt) < Date.parse(stage.startedAt)) return [];
+  const reasons = checks.filter(check => check.status === "blocked")
+    .map(check => check.detail || check.message || check.title).filter(Boolean)
+    .map(reason => reason === "企业版服务 api 未运行。" ? "截图服务（api）未运行。"
+      : reason === "当前网络或端口已偏离隔离配置，禁止完成验收" ? "旧版任务的网络或端口与预期不一致。" : reason);
+  return [...new Set(reasons)];
+}
+
 function addSavedChecks(task, stages, rows, anchors) {
   const isHealthCheck = task.kind === "check";
   const isCheckStage = (stage) => isHealthCheck ? stageTitle(stage) === healthStage : acceptanceStages.has(stageTitle(stage));

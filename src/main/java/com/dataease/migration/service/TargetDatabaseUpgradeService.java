@@ -119,6 +119,9 @@ public class TargetDatabaseUpgradeService {
     public void validateSourceAndTarget(DatabaseInfo source, DatabaseInfo target) throws SQLException {
         try (Connection a = connectForCheck(source, "V2 源端");
                 Connection b = connectForCheck(target, "V3 目标端")) {
+            if (MySqlJdbc.databaseIdentity(a).equals(MySqlJdbc.databaseIdentity(b)))
+                throw new OperationDiagnostic("核对迁移数据库", "V2 和 V3 实际连接到同一个 MySQL 数据库，迁移会覆盖源数据。",
+                        "请为 V3 指定独立的数据库，再重新验证连接。", "").asSqlFailure(null);
             Set<String> sourceTables = tables(a);
             validateCore(sourceTables);
             Set<String> targetTables = tables(b);

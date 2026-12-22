@@ -2,8 +2,6 @@ package com.dataease.migration.operations.core;
 
 import jakarta.servlet.http.HttpServletRequest;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -13,6 +11,9 @@ import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -22,7 +23,6 @@ import java.util.UUID;
 
 @RestControllerAdvice
 public final class OperationsErrors {
-    private static final Logger LOGGER = LoggerFactory.getLogger(OperationsErrors.class);
     private final PlatformLogs logs;
 
     public OperationsErrors(PlatformLogs logs) {
@@ -79,13 +79,29 @@ public final class OperationsErrors {
                 .body(Map.of("message", "请使用支持的请求内容类型"));
     }
 
+    @ExceptionHandler({MultipartException.class, MissingServletRequestPartException.class})
+    public ResponseEntity<Map<String, Object>> upload(Exception exception, HttpServletRequest request) {
+        HttpStatus status = HttpStatus.BAD_REQUEST;
+        OperationDiagnostic diagnostic;
+        if (exception instanceof MaxUploadSizeExceededException) {
+            status = HttpStatus.PAYLOAD_TOO_LARGE;
+            diagnostic = new OperationDiagnostic("接收上传文件", "上传请求超过运维中心的大小限制。",
+                    "请核对文件大小和运维中心的 OPERATIONS_UPLOAD_LIMIT 设置。", "HTTP 413");
+        } else if (exception instanceof MissingServletRequestPartException) {
+            diagnostic = new OperationDiagnostic("接收上传文件", "上传请求缺少必要的表单项。",
+                    "请重新选择文件并提交。", "");
+        } else {
+            diagnostic = new OperationDiagnostic("接收上传文件", "未能完整读取上传请求。",
+                    "请确认文件已下载完成，上传期间未被修改。若重试仍失败，请检查网络连接和服务器临时空间。", "");
+        }
+        return diagnosed(status, diagnostic.summary(), diagnostic, exception, request);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> internal(
             Exception exception, HttpServletRequest request) {
         var diagnostic = OperationDiagnostic.find(exception);
-        if (diagnostic == null)
-            diagnostic = new OperationDiagnostic("处理运维请求", "服务端未能完成本次请求。",
-                    "请在运维中心服务日志中按诊断编号查找对应记录。", "");
+        if (diagnostic == null) diagnostic = OperationDiagnostic.unexpected("处理运维请求");
         return diagnosed(HttpStatus.INTERNAL_SERVER_ERROR, diagnostic.summary(), diagnostic, exception, request);
     }
 
@@ -94,13 +110,12 @@ public final class OperationsErrors {
         String reference = UUID.randomUUID().toString();
         boolean serverFailure = status.is5xxServerError();
         if (serverFailure) {
-            StackTraceElement[] frames = exception.getStackTrace();
-            LOGGER.error("Operations failure [{}] {} {} ({} at {})", reference, request.getMethod(),
-                    request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), exception.getClass().getSimpleName(),
-                    frames.length == 0 ? "unknown" : frames[0]);
+            Object route = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+            logs.publishFailure("接口请求", request.getMethod() + " " + (route == null ? "" : route)
+                    + " · HTTP " + status.value() + " · " + diagnostic.retainedMessage(), reference, exception);
+        } else {
+            logs.publish(PlatformLogs.Level.WARN, "接口请求", diagnostic.retainedMessage(), reference);
         }
-        logs.publish(serverFailure ? PlatformLogs.Level.ERROR : PlatformLogs.Level.WARN,
-                "接口请求", diagnostic.retainedMessage(), reference);
         return ResponseEntity.status(status).body(Map.of("message", message,
                 "diagnostic", diagnostic.view(reference)));
     }

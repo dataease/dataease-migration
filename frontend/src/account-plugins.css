@@ -204,21 +204,42 @@
   color: var(--text-secondary);
   line-height: 1.6;
 }
+.ssh-host-help {
+  font-size: var(--text-caption-size);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.ssh-host-help summary,
 .setup-code-help summary {
   color: var(--text-link);
   cursor: pointer;
 }
+.ssh-host-help p,
 .setup-code-help p {
   margin: 8px 0;
 }
+.setup-command-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.ssh-host-help code,
 .setup-code-help code {
   display: block;
-  margin: 4px 0 10px;
-  padding: 6px 8px;
-  border-radius: 5px;
+  padding: 9px 10px;
+  border-radius: 6px;
   background: #f4f6fa;
+  font-size: 13px;
   overflow-wrap: anywhere;
   user-select: all;
+}
+@media (max-width: 400px) {
+  .setup-code-help code {
+    font-size: var(--text-caption-size);
+    padding-inline: 6px;
+  }
 }
 @media (max-height: 760px) {
   .admin-login {

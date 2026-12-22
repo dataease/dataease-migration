@@ -1,5 +1,7 @@
 import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "./ui";
+import { currentProtection } from "./backupProtection";
+import { blockedAcceptance, failureSummary, migrationImpact, recoveryGuide } from "./taskLog";
 import {
   Button,
   Select,
@@ -11,17 +13,79 @@ import {
   Modal,
   OperationFooter,
   CredentialFields,
+  sshAddressHint,
+  sshCredentials,
+  clearConnectionSecrets,
+  sshIssue,
+  validPort,
   DatabaseFields,
-  Facts,
+  Facts, OperationLimits,
   CheckResults,
   Elapsed,
   SubmissionProgress,
   taskInProgress,
+  taskResult,
+  taskResultLabel,
 } from "./components";
 import { api, post, put, uploadFile } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
 import TaskExecution from "./TaskExecution";
+
+function SetupCodeHelp({ container, customDirectory }) {
+  const commandRef = useRef(null);
+  const [copyStatus, setCopyStatus] = useState("");
+  const identified = typeof container === "string" && /^[0-9a-f]{12}$/.test(container);
+  const command = identified
+    ? `docker exec ${container} setup-code`
+    : "docker ps --filter label=io.dataease.migration --format '{{.Names}}  docker exec {{.ID}} setup-code'";
+
+  const copy = async () => {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(command);
+      } else {
+        // Clipboard API is unavailable on a plain HTTP server.
+        window.getSelection().selectAllChildren(commandRef.current);
+        if (!document.execCommand("copy")) throw new Error();
+        window.getSelection().removeAllRanges();
+      }
+      setCopyStatus("已复制");
+    } catch {
+      window.getSelection()?.selectAllChildren(commandRef.current);
+      setCopyStatus("请手动复制");
+    }
+  };
+
+  return (
+    <details className="setup-code-help">
+      <summary>如何获取初始化码？</summary>
+      {container ? (
+        <>
+          <div className="setup-command-header">
+            <span>{identified ? "在运维中心服务器任意目录执行" : "在运维中心服务器列出取码命令"}</span>
+            <button type="button" className="link" onClick={copy} aria-live="polite">
+              {copyStatus || "复制命令"}
+            </button>
+          </div>
+          <code ref={commandRef}>{command}</code>
+          {!identified && <p>找到当前运维中心，执行容器名右侧的命令。</p>}
+        </>
+      ) : customDirectory ? (
+        <p>此服务使用自定义运维数据目录。请在运行 JAR 的服务器上，读取 OPERATIONS_DATA_DIRECTORY 或 operations.data-directory 指定目录中的 setup-code 文件。</p>
+      ) : (
+        <p>另开终端，进入启动 JAR 时的工作目录，执行 <code>cat data/operations/setup-code</code></p>
+      )}
+      <p>服务重启后请刷新页面，重新取码。</p>
+    </details>
+  );
+}
+
+function passwordIssue(password, confirmation, label) {
+  if (password.length < 8) return label + "至少需要 8 个字符。";
+  if (password.length > 256) return label + "最多允许 256 个字符。";
+  return password === confirmation ? "" : "两次输入的密码不一致，请重新确认。";
+}
 
 export function Login({ session, onLogin }) {
   const [password, setPassword] = useState(""),
@@ -33,13 +97,8 @@ export function Login({ session, onLogin }) {
   const submit = async (event) => {
     event.preventDefault();
     if (busy || (needsCode && !setupCode.trim())) return;
-    if (
-      session.setupRequired &&
-      (password.length < 8 || password.length > 256 || password !== confirm)
-    ) {
-      setError("请设置 8–256 个字符的密码，并确认两次输入一致。");
-      return;
-    }
+    const issue = session.setupRequired && passwordIssue(password, confirm, "密码");
+    if (issue) return setError(issue);
     setBusy(true);
     setError("");
     try {
@@ -92,15 +151,7 @@ export function Login({ session, onLogin }) {
                 onChange={(event) => setSetupCode(event.target.value)}
                 required
               />
-              <details className="setup-code-help">
-                <summary>如何获取初始化码？</summary>
-                <p>在服务器上按部署方式执行，服务重启后请重新获取。</p>
-                <strong>Docker Compose 部署目录</strong>
-                <code>docker compose exec migration setup-code</code>
-                <strong>单独运行 Docker 容器</strong>
-                <code>docker exec dataease-migration setup-code</code>
-                <p>使用 JAR 时，请查看运维数据目录下的 setup-code 文件。</p>
-              </details>
+              <SetupCodeHelp container={session.setupContainer} customDirectory={session.customSetupDirectory} />
             </>
           )}
           <Field
@@ -145,10 +196,8 @@ export function PasswordDialog({ onClose, onSaved }) {
   const submit = async (event) => {
     event.preventDefault();
     if (busy) return;
-    if (newPassword.length < 8 || newPassword !== confirm) {
-      setError("新密码至少 8 个字符，且两次输入应一致。");
-      return;
-    }
+    const issue = passwordIssue(newPassword, confirm, "新密码");
+    if (issue) return setError(issue);
     setError("");
     setBusy(true);
     try {
@@ -189,6 +238,7 @@ export function PasswordDialog({ onClose, onSaved }) {
         <Field
           label="新密码"
           type="password"
+          hint="8–256 个字符"
           autoComplete="new-password"
           value={newPassword}
           onChange={(event) => setNext(event.target.value)}
@@ -246,8 +296,9 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
   const resultPanel = useRef(null);
   const installPaths = config.connection === "local" ? localInstallPaths : defaultInstallPaths;
   const directory = config.path?.trim().replace(/\/+$/, "");
-  const unmounted = containerized && localManagement && config.connection === "local" && directory?.startsWith("/")
-    && ![installPaths.v2, installPaths.v3].some((path) => path.startsWith(directory));
+  const unmounted = !instance && !hostOnly && containerized && localManagement && config.connection === "local"
+    && directory?.startsWith("/") && ![installPaths.v2, installPaths.v3].includes(directory);
+  const savedAuth = !!instance && !pairing && (instance.sshAuth || "password") === credentials.sshAuth;
   useEffect(() => {
     if (probe) resultPanel.current?.scrollIntoView({ block: "nearest" });
   }, [probe]);
@@ -266,19 +317,25 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
       !config.name.trim() ||
       !INSTANCE_ENVIRONMENTS.includes(config.environment)
     )) {
-      setError(hostOnly ? "请填写服务器名称并选择环境标识。" : "请填写实例名称并选择环境标识。");
+      setError(!config.name.trim() ? (hostOnly ? "请填写服务器名称。" : "请填写实例名称。") : "请选择环境标识。");
       return;
     }
     if (!hostOnly && !instance && !directory?.startsWith("/")) {
-      setError("请输入或选择 DataEase 安装目录的绝对路径。");
+      setError("安装目录须以 / 开头，例如 " + installPaths.v2 + "。");
       return;
+    }
+    if (!instance && !hostOnly && advanced && !validPort(config.dbPort))
+      return setError("数据库端口须为 1 到 65535 之间的整数。");
+    if (config.connection === "ssh") {
+      const issue = !config.host?.trim() ? "请填写服务器 IP 或主机名。" : sshIssue(credentials, savedAuth);
+      if (issue) return setError(issue);
     }
     const requestEpoch = epoch.current;
     setBusy(true);
     setError("");
     try {
-      const { dbUser, dbPassword, keyName, ...ssh } = credentials;
-      const authentication = config.connection === "ssh" ? ssh : {};
+      const { dbUser, dbPassword } = credentials;
+      const authentication = config.connection === "ssh" ? sshCredentials(credentials) : {};
       if (instance) {
         if (!hostOnly) Object.assign(authentication, { dbUser, dbPassword });
         const updated = await put(`/instances/${instance.id}/connection`, {
@@ -291,7 +348,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
       }
       const target = {
         name: config.name, environment: config.environment, connection: config.connection,
-        host: config.connection === "local" ? "127.0.0.1" : config.host,
+        host: config.connection === "local" ? "127.0.0.1" : config.host.trim(),
       };
       if (!hostOnly) target.path = directory;
       if (!hostOnly && advanced) {
@@ -351,7 +408,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
           </Button>
           <Button
             primary
-            disabled={busy}
+            disabled={busy || unmounted}
             onClick={instance || !probe ? inspect : save}
           >
             {busy
@@ -395,7 +452,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
           </Field>
         )}
       </div>
-      {!instance && !localHost && !remoteOnly && (registerHost ? !localManagement : localManagement || !containerized) && (
+      {!instance && !localHost && !remoteOnly && localManagement && !registerHost && (
         <Field label="连接方式">
           <Select
             aria-label="连接方式"
@@ -404,7 +461,11 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
               const connection = event.target.value;
               if (connection === config.connection) return;
               const path = connection === "local" ? adoptionPath || localInstallPaths.v3 : defaultInstallPaths.v3;
-              change(setConfig, { ...config, connection, path });
+              setCredentials(clearConnectionSecrets);
+              change(setConfig, {
+                ...config, connection, path, host: "", dbPassword: "",
+                dbHost: config.dbHost === config.host ? "" : config.dbHost,
+              });
             }}
           >
             <option value="ssh">{containerized ? "服务器 · SSH" : "远程服务器 · SSH"}</option>
@@ -414,7 +475,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
       )}
       {config.connection === "local" ? (
         <Notice>
-          {localManagement ? "直接读取运维中心所在服务器的安装目录，无需 SSH。"
+          {localManagement ? hostOnly ? "本机已由运维中心直接管理，无需 SSH。" : "直接读取运维中心所在服务器的安装目录，无需 SSH。"
             : containerized ? "可先登记本机，无需 SSH。安装或还原前，再连接运维中心所在的宿主机。"
             : hostOnly ? "通过运维中心服务运行账户验证本机连接。" : "本机指运维中心服务所在的服务器，由服务运行账户读取安装目录。"}
         </Notice>
@@ -422,7 +483,8 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
         <Field
           label={pairing ? "宿主机 IP / 主机名" : "服务器 IP / 主机名"}
           hint={pairing ? "填写运维中心所在服务器的内网地址。验证通过后，安装和还原会复用此连接。"
-            : !remoteOnly && containerized && !localManagement && !hostOnly && !instance ? "接入本机时，请填写宿主机的内网地址。" : undefined}
+            : !remoteOnly && containerized && !localManagement && !hostOnly && !instance ? "接入本机时，请填写宿主机的内网地址。"
+            : !instance ? sshAddressHint : undefined}
           value={config.host}
           readOnly={!!instance && !pairing}
           onChange={(event) =>
@@ -434,7 +496,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
         value={credentials}
         onChange={(value) => change(setCredentials, value)}
         local={config.connection === "local"}
-        saved={!!instance && !pairing}
+        saved={savedAuth}
       />
       {!hostOnly && !instance ? (
         <div className="field">
@@ -444,7 +506,10 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
             onChange={(event) => change(setConfig, { ...config, path: event.target.value })}>
             {[installPaths.v2, installPaths.v3].map((path) => <option key={path} value={path}>{path}</option>)}
           </Select>
-          {unmounted && <small id="adopt-mount-hint">此目录尚未挂载。请在运维中心的 .env 中设置对应的 OPERATIONS_LOCAL_V2_DIR 或 OPERATIONS_LOCAL_V3_DIR，再执行 docker compose up -d。</small>}
+          {unmounted && <small id="adopt-mount-hint" role="status">
+            请选择已挂载的目录。使用其他路径时，在运维中心原部署目录的 .env 中将 OPERATIONS_LOCAL_V2_DIR 或 OPERATIONS_LOCAL_V3_DIR 设为实际安装目录。
+            等运维任务结束，在该目录执行 <code>docker compose up -d migration</code>，保留原启动参数，刷新页面后再接入。
+          </small>}
         </div>
       ) : !hostOnly && <Field label="已有安装目录" readOnly value={config.path} />}
       {!hostOnly && (instance ? (
@@ -522,6 +587,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
               ],
             ]}
           />
+          <OperationLimits instance={detected} />
         </section>
       )}
       <ErrorNotice error={error} />
@@ -590,7 +656,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
                 ? ".jar,.zip"
                 : kind === "backup"
                   ? ".debackup"
-                  : ".tar.gz,.tgz,.zip,.gz"
+                  : ".tar.gz,.tgz,.tar,.zip,.gz"
             }
             onChange={(event) => {
               setFile(event.target.files?.[0] || null);
@@ -607,13 +673,14 @@ export function UploadDialog({ kind, onClose, onSaved }) {
           autoComplete="off"
           maxLength={256}
           onChange={(event) => setPassword(event.target.value)}
-          hint="填写导出时设置的密码；原平台直接下载的旧备份留空，且只能回到原平台导入。"
+          hint="填写导出时设置的密码。旧版无密码备份只能导回原平台，密码留空。"
         />
       )}
       <Notice>
         {kind === "backup"
-          ? "校验密码、备份清单和全部文件后入库。导入不会修改实例，也不会继承原来的演练或异机保护状态。"
-          : "服务端计算 SHA-256、检查归档内容与能力清单；不从文件名推断兼容性。"}
+          ? "导入只保存备份，不会还原实例。演练与异机保护状态需重新确认。"
+          : kind === "plugin" ? "请选择原始 JAR 或 ZIP 插件包。"
+          : "请选择完整离线包，无需解压。上传后自动校验。"}
       </Notice>
       {transfer && <div className="wf-check-progress">
         <strong role="status"><span className="task-spinner" aria-hidden="true" />
@@ -633,12 +700,8 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const submit = async () => {
-    if (
-      password.length < 8 ||
-      password.length > 256 ||
-      password !== confirmation
-    )
-      return setError("备份密码须为 8–256 个字符，且两次输入一致。");
+    const issue = passwordIssue(password, confirmation, "备份密码");
+    if (issue) return setError(issue);
     setBusy(true);
     setError("");
     try {
@@ -783,9 +846,14 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
       }>
       <Facts rows={[["实例", instance.name], ["服务器", instance.host]]} />
       {uninstall && (
-        <Notice tone="amber">移除实例容器、专用网络和当前独占镜像，归档原数据。历史版本与共享镜像保留。保留服务器登记、连接设置、Docker 和 Compose。卸载最后一个实例后，服务器显示为「未安装」。</Notice>
+        <Notice tone="amber">
+          卸载将归档安装目录，移除实例容器、专用网络和独占镜像。保留历史与共享镜像、服务器连接、Docker 和 Compose。
+          {instance.dbMode === "external" && <strong>外部 MySQL 和库中数据均会保留。</strong>}
+          {instance.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
+            && <strong className="operation-error-reason">如需原机还原，请保留当前部署。企业版卸载后无法用原备份在本机直接重建。</strong>}
+        </Notice>
       )}
-      {reset && !initialAdmin && <Notice tone="amber">此操作会替换目标实例的 DataEase admin 密码。新密码登录验证通过后可查看。</Notice>}
+      {reset && !initialAdmin && <Notice tone="amber">此操作会替换目标实例的 DataEase admin 密码。登录和业务接口验证通过后可查看新密码。</Notice>}
       {initialAdmin ? (
         <>
           <Facts rows={[["用户名", initialAdmin.username]]} />
@@ -802,25 +870,80 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
   );
 }
 
-function MigrationIssue({ task, canRecover, target }) {
-  const openLogs = useContext(OpenPlatformLogs);
-  const diagnostic = task.failureDiagnostic;
-  const recovery = canRecover ? "如需回退，使用下方的「还原目标保护备份」。"
-    : task.dataChanged && task.currentTarget === false ? "当前目标与任务记录不再对应，请先核对实例和恢复点。"
-    : task.dataChanged && target && !target.recoveryRequired ? "请以实例管理中的当前状态为准。"
-    : task.dataChanged ? "请先核对当前目标和保护备份，避免重复覆盖。" : "";
+export function BusinessComparison({ rows }) {
+  if (!rows?.length) return null;
+  const changes = rows.filter((r) => r.status === "different").length;
+  const unknown = rows.filter((r) => r.status === "unknown").length;
   return (
-    <section className="migration-issue" role="alert" aria-label="迁移失败诊断">
+    <details className="business-comparison">
+      <summary>迁移前后数量对比 · {rows.length - changes - unknown} 项一致
+        {(changes > 0 || unknown > 0) && <span> · {changes} 项差异，{unknown} 项未核对</span>}
+      </summary>
+          <p>这里对比停写期间的记录数。请另行核对授权、用户权限、看板和同步结果，并在 DataEase 中测试外部数据源连接和预览。</p>
+      {rows.some((r) => r.label === "角色" && r.status === "different" && r.target > r.source) && (
+        <p>V3 会为缺少「数据分析师」的组织补建该角色。请核对新增角色及原有授权。</p>
+      )}
+      <table>
+        <thead><tr><th>业务对象</th><th>V2 源端</th><th>V3 目标</th><th>数量对比</th></tr></thead>
+        <tbody>{rows.map((r) => (
+          <tr key={r.label} className={r.status !== "equal" ? "needs-review" : undefined}>
+            <td>{r.label}</td><td>{r.source ?? "—"}</td><td>{r.target ?? "—"}</td>
+            <td>{r.status === "equal" ? "一致" : r.status === "unknown" ? "未核对" : "有差异"}</td>
+          </tr>
+        ))}</tbody>
+      </table>
+    </details>
+  );
+}
+
+function TaskIssue({ task, canRecover, target, protection, recoveryProgress, retryingProtection, blockers, resources, onInspect }) {
+  const openLogs = useContext(OpenPlatformLogs);
+  const reference = task.failureDiagnostic?.reference || task.failureLogReference;
+  const { reason, advice } = failureSummary(task);
+  const uncertain = task.state === "reconciliation_required";
+  const checkFailed = blockers.length > 0;
+  const rollbackError = !task.upgradeRecovered && task.upgradeRollbackError;
+  const guide = recoveryGuide(task, { backup: protection, canRecover, recoveryProgress, target });
+  const cause = uncertain ? guide.summary : checkFailed
+    ? blockers.slice(0, 2).join(" ") + (blockers.length > 2 ? ` 另有 ${blockers.length - 2} 项未通过，详见日志。` : "")
+    : reason;
+  const impact = guide || rollbackError ? ""
+    : checkFailed ? "运行核验未通过，请核对目标服务。"
+    : migrationImpact(task)
+      || (task.serviceRecoveryError ? `恢复目标服务失败，${task.serviceRecoveryError}`
+      : task.targetServiceRecovered ? "未写入目标数据，服务状态已恢复。"
+      : task.kind === "backup" ? (task.backupId ? "备份已校验入库。" : "请核对备份是否入库。") + (task.backupServiceResult || "请核对应用状态。")
+      : task.kind === "uninstall" ? "实例登记已保留，请核对容器和归档状态。"
+      : task.dataChanged ? "目标已发生变更，未自动回退。" : "");
+  const next = guide ? guide.action : rollbackError ? (canRecover
+      ? "排除回退故障后，点击「还原目标保护备份」。" : "请在实例管理中核对当前状态。")
+    : checkFailed ? blockers.some(item => item.includes("截图服务（api）未运行"))
+      ? "检查截图服务的启动日志，恢复服务后重新核验。"
+      : "按日志处理未通过的检查项后重试。"
+    : canRecover
+      ? retryingProtection ? "排除故障后可重试还原原任务的保护备份。" : "如需回退，点击「还原目标保护备份」。"
+      : task.incompleteDeployment ? "如需重试，先在实例详情中卸载本次未完成的部署。"
+      : task.kind === "install" && task.deploymentStarted ? "重试前请检查本次安装创建的容器和目录。"
+      : task.kind === "automation" ? "刷新自动任务列表，核对调度状态。已启动的任务可能仍在执行。"
+      : task.dataChanged && task.currentTarget === false ? "当前部署已变化，请核对实例和恢复点。"
+      : task.dataChanged && !task.upgradeRecovered && target && !target.recoveryRequired ? "当前状态见实例管理。"
+      : task.dataChanged ? "请先核对目标和保护备份，避免重复覆盖。" : "";
+  return (
+    <section className="migration-issue" role="alert" aria-label="任务失败诊断">
       <div className="migration-issue-head">
-        <strong>失败 · {task.failureStage || diagnostic?.step || "迁移"}{diagnostic?.code && <span> · {diagnostic.code}</span>}</strong>
-        {diagnostic?.reference && openLogs && (
-          <button type="button" className="link" onClick={() => openLogs(diagnostic.reference)}>查看对应平台日志</button>
-        )}
+        <strong>{cause}</strong>
+        <div className="task-issue-links">
+          {resources.map(({ type, id, label }) => (
+            <button type="button" key={id} className="link" onClick={() => onInspect(type, id)}>{label}</button>
+          ))}
+          {reference && openLogs && <button type="button" className="link" onClick={() => openLogs(reference)}>查看平台日志</button>}
+        </div>
       </div>
-      <div className="migration-issue-reason">{diagnostic?.reason || task.failureReason || task.error}</div>
-      {diagnostic?.check && <div className="migration-observation">{diagnostic.check}</div>}
-      <div><b>影响</b>{task.migrationImpact}</div>
-      {(diagnostic?.advice || recovery) && <div><b>建议</b>{diagnostic?.advice}{recovery}</div>}
+      {impact && <div><b>影响</b>{impact}</div>}
+      {uncertain && task.upgradeRollbackError && reason && <div><b>升级失败原因</b>{reason}</div>}
+      {guide && !uncertain && <div><b>恢复</b>{guide.summary}</div>}
+      {rollbackError && !uncertain && !recoveryProgress && !task.interruptedStage && <div><b>回退失败</b>{rollbackError}</div>}
+      {(next || (!guide && advice)) && <div><b>建议</b>{!guide && !checkFailed && !rollbackError && advice}{next}</div>}
     </section>
   );
 }
@@ -828,6 +951,9 @@ function MigrationIssue({ task, canRecover, target }) {
 export function TaskDialog({
   task,
   state,
+  activeTargetTask,
+  onOpenTask,
+  onInspect,
   initialStage,
   onClose,
   onRefresh,
@@ -837,35 +963,26 @@ export function TaskDialog({
   onAutomation,
   onInstanceAdmin,
 }) {
-  const [releaseChoice, setReleaseChoice] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const acceptance = task.acceptance || {};
-  const plannedInstall = task.kind === "install" && !!task.installAccess;
-  const plannedMigration = task.kind === "migrate" && !!task.migrationAccess;
-  const releaseMode = plannedMigration ? acceptance.releaseMode ?? task.migrationAccess
-    : releaseChoice ?? acceptance.releaseMode ?? "isolated";
-  const installedPort = plannedInstall && task.targetInstanceSnapshot?.port;
-  const businessEntry = task.targetInstanceSnapshot?.port ? `业务端口 ${task.targetInstanceSnapshot.port}` : "业务入口";
-  const acceptanceReady = acceptance.automatedPassed === true;
+  const rehearsal = task.restorePurpose === "rehearsal";
+  const port = task.targetInstanceSnapshot?.port;
   const running = taskInProgress(task);
   const uninstalling = state.tasks.some((item) => item.kind === "uninstall" && item.targetId === task.targetId
     && ["queued", "running", "reconciliation_required", "reconciling"].includes(item.state));
   const awaitingDecision = task.status === "待验收" && !uninstalling;
   const registeredTarget = task.currentTarget === false ? null
     : state.instances.find((item) => item.id === task.targetId);
+  const currentChange = registeredTarget?.latestChangeTaskId === task.id;
   const target = registeredTarget || task.targetInstanceSnapshot;
-  const migrationReminder = task.sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
-    ? "请核对迁移结果和 V3 企业授权。自动核验不含授权检查。"
-    : "请确认迁移结果。";
-  const retryInstall = plannedInstall && awaitingDecision && registeredTarget?.status === "待验收"
-    && registeredTarget.accessMode === "isolated";
-  const execute = async (action, mode = releaseMode) => {
+  const enterpriseMigration = task.kind === "migrate" &&
+    (task.sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER);
+  const retry = awaitingDecision && registeredTarget?.status === "待验收" && !registeredTarget.needsComposeRestart;
+  const execute = async () => {
     setBusy(true);
     setError("");
     try {
-      await post(`/tasks/${task.id}/acceptance/${action}`, action === "complete"
-        ? { releaseMode: mode, confirmRelease: true } : {});
+      await post(`/tasks/${task.id}/retry-verification`);
       await onRefresh();
     } catch (error) {
       setError(error);
@@ -873,21 +990,53 @@ export function TaskDialog({
       setBusy(false);
     }
   };
-  const protectionId = task.targetBackupId || task.protectionBackups?.targetId;
+  // A failed protection restore must keep the original operation's backup and
+  // rollback package, including when the retry failed before its first write.
+  const retryingProtection = task.kind === "restore" && task.state === "failed"
+    && (task.inheritedProtectionTaskId || task.protectionTaskId);
+  const protectionTask = retryingProtection
+    ? state.tasks.find((item) => item.id === retryingProtection && item.targetId === task.targetId
+      && item.targetBackupId === (task.targetBackupId || task.backupId))
+    : task;
+  const protectionId = protectionTask?.targetBackupId || protectionTask?.protectionBackups?.targetId;
   const protection = state.backups.find((item) => item.id === protectionId);
-  const canRecover = registeredTarget?.recoveryRequired && task.status === "失败" && task.dataChanged
-    && protection && protection.restoreMode !== "manual"
-    && state.tasks.find((item) => item.targetId === task.targetId && item.currentTarget !== false && item.dataChanged)?.targetBackupId === protectionId;
+  const canRecover = !activeTargetTask && protectionTask && currentProtection(state, protectionTask.id, registeredTarget, protection);
+  const recovering = registeredTarget && protectionTask && activeTargetTask?.kind === "restore"
+    && activeTargetTask.targetId === task.targetId && activeTargetTask.protectionTaskId === protectionTask.id;
+  const restored = protectionTask && protectionId && state.tasks.find(item => item.kind === "restore"
+    && item.state === "succeeded" && item.targetId === task.targetId && item.backupId === protectionId
+    && (item.protectionTaskId === protectionTask.id
+      || (task.kind === "migrate" && task.state === "succeeded" && ["recovery", "disaster"].includes(item.restorePurpose)
+        && item.scope === "整体备份" && !item.protectionTaskId)));
+  const recoveryProgress = recovering ? `已发起目标保护备份还原，当前状态为「${activeTargetTask.status}」。`
+    : restored ? "已用本任务的保护备份完成还原。" : "";
   const requiresReconciliation = task.state === "reconciliation_required";
-  const migrationIssue = task.kind === "migrate" && task.state === "failed" && task.migrationImpact;
-  const showAdminPassword = ["install", "migrate", "restore"].includes(task.kind)
+  const blockers = blockedAcceptance(task);
+  const showIssue = blockers.length > 0 || requiresReconciliation || task.state === "failed"
+    && (task.failureDiagnostic || task.failureReason || task.migrationImpact || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
+  const resources = [];
+  if (showIssue && onInspect && protection && task.kind === "upgrade")
+    resources.push({ type: "backup", id: protection.id, label: "查看保护备份" });
+  if (showIssue && onInspect && task.failureStage === "复核两端保护备份") {
+    for (const [id, label] of [[task.sourceBackupId, "查看 V2 备份"], [task.targetBackupId, "查看 V3 备份"]]) {
+      if (id && state.backups.some(item => item.id === id))
+        resources.push({ type: "backup", id, label });
+    }
+  }
+  if (showIssue && onInspect && task.packageSnapshot?.id && /离线包|介质文件|解包文件/.test(task.failureReason)) {
+    const media = state.packages.find(item => item.id === task.packageSnapshot.id);
+    if (media) resources.push({ type: "media", id: media.id, label: "查看离线包 " + (media.version || "") });
+  }
+  const showAdminPassword = currentChange && ["install", "migrate", "restore"].includes(task.kind)
     && registeredTarget?.canViewDataEaseAdmin;
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
-  const contextActions = (canRecover || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminReset) ? (
+  const contextActions = (canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminReset) ? (
     <>
+      {recovering && <Button onClick={() => onOpenTask(activeTargetTask.id)}>查看恢复进度</Button>}
+      {restored && !recovering && <Button onClick={() => onOpenTask(restored.id)}>查看还原任务</Button>}
       {canRecover && (
-        <Button onClick={() => onRestore(protection, task.targetId, task.id, task.rollbackPackageId)}>
-          还原目标保护备份
+        <Button onClick={() => onRestore(protection, task.targetId, protectionTask.id, protectionTask.rollbackPackageId)}>
+          {retryingProtection ? "重试还原目标保护备份" : "还原目标保护备份"}
         </Button>
       )}
       {requiresReconciliation && (
@@ -895,7 +1044,7 @@ export function TaskDialog({
       )}
       {awaitingDecision && (
         <Button disabled={busy} onClick={() => onAbort(task)}>
-          {task.v2ComponentUpgrade ? "回退并结束验收" : "停止并结束验收"}
+          {task.v2ComponentUpgrade || task.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
         </Button>
       )}
       {showAdminPassword && <Button onClick={() => onInstanceAdmin(registeredTarget, "initial-admin")}>查看管理员密码</Button>}
@@ -914,20 +1063,13 @@ export function TaskDialog({
         busy={busy}
         className="task-dialog"
         footer={
-          <OperationFooter contextActions={contextActions} busyLabel={busy ? "正在提交验收" : null}>
+          <OperationFooter contextActions={contextActions} busyLabel={busy ? "正在提交核验" : null}>
             <Button disabled={busy} onClick={onClose}>
               关闭
             </Button>
-            {retryInstall && (
-              <Button primary disabled={busy} onClick={() => execute("complete")}>
-                {releaseMode === "open" ? "重新核验并开放" : "重新核验并保持隔离"}
-              </Button>
-            )}
-            {awaitingDecision && !plannedInstall && (
-              <Button primary disabled={busy || !acceptanceReady} onClick={() => execute("complete")}>
-                {plannedMigration
-                  ? releaseMode === "open" ? "确认验收并开放" : "确认验收并保持隔离"
-                  : releaseMode === "open" ? "完成验收并开放访问" : "完成验收，保持隔离"}
+            {retry && (
+              <Button primary disabled={busy} onClick={() => execute()}>
+                重新核验
               </Button>
             )}
           </OperationFooter>
@@ -935,8 +1077,8 @@ export function TaskDialog({
       >
         <div className="task-dialog-content">
           <div className="task-summary">
-            <Badge tone={running ? "blue" : task.status === "失败" ? "red" : task.status === "成功" ? "green" : "amber"}>
-              {task.status || "未知"}
+            <Badge tone={running ? "blue" : task.status === "失败" ? "red" : taskResult(task) === "成功" ? "green" : "amber"}>
+              {taskResultLabel(task) || "未知"}
             </Badge>
             <dl>
               {(task.kind === "migrate" ? [
@@ -953,54 +1095,35 @@ export function TaskDialog({
           </div>
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
-            {migrationIssue
-              ? <MigrationIssue task={task} canRecover={canRecover} target={registeredTarget} />
-              : task.upgradeRecovered
-              ? <Notice>已回退到升级前的版本和数据，实例保持隔离运行。</Notice>
-              : task.error && <Notice tone="red">{task.error}</Notice>}
-            {((task.status === "失败" && !migrationIssue && !task.upgradeRecovered && !["release", "backup", "check", "service", "uninstall"].includes(task.kind)) ||
-              task.state === "reconciliation_required") && (
-              <Notice tone="amber">
-                {task.state === "reconciliation_required"
-                  ? "执行是否结束尚未确认，请先核查现场状态，暂不重试或恢复。"
-                  : task.kind === "automation"
-                    ? "自动任务变更未完成。请刷新实时清单核对调度状态，已经开始的任务可能继续执行。"
-                  : task.pendingTargetRemoved
-                    ? "未创建 V3，已撤销临时登记。核对源 V2 状态并处理失败原因后可重试。"
-                  : task.sameHostMigration
-                    ? "源 V2 数据保留。请在实例管理核对源应用状态，必要时启动原 V2。若已创建独立 V3，可检查失败日志后卸载该 V3 再重试。"
-                  : task.incompleteDeployment
-                    ? "如需重试，请先在实例详情中核对目标，选择「卸载 DataEase」归档本次部署。服务器将保留，可重新安装或还原。"
-                  : task.dataChanged
-                    ? canRecover
-                      ? "目标已发生变更，未自动回滚。可使用本任务保留的目标保护备份恢复变更前状态。"
-                      : registeredTarget && !registeredTarget.recoveryRequired
-                        ? "目标已完成后续处理。当前状态见实例管理。"
-                        : "请核对目标状态与可用恢复点。"
-                    : "请核对失败原因和实例状态，再重新发起操作。"}
-              </Notice>
-            )}
-            {task.kind === "release" && task.state === "succeeded" && (
-              <Notice>业务入口已开放并通过核验，自动任务保持暂停。</Notice>
-            )}
-            {task.state === "succeeded" &&
-              ["migrate", "restore", "install", "upgrade", "plugin"].includes(
-                task.kind,
-              ) && (
+            {showIssue ? (
+              <TaskIssue task={task} canRecover={canRecover} target={registeredTarget} protection={protection} recoveryProgress={recoveryProgress}
+                retryingProtection={retryingProtection} blockers={blockers} resources={resources} onInspect={onInspect} />
+            ) : task.error && <Notice tone="red">{task.error}</Notice>}
+            <BusinessComparison rows={task.businessComparison} />
+            {task.state === "succeeded" && ["migrate", "restore", "install", "upgrade", "plugin"].includes(task.kind) && (
+              !currentChange ? (
                 <Notice>
-                  {task.restorePurpose === "rehearsal" ? "演练已通过，业务入口关闭，自动任务继续暂停。"
-                    : acceptance.releaseMode === "open"
-                      ? installedPort ? `安装完成，业务端口 ${installedPort} 已开放。自动任务保持暂停。` : "业务入口已开放，可按需恢复自动任务。"
-                      : plannedInstall
-                        ? "安装完成，业务端口保持关闭。需要时可在实例管理中点击「开放业务访问」。"
-                        : "已保持隔离运行，业务入口关闭，自动任务继续暂停。"}
-                  {task.acceptance?.releaseMode === "open" && registeredTarget?.canManageAutomation && onAutomation && (
+                  {restored ? "目标实例已还原到本次迁移前的状态。"
+                    : "目标实例已有后续变更，请在实例管理中查看当前状态。"}
+                </Notice>
+              ) : (
+                <Notice>
+                  {rehearsal ? "演练核验通过，自动任务保持暂停。" : "运行核验通过，自动任务在本次操作结束时已暂停。"}
+                  {port && !registeredTarget?.needsComposeRestart && `业务端口 ${port}。`}
+                  {task.kind === "migrate" && (
+                    <span>
+                      {enterpriseMigration && "若只有 admin 能登录，请用 admin 核对 V3 企业授权，失效时导入 V3 授权文件。"}
+                      请核对 V3 用户权限、仪表板和数据源，再恢复自动任务。
+                    </span>
+                  )}
+                  {!activeTargetTask && registeredTarget?.canManageAutomation && onAutomation && (
                     <Button small onClick={() => onAutomation(task.targetId)}>
                       管理自动任务
                     </Button>
                   )}
                 </Notice>
-              )}
+              )
+            )}
             {task.automationResult && (
               <>
                 <Notice>
@@ -1016,58 +1139,12 @@ export function TaskDialog({
               </>
             )}
             {task.status === "待验收" && uninstalling && <Notice>该实例正在处理卸载，请在任务中心查看卸载任务。</Notice>}
-            {retryInstall && releaseMode === "open" && (
-              <Button small disabled={busy} onClick={() => execute("complete", "isolated")}>
-                重新核验并保持隔离
-              </Button>
+            {awaitingDecision && registeredTarget?.needsComposeRestart && (
+              <Notice tone="amber">该任务使用旧版端口配置。请终止任务，核对网络后重新执行。</Notice>
             )}
-            {awaitingDecision && plannedMigration && (
-              <Notice tone={acceptanceReady ? "blue" : "amber"}>
-                {!acceptanceReady ? (
-                  <>
-                    请先处理未通过的核验项，业务验收尚未完成。
-                    <Button small disabled={busy} onClick={() => execute("check")}>重新核验</Button>
-                  </>
-                ) : releaseMode === "open" ? (
-                  <>
-                    {migrationReminder}复核通过后开放 V3 {businessEntry}，自动任务保持暂停。
-                    {task.stages?.some((stage) => stage.status === "failed") && (
-                      <Button small disabled={busy} onClick={() => execute("complete", "isolated")}>
-                        改为验收并保持隔离
-                      </Button>
-                    )}
-                  </>
-                ) : task.restorePurpose === "rehearsal"
-                  ? migrationReminder + "演练环境继续隔离，自动任务保持暂停。"
-                  : migrationReminder + "V3 将保持隔离，之后可在实例管理中开放业务访问。"}
-              </Notice>
-            )}
-            {awaitingDecision && !plannedInstall && !plannedMigration && (
-              <section className="lc-acceptance">
-                <h3>{task.restorePurpose === "rehearsal" ? "演练验收" : "验收后的访问策略"}</h3>
-                {task.kind === "restore" && !registeredTarget?.canViewDataEaseAdmin && (
-                  <p>{task.restoredAdminAccount ? "请使用备份时的 DataEase 管理员密码。" : "请使用还原前的 DataEase 管理员密码。"}
-                    {showAdminReset && "忘记密码可在此重置。"}</p>
-                )}
-                {!acceptanceReady && (
-                  <div className="button-row">
-                    <Button disabled={busy} onClick={() => execute("check")}>重新核验</Button>
-                  </div>
-                )}
-                {task.restorePurpose !== "rehearsal" && <Field label="访问策略">
-                  <Select aria-label="验收后的访问策略" value={releaseMode}
-                    onChange={(event) => setReleaseChoice(event.target.value)}>
-                    <option value="isolated">保持隔离</option>
-                    <option value="open">开放业务访问</option>
-                  </Select>
-                </Field>}
-                <Notice>
-                  {task.restorePurpose === "rehearsal" ? "验收后继续隔离运行，业务入口关闭。" : releaseMode === "open"
-                    ? "复核运行条件后切换至正式网络，按部署配置发布业务入口。切换会重建应用及相关容器，并等待入口核验通过。"
-                    : "保留当前隔离网络和端口限制，应用继续运行，业务入口保持关闭。"}
-                  自动任务继续暂停。
-                </Notice>
-              </section>
+            {awaitingDecision && task.kind === "restore" && !registeredTarget?.canViewDataEaseAdmin && (
+              <p>{task.restoredAdminAccount ? "请使用备份时的 DataEase 管理员密码。" : "请使用还原前的 DataEase 管理员密码。"}
+                {showAdminReset && "忘记密码可在此重置。"}</p>
             )}
             <ErrorNotice error={error} />
             <details className="task-compact-meta">
@@ -1109,6 +1186,8 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
   const unchanged = catalog && (selected.length
     ? catalog.jobs.every((job) => Boolean(job.enabled) === selected.includes(job.id))
     : alreadyPaused);
+  const pausing = catalog && !unchanged && (!selected.length ||
+    catalog.jobs.some((job) => job.enabled && !selected.includes(job.id)));
   const updateSelection = (selection) => {
     setConfirmName("");
     setSelected(selection);
@@ -1130,20 +1209,20 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
     <Modal title="管理自动任务" busy={busy} busyLabel={progress ? null : "读取实际调度状态"} onClose={onClose} actions={<>
       <Button disabled={busy} onClick={onClose}>取消</Button>
       <Button disabled={busy} onClick={load}>刷新实际状态</Button>
-      <Button primary disabled={busy || !catalog || unchanged || confirmName !== instance.name} onClick={confirm}>
-        {unchanged ? (selected.length ? "未更改选择" : "已全部暂停") : selected.length ? "确认恢复所选任务" : "确认全部暂停"}
+      <Button primary disabled={busy || progress?.state === "uncertain" || !catalog || unchanged || confirmName !== instance.name} onClick={confirm}>
+        {unchanged ? (selected.length ? "未更改选择" : catalog?.runningJobs > 0 ? "已暂停后续调度" : "已全部暂停") : selected.length ? "确认恢复所选任务" : "确认全部暂停"}
       </Button>
     </>}>
       <Facts rows={[["操作实例", instance.name], ["环境", instance.environment || instance.tag || "—"], ["服务器", instance.host || "—"]]} />
       <ErrorNotice error={error} />
       {catalog && <>
         <Notice>
-          仅恢复已在 DataEase 启用且已注册的计划任务。取消选择会暂停后续调度，不会取消已经开始的任务。
-          恢复时跳过积压时点；同步将写入目标数据源，报告与告警可能向原接收人发送消息。
+          {alreadyPaused && catalog.runningJobs > 0 && <>后续调度已暂停，仍有 {catalog.runningJobs} 个任务在执行。确认恢复后会等待它们结束，最多等 2 分钟。<br /></>}
+          仅勾选的任务会按计划执行，错过的任务不会补跑。同步会写入目标数据源，报告和告警可能发给原接收人。
         </Notice>
         <div className="automation-selection-heading">
           <strong>已选择 {selected.length} 项</strong>
-          <Button small disabled={!selected.length} onClick={() => updateSelection([])}>全部保持暂停</Button>
+          <Button small disabled={!selected.length} onClick={() => updateSelection([])}>清空选择</Button>
         </div>
         {Object.entries(automationLabels).filter(([category]) => category !== "unsupported").map(([category, label]) => {
           const jobs = catalog.jobs.filter((job) => job.category === category);
@@ -1154,7 +1233,7 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
                 onChange={(checked) => updateSelection(checked ? [...selected, job.id] : selected.filter((id) => id !== job.id))}>
                 {job.name}
               </Check>
-              <Badge tone={job.enabled ? "green" : "gray"}>{job.enabled ? "已恢复调度" : "保持暂停"}</Badge>
+              <Badge tone={job.enabled ? "green" : "gray"}>{job.enabled ? "已获调度授权" : "保持暂停"}</Badge>
               <p className="muted">{job.available ? `任务 ${job.taskId} · 下一计划时点 ${job.nextRunAt ? new Date(job.nextRunAt).toLocaleString("zh-CN", { hour12: false }) : "—"}` : job.reason}</p>
             </div>) : <p className="muted">未发现已注册的{label}计划。</p>}
           </section>;
@@ -1162,7 +1241,11 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
         {catalog.jobs.some((job) => job.category === "unsupported") && (
           <p className="muted">另有 {catalog.jobs.filter((job) => job.category === "unsupported").length} 项系统或暂不支持的计划，继续保持暂停。</p>
         )}
-        <Notice>应用重启后恢复授权失效，所有自动任务重新暂停；刷新本页可核对实际状态。停用、过期或缺少有效企业授权的任务，请先在 DataEase 处理。</Notice>
+        {pausing
+          ? <Notice tone="amber">{selected.length
+            ? "核验通过前仍按原计划执行。需要先暂停全部任务时，请清空选择并确认暂停。"
+            : "先暂停后续调度，再核验结果。已开始的任务会继续运行。"}</Notice>
+          : <Notice>应用重启后，所有自动任务会重新暂停。任务已停用、过期或缺少企业授权时，请先在 DataEase 处理。</Notice>}
         {!unchanged && <Field label={`输入“${instance.name}”确认目标`} value={confirmName}
           onChange={(event) => setConfirmName(event.target.value)} autoComplete="off" />}
       </>}

@@ -12,7 +12,6 @@ import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 
-import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.SecureRandom;
@@ -28,12 +27,18 @@ final class OfflineComposeInstaller {
     private static final String BASE64_OPTION = "-XX:-UseBASE64Intrinsics";
     private static final String VENDOR_TOOL_OPTIONS = "${JAVA_TOOL_OPTIONS:-} " + BASE64_OPTION;
 
-    static List<String> stageTitles(boolean upgrade) {
-        return List.of(PREPARE_IMAGES, WRITE_CONFIG, verifyEnvironmentStage(upgrade));
+    private static final Map<String, String> V3_SYNC_ENV = Map.of(
+            "DE_SYNC_AUTH_ENABLED", "${DE_SYNC_AUTH_ENABLED:-false}",
+            "DE_SYNC_AUTH_SECRET", "${DE_SYNC_AUTH_SECRET:-}",
+            "JAVA_TOOL_OPTIONS", VENDOR_TOOL_OPTIONS);
+    private static final String REPORT_MOUNT = "/data/report-artifacts:/opt/dataease3.0/data/report-artifacts";
+
+    static List<String> stageTitles(boolean upgrade, boolean external) {
+        return List.of(PREPARE_IMAGES, WRITE_CONFIG, verifyEnvironmentStage(upgrade, external));
     }
 
-    private static String verifyEnvironmentStage(boolean upgrade) {
-        return upgrade ? "核对升级环境" : "启动并核对内置 MySQL";
+    private static String verifyEnvironmentStage(boolean upgrade, boolean external) {
+        return upgrade ? "核对升级环境" : external ? "核对外部 MySQL 配置" : "启动并核对内置 MySQL";
     }
 
     private final HostCommands host;
@@ -54,60 +59,144 @@ final class OfflineComposeInstaller {
         String app = text(instance, "applicationService", "");
         String mysql = text(instance, "databaseService", "");
         boolean patch = !rollback && DataEaseOfflinePackage.supportsV2ComponentUpgrade(current, next);
+        boolean gateway = rollback ? DataEaseOfflinePackage.supportsGatewayUpgrade(next, current)
+                : DataEaseOfflinePackage.supportsGatewayUpgrade(current, next);
+        boolean v2Gateway = gateway && DataEaseOfflinePackage.v2GatewayRelease(rollback ? current : next);
+        if (!before.keySet().equals(after.keySet()))
+            throw new IllegalArgumentException("两份离线包的配套服务不同，无法原地升级。");
         for (var entry : before.entrySet()) {
             String service = entry.getKey();
             var image = entry.getValue();
             var replacement = after.get(service);
             if (!Set.of(app, "task-actuator").contains(service) && !(patch && service.equals(mysql))
+                    && !(gateway && service.equals("apisix")) && !(v2Gateway && service.equals("api"))
                     && (!Objects.equals(image.get("reference"), replacement.get("reference"))
                         || !Objects.equals(image.get("id"), replacement.get("id")))) {
-                String name = service.equals(mysql) ? "内置 MySQL" : service;
+                if ("apisix".equals(service))
+                    throw new IllegalArgumentException("不支持此 APISIX 版本变更（"
+                            + image.get("reference") + " → " + replacement.get("reference") + "）。请使用原厂离线升级流程。");
+                String name = service.equals(mysql) ? "内置 MySQL" : service.equals("api") ? "截图服务" : service;
                 throw new IllegalArgumentException("此次版本变更涉及 " + name + " 镜像（"
                         + image.get("reference") + " → " + replacement.get("reference") + "），请使用 DataEase 原厂离线升级流程。");
             }
         }
-        if (!patch && !deploymentInputs(current).equals(deploymentInputs(next)))
-            throw new IllegalArgumentException("此升级会改变原厂配置、网关文件或 JDBC 驱动。请使用原厂升级流程。");
+        if (!patch) verifyDeploymentInputs(deploymentInputs(current, gateway, v2Gateway), deploymentInputs(next, gateway, v2Gateway));
+        verifyVendorRuntime(current, next, instance, credentials, rollback, gateway);
+        if (gateway && !rollback) {
+            if (v2Gateway) verifyPortReset(instance, credentials);
+            else verifyGatewayDriver(current, instance, credentials);
+        }
+        if (patch) new V2PatchUpgrade(host, compose, database).verifySource(instance, credentials);
+    }
+
+    // Test the installed Compose renderer before stopping any service. Old versions do
+    // not understand !reset and would otherwise leave the application port exposed.
+    private void verifyPortReset(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        String overlay = "services:\n  dataease:\n    ports: !reset []";
+        String rendered = host.capture(instance, credentials, "printf '%s\\n' " + quote(overlay) + " | ("
+                + compose.command(instance) + " -f - config --format json 2>/dev/null) || true");
+        if (rendered.isBlank() || !json.readTree(rendered).path("services").path("dataease").path("ports").isEmpty())
+            throw new IllegalArgumentException("当前 Compose 无法取消 8100 映射，请更新 Docker Compose 后再升级。");
+    }
+
+    private static void verifyDeploymentInputs(Map<String, Object> before, Map<String, Object> after) {
+        var files = new TreeSet<>(before.keySet());
+        files.addAll(after.keySet());
+        for (String file : files) {
+            if (before.containsKey(file) && after.containsKey(file) && Objects.equals(before.get(file), after.get(file))) continue;
+            String item = switch (file) {
+                case "gatewayOnly" -> "网关端口映射";
+                case "install.conf" -> "install.conf 默认参数";
+                default -> VENDOR_COMPOSE_FILES.contains(file) ? file
+                        : file.startsWith("dataease/apisix/") ? "APISIX 网关文件"
+                        : file.contains("drivers/") ? "JDBC 驱动" : "部署模板";
+            };
+            throw new IllegalArgumentException("两个离线包的" + item + "不同，无法保留原配置。请使用原厂离线升级流程。");
+        }
+    }
+
+    // During a rollback the override may already point back to the old release
+    // while its stopped containers still use the other release's images.
+    void verifyGatewayResume(Map<String, Object> original, Map<String, Object> upgraded,
+            Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        if (!DataEaseOfflinePackage.supportsGatewayUpgrade(original, upgraded)
+                || !Objects.equals(original.get("version"), instance.get("version"))
+                || !Objects.equals(original.get("arch"), instance.get("arch"))
+                || !Objects.equals(original.get("arch"), upgraded.get("arch")))
+            throw new IllegalArgumentException("回退版本或架构与原网关升级任务不一致。");
+        verifyVendorRuntime(original, upgraded, instance, credentials, true, true);
+    }
+
+    private void verifyVendorRuntime(Map<String, Object> current, Map<String, Object> other,
+            Map<String, Object> instance, Map<String, String> credentials, boolean rollback, boolean gateway) throws Exception {
+        var before = vendorImages(current, instance);
+        var after = vendorImages(other, instance);
+        String app = text(instance, "applicationService", "");
         var live = compose.config(instance, credentials);
         if (!Boolean.TRUE.equals(live.get("_vendorEnterprise")) || !Objects.equals(live.get("name"), instance.get("composeProject")))
             throw new IllegalArgumentException("无法确认受管企业版 Compose 项目。");
         String architecture = text(instance, "arch", "");
         if (!(live.get("services") instanceof Map<?, ?> services) || !before.keySet().equals(services.keySet()))
             throw new IllegalArgumentException("实际 Compose 服务组成与当前版本离线包不一致。");
+        var currentImages = inspectImages(instance, credentials, before.values());
         for (var entry : before.entrySet()) {
             String service = entry.getKey();
             var image = entry.getValue();
             if (!(services.get(service) instanceof Map<?, ?> definition)
                     || !Objects.equals(definition.get("image"), image.get("reference"))
-                    || !imageMatches(instance, credentials, image, architecture))
+                    || !imageMatches(currentImages, image, architecture))
                 throw new IllegalArgumentException("实际 " + service + " 镜像与当前版本离线包不一致，无法保证回退。");
             String container = compose.containerId(instance, credentials, service);
             Object activeImage = container.isBlank() ? null : compose.container(instance, credentials, container).get("Image");
-            boolean unchangedContainer = rollback && Set.of(app, "task-actuator").contains(service)
+            boolean unchangedContainer = rollback && (Set.of(app, "task-actuator").contains(service)
+                    || gateway && (service.equals("apisix") || service.equals("api") &&
+                            (DataEaseOfflinePackage.v2GatewayRelease(current) || DataEaseOfflinePackage.v2GatewayRelease(other))))
                     && (container.isBlank() || imageIdentityMatches(after.get(service), activeImage));
             if (!imageIdentityMatches(image, activeImage) && !unchangedContainer)
                 throw new IllegalArgumentException("实际 " + service + " 容器与当前版本离线包不一致，无法保证回退。");
         }
-        if (patch) new V2PatchUpgrade(host, compose, database).verifySource(instance, credentials);
+        managedReleaseLayout(instance, credentials, live);
     }
 
-    private Map<String, Object> deploymentInputs(Map<String, Object> pkg) throws Exception {
+    private Map<String, Object> deploymentInputs(Map<String, Object> pkg, boolean gateway, boolean v2Gateway) throws Exception {
+        // Compare everything except the exact settings reproduced by the release override.
+        boolean modern = gateway && !v2Gateway && !DataEaseOfflinePackage.gatewayUpgradeFrom(pkg).isEmpty();
+        boolean updatedV2 = v2Gateway && DataEaseOfflinePackage.v2GatewayRelease(pkg);
         Path root = Path.of(text(pkg, "contentRoot", ""));
         var result = new TreeMap<String, Object>();
+        if (v2Gateway && updatedV2 != DataEaseOfflinePackage.gatewayOnly(root))
+            throw new IllegalArgumentException("离线包的企业版端口设置与原厂升级规则不符。");
+        if (gateway && !v2Gateway) result.put("gatewayOnly", DataEaseOfflinePackage.gatewayOnly(root));
         var yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
         for (String file : VENDOR_COMPOSE_FILES) {
             Object data = yaml.load(Files.readString(MediaService.safeChild(root, "dataease/" + file)));
             var structure = json.convertValue(data, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
-            if (file.equals("docker-compose.yml") || file.equals("docker-compose-task.yml")) {
-                String name = file.equals("docker-compose.yml") ? "dataease" : "task-actuator";
+            String name = switch (file) {
+                case "docker-compose.yml" -> "dataease";
+                case "docker-compose-task.yml" -> "task-actuator";
+                case "docker-compose-apisix.yml" -> gateway ? "apisix" : null;
+                case "docker-compose-playwright.yml" -> v2Gateway ? "api" : null;
+                default -> null;
+            };
+            if (name != null) {
                 if (!(structure.get("services") instanceof Map<?, ?> services) || !(services.get(name) instanceof Map<?, ?> service))
-                    throw new IllegalArgumentException("无法核对离线包的应用与同步执行器配置。");
+                    throw new IllegalArgumentException("无法核对离线包的 " + name + " 配置。");
                 service.remove("image");
+                if (updatedV2 && Set.of("dataease", "task-actuator").contains(name)
+                        && (!(service.get("environment") instanceof Map<?, ?> env) || !env.remove("TZ", "Asia/Shanghai")))
+                    throw new IllegalArgumentException("V2.10.29 的 " + name + " 时区设置与原厂配置不符。");
+                if (modern && !name.equals("apisix") && !V3_SYNC_ENV.equals(service.remove("environment")))
+                    throw new IllegalArgumentException("离线包的 " + name + " 启动参数与原厂配置不符。");
+                if (modern && name.equals("dataease") && (!(service.get("volumes") instanceof List<?> mounts)
+                        || !mounts.remove("${DE_BASE}/dataease3.0" + REPORT_MOUNT)))
+                    throw new IllegalArgumentException("离线包的报告目录挂载与原厂配置不符。");
             }
             result.put(file, structure);
         }
+        String driver = modern ? "mariadb-java-client-3.3.7.jar" : "mariadb-java-client-3.3.6.jar";
         if (pkg.get("files") instanceof Map<?, ?> files) files.forEach((name, digest) -> {
             String file = String.valueOf(name);
+            if (gateway && !v2Gateway && (file.equals("drivers/" + driver) || file.equals("dataease/drivers/" + driver))) return;
             if (file.startsWith("dataease/templates/") && !file.equals("dataease/templates/version")
                     || file.startsWith("dataease/apisix/") || file.startsWith("dataease/bin/mysql/")
                     || file.startsWith("drivers/") || file.startsWith("dataease/drivers/"))
@@ -115,6 +204,8 @@ final class OfflineComposeInstaller {
         });
         var defaults = DataEaseOfflinePackage.vendorEnvironment(root.resolve("install.conf"));
         for (String key : List.of("DE_VERSION", "DE_TAG", "DE_IMAGE_TAG")) defaults.remove(key);
+        if (modern && !defaults.remove("DE_SYNC_AUTH_ENABLED", "false"))
+            throw new IllegalArgumentException("目标包的同步认证默认值与原厂配置不符。");
         result.put("install.conf", defaults);
         return result;
     }
@@ -129,6 +220,54 @@ final class OfflineComposeInstaller {
     }
 
     @SuppressWarnings("unchecked")
+    String requireInstallSpace(Map<String, Object> pkg, Map<String, Object> instance, Map<String, String> credentials,
+            String directory, boolean bootstrap) throws Exception {
+        Path content = Path.of(text(pkg, "contentRoot", ""));
+        boolean external = "external".equals(instance.get("dbMode"));
+        var images = (Map<String, Map<String, Object>>) pkg.get("images");
+        var required = new ArrayList<>(List.of(images.get("application")));
+        if (!external) required.add(images.get("database"));
+        if (pkg.get("enterpriseImages") instanceof Map<?, ?> extra)
+            required.addAll(((Map<String, Map<String, Object>>) extra).values());
+        var archives = new LinkedHashMap<String, Object>();
+        Map<String, String> local = bootstrap ? Map.of() : inspectImages(instance, credentials, required);
+        for (var image : required) {
+            if (imageMatches(local, image, text(pkg, "arch", ""))) continue;
+            if (instance.containsKey("sameHostSourceProject") && local.containsKey(image.get("reference")))
+                throw new IllegalArgumentException("同机目标存在同名但摘要不同的镜像。请先核对 V2 和 V3 离线包，不能覆盖源端镜像。");
+            archives.putIfAbsent(text(image, "archive", ""), image.get("dockerLoadBytes"));
+        }
+        var sizes = imageSpace(content, archives);
+        var docker = new ArrayList<UpgradeCapacity.Demand>();
+        if (bootstrap) {
+            String root = host.capture(instance, credentials, "if test -d /var/lib/docker; then echo /var/lib/docker; else echo /var/lib; fi");
+            docker.add(new UpgradeCapacity.Demand(path(root.strip()), "新 Docker 镜像盘", sizes.load()));
+            docker.add(new UpgradeCapacity.Demand("/opt", "离线运行时", 512 * UpgradeCapacity.MIB));
+        } else docker.addAll(UpgradeCapacity.dockerDemand(host, instance, credentials, sizes.load()));
+        var importing = new ArrayList<>(docker);
+        importing.add(new UpgradeCapacity.Demand("/tmp", "镜像中转", Math.max(sizes.transfer(),
+                (bootstrap ? 512 : 64) * UpgradeCapacity.MIB)));
+        var deploying = new ArrayList<>(docker);
+        // Plan for a fresh MySQL data directory, application configuration and initial logs.
+        deploying.add(new UpgradeCapacity.Demand(directory, external ? "安装目录与应用日志" : "安装目录与数据库初始化",
+                (external ? 1 : 2) * 1024 * UpgradeCapacity.MIB));
+        return UpgradeCapacity.requireInstallSpace(host, instance, credentials, importing, deploying)
+                + "。需导入 " + archives.size() + " 个镜像文件，含每个分区 512 MiB 余量。";
+    }
+
+    private record ImageSpace(long transfer, long load) {}
+
+    private static ImageSpace imageSpace(Path content, Map<String, Object> archives) throws Exception {
+        long transfer = 0, load = 0;
+        for (var archive : archives.entrySet()) {
+            long bytes = Files.size(MediaService.safeChild(content, archive.getKey()));
+            transfer = Math.max(transfer, bytes);
+            load = Math.addExact(load, UpgradeCapacity.dockerLoadEstimate(archive.getValue(), bytes));
+        }
+        return new ImageSpace(transfer, load);
+    }
+
+    @SuppressWarnings("unchecked")
     String requireUpgradeSpace(Map<String, Object> pkg, Map<String, Object> instance,
             Map<String, String> credentials, BackupService.UpgradeFootprint backup) throws Exception {
         Path content = Path.of(text(pkg, "contentRoot", ""));
@@ -137,25 +276,25 @@ final class OfflineComposeInstaller {
         if (ComposeManager.isVendorEnterprise(instance)) {
             var extra = (Map<String, Map<String, Object>>) pkg.get("enterpriseImages");
             required.add(extra.get("task-actuator"));
+            if (text(pkg, "version", "").startsWith("v3.") || DataEaseOfflinePackage.v2GatewayRelease(pkg))
+                required.add(extra.get("apisix"));
+            if (DataEaseOfflinePackage.v2GatewayRelease(pkg)) required.add(extra.get("api"));
         }
         boolean patch = ComposeManager.isVendorEnterprise(instance)
                 && DataEaseOfflinePackage.supportsV2ComponentUpgrade(text(instance, "version", ""), pkg);
         if (patch) required.add(images.get("database"));
         String architecture = text(instance, "arch", "");
         var archives = new LinkedHashMap<String, Object>();
+        var local = inspectImages(instance, credentials, required);
         for (var image : required) {
-            if (imageMatches(instance, credentials, image, architecture)) continue;
-            if (ComposeManager.isVendorEnterprise(instance) && imageTagExists(instance, credentials, image))
+            if (imageMatches(local, image, architecture)) continue;
+            if (ComposeManager.isVendorEnterprise(instance) && local.containsKey(image.get("reference")))
                 throw new IllegalArgumentException("服务器已有同名但摘要不同的升级镜像，请先核对镜像来源。");
             String archive = text(image, "archive", "");
             archives.putIfAbsent(archive, image.get("dockerLoadBytes"));
         }
-        long transfer = 0, load = 0;
-        for (var archive : archives.entrySet()) {
-            long bytes = Files.size(MediaService.safeChild(content, archive.getKey()));
-            transfer = Math.max(transfer, bytes);
-            load = Math.addExact(load, UpgradeCapacity.dockerLoadEstimate(archive.getValue(), bytes));
-        }
+        var sizes = imageSpace(content, archives);
+        long load = sizes.load(), transfer = sizes.transfer();
         String data = path(text(instance, "path", ""));
         long resources = backup.resources();
         var docker = UpgradeCapacity.dockerDemand(host, instance, credentials, load);
@@ -214,7 +353,14 @@ final class OfflineComposeInstaller {
         boolean vendorRelease = upgrade && ComposeManager.isVendorEnterprise(config);
         boolean patch = vendorRelease
                 && DataEaseOfflinePackage.supportsV2ComponentUpgrade(text(config, "version", ""), pkg);
-        if (!upgrade) {
+        boolean external = "external".equals(config.get("dbMode"));
+        boolean gatewayChange = false;
+        ReleaseLayout layout = ReleaseLayout.APPLICATIONS;
+        if (external) {
+            if (upgrade)
+                throw new IllegalArgumentException("外部 MySQL 仅支持全新安装。");
+            ExternalMySql.validate(config, credentials);
+        } else if (!upgrade) {
             if (!credentials.getOrDefault("dbUser", text(config, "dbUser", "")).equals("root"))
                 throw new IllegalArgumentException("内置 MySQL 安装请使用 root 管理账号");
             if (credentials.getOrDefault("dbPassword", "").length() < 8)
@@ -222,45 +368,79 @@ final class OfflineComposeInstaller {
             String database = text(config, "dbName", "");
             if (!database.matches("[A-Za-z][A-Za-z0-9_]{0,63}"))
                 throw new IllegalArgumentException("新数据库名称仅支持字母、数字与下划线");
-        } else if (!"已停止"
-                .equals(compose.inspect(config, new LinkedHashMap<>(credentials)).get("status")))
-            throw new IllegalArgumentException("升级前须确认应用停止");
+        } else {
+            var existing = OperationDiagnostic.at("识别 DataEase 部署",
+                    () -> compose.inspectDeployment(config, new LinkedHashMap<>(credentials)));
+            if (!"已停止".equals(existing.instance().get("status")))
+                throw new IllegalArgumentException("升级前须确认应用停止");
+            if (vendorRelease)
+                layout = managedReleaseLayout(existing.instance(), credentials, existing.composeConfig());
+            if (vendorRelease && (generation.equals("3.0") || DataEaseOfflinePackage.v2GatewayRelease(pkg) || layout.v2Gateway())) {
+                if (!(existing.composeConfig().get("services") instanceof Map<?, ?> services)
+                        || !(services.get("apisix") instanceof Map<?, ?> gateway))
+                    throw new IllegalStateException("无法确认已安装的 APISIX 网关。");
+                gatewayChange = !Objects.equals(gateway.get("image"), enterprise.get("apisix").get("reference"));
+                if (gatewayChange) {
+                    if (generation.equals("2.0")) layout = layout.switchV2Gateway(DataEaseOfflinePackage.v2GatewayRelease(pkg));
+                    else layout = DataEaseOfflinePackage.gatewayUpgradeFrom(pkg).isEmpty()
+                            ? ReleaseLayout.GATEWAY : ReleaseLayout.GATEWAY_UPGRADE;
+                }
+            }
+        }
         if (!upgrade) checkDirectory(config, credentials, target, false);
         String remote = "/tmp/deops-offline-" + UUID.randomUUID();
         host.run(config, credentials, "umask 077; mkdir " + quote(remote), line -> {});
         try {
-            Set<String> archives = new LinkedHashSet<>();
-            List<Map<String, Object>> requiredImages = new ArrayList<>(List.of(appImage));
-            if (vendorRelease) requiredImages.add(enterprise.get("task-actuator"));
-            else if (!upgrade) {
-                requiredImages.add(dbImage);
-                requiredImages.addAll(enterprise.values());
+            Map<String, List<String>> archives = new LinkedHashMap<>();
+            Map<String, Map<String, Object>> requiredImages = new LinkedHashMap<>();
+            requiredImages.put("DataEase", appImage);
+            if (vendorRelease) {
+                requiredImages.put("同步执行器", enterprise.get("task-actuator"));
+                if (generation.equals("3.0") || gatewayChange || layout.v2Gateway())
+                    requiredImages.put("APISIX", enterprise.get("apisix"));
+                if (generation.equals("2.0") && (gatewayChange || layout.v2Gateway()))
+                    requiredImages.put("截图服务", enterprise.get("api"));
+            } else if (!upgrade) {
+                if (!external) requiredImages.put("MySQL", dbImage);
+                enterprise.forEach((service, image) -> requiredImages.put(switch (service) {
+                    case "api" -> "截图服务";
+                    case "task-actuator" -> "同步执行器";
+                    case "apisix" -> "APISIX";
+                    case "etcd" -> "etcd";
+                    default -> throw new IllegalArgumentException("离线包中存在未识别的配套服务");
+                }, image));
             }
-            if (patch) requiredImages.add(dbImage);
+            if (patch) requiredImages.put("MySQL", dbImage);
             String arch = text(pkg, "arch", "");
-            boolean reusedImage = false;
-            for (Map<String, Object> image : requiredImages) {
-                if (imageMatches(config, credentials, image, arch)) reusedImage = true;
+            var local = inspectImages(config, credentials, requiredImages.values());
+            var reused = new ArrayList<String>();
+            for (var entry : requiredImages.entrySet()) {
+                var image = entry.getValue();
+                if (imageMatches(local, image, arch)) reused.add(entry.getKey());
                 else {
-                    if ((vendorRelease || config.containsKey("sameHostSourceProject")) && imageTagExists(config, credentials, image))
+                    if ((vendorRelease || config.containsKey("sameHostSourceProject")) && local.containsKey(image.get("reference")))
                         throw new IllegalStateException("目标服务器上的同名镜像与离线包不一致，已停止加载。");
-                    archives.add(text(image, "archive", ""));
+                    archives.computeIfAbsent(text(image, "archive", ""), key -> new ArrayList<>()).add(entry.getKey());
                 }
             }
-            if (reusedImage)
-                log.accept("已复用与离线包镜像 ID 和架构一致的本地镜像");
+            if (!reused.isEmpty())
+                log.accept("镜像 ID 和架构一致，已复用本机的 " + String.join("、", reused) + " 镜像。");
             int imported = 0;
-            for (String archive : archives) {
+            for (String archive : archives.keySet()) {
+                long started = System.nanoTime();
                 Path source = MediaService.safeChild(content, archive);
                 String staged = remote + "/" + UUID.randomUUID() + ".image";
-                String position = "镜像归档 " + (imported + 1) + " / " + archives.size();
+                String position = String.join("、", archives.get(archive)) + " 镜像 "
+                        + (imported + 1) + " / " + archives.size();
                 long size = Files.size(source);
+                log.accept("开始传输 " + position + "（" + (size / 1048576) + " MiB）。");
                 progress.detail("正在复制 " + position + "。");
                 host.upload(config, credentials, source, staged, transferred -> progress.detail(
                         "正在传输 " + position + "，已传 " + (transferred / 1048576)
                                 + " / " + (size / 1048576) + " MiB。"));
                 progress.detail("正在校验 " + position + " 的文件摘要。");
                 verifyCopy(config, credentials, MediaService.packageFileDigest(pkg, archive), staged);
+                log.accept(position + " 摘要校验通过，正在导入 Docker。");
                 progress.detail("正在将 " + position + " 导入目标 Docker。");
                 host.run(
                         config,
@@ -269,27 +449,48 @@ final class OfflineComposeInstaller {
                         line -> {});
                 host.run(config, credentials, "rm -- " + quote(staged), line -> {});
                 imported++;
+                log.accept(position + " 导入完成，传输和导入耗时 "
+                        + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。");
             }
-            for (Map<String, Object> image : requiredImages)
-                if (!imageMatches(config, credentials, image, arch))
-                    throw new IllegalStateException("离线镜像ID或实际架构不匹配，已阻止部署");
-            log.accept("已核对全部离线镜像 ID 及实际 CPU 架构");
+            // A docker load can replace tags other than the requested one. Re-read the whole set after any import.
+            if (imported > 0) local = inspectImages(config, credentials, requiredImages.values());
+            int verified = 0;
+            for (var entry : requiredImages.entrySet()) {
+                if (!imageMatches(local, entry.getValue(), arch))
+                    throw new IllegalStateException(entry.getKey() + " 镜像 ID 或实际架构不匹配，已阻止部署");
+                verified++;
+                progress.detail(entry.getKey() + " 镜像 ID 和架构匹配，已核验 " + verified + " / " + requiredImages.size() + "。");
+            }
+            log.accept("已核对全部 " + verified + " 个镜像的 ID 和实际 CPU 架构。");
             progress.complete("已核对 " + requiredImages.size() + " 个镜像的 ID 和架构，导入 "
                     + imported + " 个离线镜像归档。");
             progress.start(WRITE_CONFIG, 60);
             if (vendorRelease) {
                 compose.verifyStopped(config, credentials);
                 if (patch) {
+                    progress.beforeVendorSwitch();
                     progress.detail("保存旧版配置和 MySQL 数据目录，准备原厂补丁配置。");
-                    applyV2Patch(config, credentials, appImage, dbImage, enterprise.get("task-actuator"), log);
+                    applyV2Patch(config, credentials, pkg, dbImage, log);
                 } else {
                     String release = target + "/" + ComposeManager.RELEASE_OVERRIDE;
                     String staged = release + "-" + UUID.randomUUID();
-                    var updated = Map.of("services", Map.of("dataease", Map.of("image", appImage.get("reference")),
-                            "task-actuator", Map.of("image", enterprise.get("task-actuator").get("reference"))));
-                    upload(config, credentials, json.writeValueAsBytes(updated), staged);
-                    host.run(config, credentials, "test ! -L " + quote(release) + " && mv -fT -- "
-                            + quote(staged) + " " + quote(release), line -> {});
+                    var updated = vendorReleaseConfig(pkg, config, layout);
+                    if (gatewayChange) {
+                        String report = quote(target + "/data/report-artifacts");
+                        host.run(config, credentials, "test ! -L " + quote(target + "/data") + " && test ! -L "
+                                + report + " && mkdir -p -- " + report, line -> {});
+                        log.accept("切换到离线包中的 APISIX " + DataEaseOfflinePackage.gatewayVersion(pkg)
+                                + "，保留网关配置、端口和 etcd 路由。");
+                    }
+                    try {
+                        upload(config, credentials, releaseBytes(updated, layout), staged);
+                        progress.beforeVendorSwitch();
+                        host.run(config, credentials, "test ! -L " + quote(release) + " && mv -fT -- "
+                                + quote(staged) + " " + quote(release), line -> {});
+                    } catch (Exception failure) {
+                        discardStagedFile(config, credentials, staged, failure);
+                        throw failure;
+                    }
                     updateVendorDectl(config, credentials, target);
                 }
             } else if (upgrade) {
@@ -322,7 +523,7 @@ final class OfflineComposeInstaller {
                 copyResources(config, credentials, content, target, remote);
                 log.accept("已复制离线包内置字体、地图与静态资源");
             }
-            if (!vendorRelease) {
+            if (!vendorRelease || gatewayChange && generation.equals("3.0")) {
                 copyDrivers(config, credentials, pkg, content, target, generation);
                 log.accept("已核对并更新元数据库驱动");
             }
@@ -331,42 +532,55 @@ final class OfflineComposeInstaller {
             config.put("version", version);
             config.put("applicationService", "dataease");
             progress.complete(patch ? "已升级并核验内置 MySQL，原数据目录已保留。"
+                    : gatewayChange && generation.equals("2.0") ? "已切换 APISIX、截图服务、应用和同步执行器。"
+                    : gatewayChange ? "已更新 APISIX、应用、同步执行器和 JDBC 驱动，保留原端口和网关配置。"
                     : vendorRelease ? "已更新应用和同步执行器的独立版本配置。"
                     : upgrade ? "应用镜像配置和数据库驱动已更新。"
                     : "部署配置、内置资源和数据库驱动已准备完成。");
-            progress.start(verifyEnvironmentStage(upgrade), 75);
+            progress.start(verifyEnvironmentStage(upgrade, external), 75);
             if (!upgrade) {
-                String dbService = enterprise.isEmpty() ? "mysql" : text(config, "databaseService", "");
+                String dbService = external ? "" : enterprise.isEmpty() ? "mysql" : text(config, "databaseService", "");
                 config.put("databaseService", dbService);
                 config.put("composeFile", "docker-compose.yml");
                 if (!enterprise.isEmpty()) {
                     Map<String, Object> expectedImages = new LinkedHashMap<>();
                     expectedImages.put("dataease", appImage.get("reference"));
-                    expectedImages.put(dbService, dbImage.get("reference"));
+                    if (!external) expectedImages.put(dbService, dbImage.get("reference"));
                     enterprise.forEach((name, image) -> expectedImages.put(name, image.get("reference")));
                     compose.validateVendorDeployment(config, credentials, expectedImages);
                     installVendorDectl(config, credentials, target);
                 }
+            }
+            if (!upgrade && !external) {
+                String dbService = text(config, "databaseService", "");
                 host.run(
                         config,
                         credentials,
                         compose.command(config) + " up -d --pull never --no-deps " + quote(dbService),
                         line -> {});
-                awaitDatabase(config, credentials);
+                // A failed first boot must remain removable without trusting a recycled container name.
+                progress.databaseCreated(config, credentials);
+                if (!enterprise.isEmpty()) awaitDatabase(config, credentials, log);
             }
             Map<String, Object> expected = new LinkedHashMap<>(config);
             expected.remove("version");
             Map<String, Object> installed =
                     compose.inspect(expected, new LinkedHashMap<>(credentials));
+            if (!upgrade && !external && enterprise.isEmpty()) {
+                // Resolve the private route from the generated Compose and the actual JDBC settings.
+                if (!ComposeManager.usesPrivateMysql(installed))
+                    throw new IllegalStateException("无法确认内置 MySQL 的容器连接，已停止安装。请核对应用数据源与 MySQL 服务。");
+                awaitDatabase(installed, credentials, log);
+            }
             if (!version.equals(installed.get("version"))
-                    || !compose.isolationSupported(installed)
+                    || !(external ? ComposeManager.managedExternal(installed) : compose.supportedDeployment(installed))
                     || !"已停止".equals(installed.get("status")))
-                throw new IllegalStateException("安装实际版本、停止状态或隔离拓扑未通过核查");
+                throw new IllegalStateException("安装实际版本、停止状态或服务组成未通过核查");
             config.putAll(installed);
-            log.accept(enterprise.isEmpty() ? "单机应用与 MySQL 部署已就绪，等待隔离启动"
-                    : "企业版六项服务已完成离线配置，MySQL 已就绪，等待隔离启动");
-            progress.complete(upgrade ? "已核对实际版本和隔离条件，应用保持停止。"
-                    : "已连接内置 MySQL，并核对部署版本和隔离条件。");
+            log.accept(external ? "已配置外部 MySQL，不安装本地数据库。" : "单机部署配置已核对，内置 MySQL 已就绪。");
+            progress.complete(external ? "已核对应用连接的 MySQL 地址、端口和库名。"
+                    : upgrade ? "已核对实际版本和服务组成，应用保持停止。"
+                    : "已连接内置 MySQL，并核对部署版本和服务组成。");
         } finally {
             try {
                 host.run(config, credentials, "rm -rf -- " + quote(remote), line -> {});
@@ -402,13 +616,7 @@ final class OfflineComposeInstaller {
             Map<String, Object> appImage,
             Map<String, Object> dbImage)
             throws Exception {
-        int port = port(config, "port", 8100), dbPort = port(config, "dbPort", 3306);
-        String bind =
-                InetAddress.getByName(text(config, "dbHost", text(config, "host", "")))
-                        .getHostAddress();
-        if (!"local".equals(config.get("connection"))
-                && InetAddress.getByName(bind).isLoopbackAddress())
-            throw new IllegalArgumentException("远程新建数据库请填写运维平台可直连的服务器IP");
+        int port = port(config, "port", 8100);
         List<String> resources =
                 List.of(
                         "static-resource",
@@ -422,7 +630,9 @@ final class OfflineComposeInstaller {
                         "i18n",
                         "report",
                         "report-artifacts");
-        List<String> directories = new ArrayList<>(List.of("conf", "logs", "cache", "data/mysql"));
+        boolean external = "external".equals(config.get("dbMode"));
+        List<String> directories = new ArrayList<>(List.of("conf", "logs", "cache"));
+        if (!external) directories.add("data/mysql");
         resources.forEach(name -> directories.add("data/" + name));
         host.run(
                 config,
@@ -451,9 +661,9 @@ final class OfflineComposeInstaller {
                                         + name));
         Map<String, String> environment = new LinkedHashMap<>();
         for (String prefix : List.of("DE_DB_", "DE_MYSQL_")) {
-            environment.put(prefix + "HOST", "mysql");
-            environment.put(prefix + "PORT", "3306");
-            environment.put(prefix + "USER", "root");
+            environment.put(prefix + "HOST", external ? text(config, "dbHost", "") : "mysql");
+            environment.put(prefix + "PORT", external ? text(config, "dbPort", "") : "3306");
+            environment.put(prefix + "USER", external ? c.get("dbUser") : "root");
             environment.put(prefix + "PASSWORD", c.get("dbPassword"));
             environment.put(
                     prefix + "PARAMS",
@@ -476,16 +686,7 @@ final class OfflineComposeInstaller {
         Map<String, Object> application = new LinkedHashMap<>();
         application.put("image", appImage.get("reference"));
         application.put("pull_policy", "never");
-        application.put(
-                "ports",
-                List.of(
-                        Map.of(
-                                "target",
-                                8100,
-                                "published",
-                                String.valueOf(port),
-                                "host_ip",
-                                "127.0.0.1")));
+        application.put("ports", List.of(Map.of("target", 8100, "published", String.valueOf(port))));
         application.put("volumes", volumes);
         application.put("environment", environment);
         Map<String, Object> database = new LinkedHashMap<>();
@@ -500,16 +701,6 @@ final class OfflineComposeInstaller {
                         "%",
                         "MYSQL_DATABASE",
                         config.get("dbName")));
-        database.put(
-                "ports",
-                List.of(
-                        Map.of(
-                                "target",
-                                3306,
-                                "published",
-                                String.valueOf(dbPort),
-                                "host_ip",
-                                bind)));
         database.put("volumes", List.of(target + "/data/mysql:/var/lib/mysql"));
         database.put(
                 "command",
@@ -520,7 +711,9 @@ final class OfflineComposeInstaller {
         String project = "deops-" + UUID.randomUUID().toString().substring(0, 12);
         Map<String, Object> deployment = new LinkedHashMap<>();
         deployment.put("name", project);
-        Map<String, Object> services = new LinkedHashMap<>(Map.of("dataease", application, "mysql", database));
+        Map<String, Object> services = new LinkedHashMap<>();
+        services.put("dataease", application);
+        if (!external) services.put("mysql", database);
         deployment.put("services", services);
         String appTemplate = Files.readString(content.resolve("dataease/templates/application.yml"));
         upload(
@@ -531,7 +724,7 @@ final class OfflineComposeInstaller {
         upload(
                 config,
                 c,
-                "DE_INSTALL_MODE=community\nDE_EXTERNAL_DB=false\n"
+                ("DE_INSTALL_MODE=community\nDE_EXTERNAL_DB=" + external + "\n")
                         .getBytes(StandardCharsets.UTF_8),
                 target + "/.env");
         upload(
@@ -585,6 +778,7 @@ final class OfflineComposeInstaller {
         boolean v2 = generation.equals("2.0");
         String dbPrefix = v2 ? "DE_MYSQL_" : "DE_DB_";
         String dbNameKey = dbPrefix + (v2 ? "DB" : "DATABASE");
+        boolean external = "external".equals(config.get("dbMode"));
         Map<String, String> env = DataEaseOfflinePackage.vendorEnvironment(content.resolve("install.conf"));
         String database = text(config, "dbName", "");
         String dbService = env.get(dbPrefix + "HOST"), defaultDb = env.get(dbNameKey);
@@ -602,6 +796,16 @@ final class OfflineComposeInstaller {
         env.put("DE_BASE", targetDirectory.getParent().toString());
         if (!standardName) env.put("DE_OPS_INSTALL_DIR", target);
         env.put(dbNameKey, database);
+        if (external) {
+            env.put(v2 ? "DE_EXTERNAL_MYSQL" : "DE_EXTERNAL_DB", "true");
+            env.put(dbPrefix + "HOST", text(config, "dbHost", ""));
+            env.put(dbPrefix + "PORT", text(config, "dbPort", ""));
+            env.put(dbPrefix + "USER", c.get("dbUser"));
+            if (!v2) {
+                env.put("DE_DB_TYPE", "mysql");
+                env.put("DE_SPRING_PROFILE", "mysql");
+            }
+        }
         env.put(dbPrefix + "PASSWORD", c.get("dbPassword"));
         env.put("DE_APISIX_PORT", String.valueOf(port(config, "port", 9080)));
         env.put("DE_APISIX_KEY", deploymentSecret());
@@ -611,27 +815,36 @@ final class OfflineComposeInstaller {
         }
         env.put("DE_OPS_VENDOR_COMPOSE", "true");
 
-        List<String> directories = List.of("conf", "logs", "cache", "data/mysql", "data/etcd_data",
+        // dectl lives in bin even when the external database needs no bin/mysql scripts.
+        List<String> directories = new ArrayList<>(List.of("bin", "conf", "logs", "cache", "data/etcd_data",
                 "data/static-resource", "data/geo", "data/map", "data/appearance", "data/exportData",
                 "data/plugin", "data/font", "data/driver", "data/i18n", "data/report",
-                "data/report-artifacts", "apisix/apisix_conf", "apisix/plugins", "apisix/logs", "bin/mysql");
+                "data/report-artifacts", "apisix/apisix_conf", "apisix/plugins", "apisix/logs"));
+        if (!external) directories.addAll(List.of("data/mysql", "bin/mysql"));
         host.run(config, c, "umask 077; mkdir -p "
                 + String.join(" ", directories.stream().map(d -> quote(target + "/" + d)).toList())
                 + " && chmod 777 " + quote(target + "/data/etcd_data") + " " + quote(target + "/apisix/logs"),
                 line -> {});
-        for (String file : VENDOR_COMPOSE_FILES) {
+        List<String> files = VENDOR_COMPOSE_FILES.stream()
+                .filter(file -> !external || !file.equals("docker-compose-mysql.yml")).toList();
+        for (String file : files) {
             String yaml = Files.readString(vendor.resolve(file));
             // The native installer renders this service-key placeholder in its running directory.
             if (file.equals("docker-compose.yml") || file.equals("docker-compose-mysql.yml")) {
                 if (!yaml.contains("DE_MYSQL_HOST:"))
                     throw new IllegalArgumentException("企业版离线包缺少原厂 MySQL 服务名占位符。");
-                yaml = yaml.replace("DE_MYSQL_HOST:", dbService + ":");
+                if (external) {
+                    yaml = yaml.replaceFirst("(?m)^    depends_on: *\\R      DE_MYSQL_HOST: *\\R        condition: service_healthy *\\R", "");
+                    if (yaml.contains("DE_MYSQL_HOST:"))
+                        throw new IllegalArgumentException("离线包的 MySQL 服务依赖不符合原厂模板，无法切换外部库。");
+                } else yaml = yaml.replace("DE_MYSQL_HOST:", dbService + ":");
             }
-            // V3 enterprise's native installer removes the direct application port.
-            if (!v2 && file.equals("docker-compose.yml")) {
+            // Recent V2 and V3 installers remove the host mapping, not the APISIX upstream.
+            if (file.equals("docker-compose.yml") && DataEaseOfflinePackage.gatewayOnly(content)) {
                 String published = java.util.regex.Pattern.quote("${DE_PORT}:8100");
                 String rendered = yaml.replaceFirst("(?m)^    ports:[ \t]*\r?\n      - " + published + "[ \t]*\r?\n", "");
-                if (rendered.equals(yaml)) throw new IllegalArgumentException("V3 原厂应用端口配置无法识别。");
+                if (java.util.regex.Pattern.compile("(?m)^    ports:").matcher(rendered).find())
+                    throw new IllegalArgumentException("企业版应用端口映射与原厂模板不符，未启动服务。");
                 yaml = rendered;
             }
             if (!standardName)
@@ -641,12 +854,43 @@ final class OfflineComposeInstaller {
         String dotenv = env.entrySet().stream().map(entry -> entry.getKey() + "='" + dotenvValue(entry.getValue()) + "'")
                 .collect(java.util.stream.Collectors.joining("\n", "", "\n"));
         uploadText(config, c, target, ".env", dotenv);
+        // External credentials may contain YAML metacharacters. Render them as string scalars.
+        Map<String, String> settings = new LinkedHashMap<>(env);
+        if (external) {
+            for (String key : List.of(dbPrefix + "USER", dbPrefix + "PASSWORD"))
+                settings.put(key, json.writeValueAsString(env.get(key)));
+        }
         uploadText(config, c, target, "conf/application.yml",
-                renderVendorTemplate(vendor.resolve("templates/application.yml"), env)
-                        .replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY")));
+                renderVendorTemplate(vendor.resolve("templates/application.yml"), settings));
         if (!v2)
             uploadText(config, c, target, "conf/application-mysql.yml",
-                    renderVendorTemplate(vendor.resolve("templates/jpa/application-mysql.yml"), env));
+                    renderVendorTemplate(vendor.resolve("templates/jpa/application-mysql.yml"), settings));
+        if (!external) writeBuiltinMysqlFiles(config, c, vendor, target, env, database, defaultDb);
+        String gateway = "apisix/apisix_conf/config.yaml";
+        uploadText(config, c, target, gateway, Files.readString(vendor.resolve(gateway))
+                .replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY")));
+        for (String asset : List.of(gateway, "apisix/plugins/cas-auth.lua", "apisix/plugins/hmac-auth.lua")) {
+            if (!asset.equals(gateway)) uploadText(config, c, target, asset, Files.readString(vendor.resolve(asset)));
+            host.run(config, c, "chmod 644 " + quote(target + "/" + asset), line -> {});
+        }
+        config.put("composeFiles", files);
+        config.put("databaseService", external ? "" : dbService);
+        if (external) return;
+        config.put("dbHost", dbService);
+        config.put("dbPort", 3306);
+        if (config.containsKey("sameHostSourceProject")) {
+            createInstanceOverride(config, c, target);
+            env.put("DE_OPS_SAME_HOST_TARGET", "true");
+            env.put("COMPOSE_PROJECT_NAME", text(config, "composeProject", ""));
+            String updated = env.entrySet().stream()
+                    .map(entry -> entry.getKey() + "='" + dotenvValue(entry.getValue()) + "'")
+                    .collect(java.util.stream.Collectors.joining("\n", "", "\n"));
+            uploadText(config, c, target, ".env", updated);
+        }
+    }
+
+    private void writeBuiltinMysqlFiles(Map<String, Object> config, Map<String, String> c, Path vendor, String target,
+            Map<String, String> env, String database, String defaultDb) throws Exception {
         uploadText(config, c, target, "conf/mysql.env", renderVendorTemplate(vendor.resolve("templates/mysql.env"), env));
         uploadText(config, c, target, "conf/my.cnf", Files.readString(vendor.resolve("templates/my.cnf")));
         String init = Files.readString(vendor.resolve("bin/mysql/init.sql"));
@@ -660,26 +904,6 @@ final class OfflineComposeInstaller {
         host.run(config, c, "chmod 755 " + quote(target + "/bin/mysql")
                 + " && chmod 644 " + quote(target + "/bin/mysql/init.sql") + " "
                 + quote(target + "/conf/my.cnf"), line -> {});
-        String gateway = "apisix/apisix_conf/config.yaml";
-        uploadText(config, c, target, gateway, Files.readString(vendor.resolve(gateway))
-                .replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY")));
-        for (String asset : List.of(gateway, "apisix/plugins/cas-auth.lua", "apisix/plugins/hmac-auth.lua")) {
-            if (!asset.equals(gateway)) uploadText(config, c, target, asset, Files.readString(vendor.resolve(asset)));
-            host.run(config, c, "chmod 644 " + quote(target + "/" + asset), line -> {});
-        }
-        config.put("composeFiles", VENDOR_COMPOSE_FILES);
-        config.put("databaseService", dbService);
-        config.put("dbHost", dbService);
-        config.put("dbPort", 3306);
-        if (config.containsKey("sameHostSourceProject")) {
-            createInstanceOverride(config, c, target);
-            env.put("DE_OPS_SAME_HOST_TARGET", "true");
-            env.put("COMPOSE_PROJECT_NAME", text(config, "composeProject", ""));
-            String updated = env.entrySet().stream()
-                    .map(entry -> entry.getKey() + "='" + dotenvValue(entry.getValue()) + "'")
-                    .collect(java.util.stream.Collectors.joining("\n", "", "\n"));
-            uploadText(config, c, target, ".env", updated);
-        }
     }
 
     private void createInstanceOverride(Map<String, Object> config, Map<String, String> credentials, String target)
@@ -712,10 +936,13 @@ final class OfflineComposeInstaller {
     }
 
     private static String renderVendorTemplate(Path template, Map<String, String> env) throws Exception {
-        var variable = java.util.regex.Pattern.compile("\\$\\{(DE_[A-Z0-9_]+)\\}").matcher(Files.readString(template));
+        // Substitute the vendor's bare APISIX key in the same pass. Never re-expand a supplied password.
+        var variable = java.util.regex.Pattern.compile("\\$\\{(DE_[A-Z0-9_]+)\\}|\\bDE_APISIX_KEY\\b")
+                .matcher(Files.readString(template));
         return variable.replaceAll(match -> {
-            String value = env.get(match.group(1));
-            if (value == null) throw new IllegalArgumentException("离线包缺少原厂参数 " + match.group(1));
+            String key = match.group(1) == null ? "DE_APISIX_KEY" : match.group(1);
+            String value = env.get(key);
+            if (value == null) throw new IllegalArgumentException("离线包缺少原厂参数 " + key);
             return java.util.regex.Matcher.quoteReplacement(value);
         });
     }
@@ -729,6 +956,190 @@ final class OfflineComposeInstaller {
         byte[] value = new byte[32];
         new SecureRandom().nextBytes(value);
         return Base64.getEncoder().encodeToString(value);
+    }
+
+    // One atomic release file switches the application and its matching gateway together.
+    // Never modify the vendor YAML, route data, credentials or published ports.
+    private enum ReleaseLayout {
+        APPLICATIONS, V2_PATCH, GATEWAY, GATEWAY_UPGRADE, V2_GATEWAY, V2_PATCH_GATEWAY;
+
+        boolean v2Gateway() { return this == V2_GATEWAY || this == V2_PATCH_GATEWAY; }
+        boolean v2Patch() { return this == V2_PATCH || this == V2_PATCH_GATEWAY; }
+        ReleaseLayout switchV2Gateway(boolean upgrade) {
+            if (upgrade) return v2Patch() ? V2_PATCH_GATEWAY : V2_GATEWAY;
+            return v2Patch() ? V2_PATCH : APPLICATIONS;
+        }
+    }
+
+    // Only this literal tag is emitted. Do not allow arbitrary YAML tags in an existing release file.
+    private static final String PORT_RESET = "\"ports\": !reset []";
+    private byte[] releaseBytes(Map<String, Object> release, ReleaseLayout layout) throws Exception {
+        String encoded = json.writeValueAsString(release);
+        if (layout.v2Gateway()) {
+            String reset = encoded.replace("\"ports\":[]", PORT_RESET);
+            if (reset.equals(encoded)) throw new IllegalStateException("未生成企业版端口覆盖配置。");
+            encoded = reset;
+        }
+        return encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private ReleaseLayout managedReleaseLayout(Map<String, Object> instance, Map<String, String> credentials,
+            Map<String, Object> live) throws Exception {
+        if (!(live.get("_composeFiles") instanceof List<?> files) || !files.contains(ComposeManager.RELEASE_OVERRIDE))
+            return ReleaseLayout.APPLICATIONS;
+        var release = releaseFile(instance, credentials);
+        var refs = new HashMap<String, String>();
+        if (live.get("services") instanceof Map<?, ?> services)
+            services.forEach((name, value) -> {
+                if (value instanceof Map<?, ?> service && service.get("image") instanceof String image)
+                    refs.put(name.toString(), image);
+            });
+        boolean v2 = text(instance, "version", "").startsWith("v2.");
+        for (String name : List.of("dataease", "task-actuator", v2 ? text(instance, "databaseService", "") : "apisix")) {
+            if (refs.getOrDefault(name, "").isBlank())
+                throw new IllegalArgumentException("无法核对" + (name.isBlank() ? "数据库" : " " + name)
+                        + " 服务的镜像，请检查 Compose 配置。");
+        }
+        // A stock installation already carries its own settings. On a later
+        // application-only update reproduce exactly the existing platform overlay.
+        if (release.equals(releaseConfig(instance, refs, ReleaseLayout.APPLICATIONS)))
+            return ReleaseLayout.APPLICATIONS;
+        if (v2) {
+            for (var layout : List.of(ReleaseLayout.V2_PATCH, ReleaseLayout.V2_GATEWAY, ReleaseLayout.V2_PATCH_GATEWAY))
+                if (release.equals(releaseConfig(instance, refs, layout))) return layout;
+        } else {
+            if (release.equals(releaseConfig(instance, refs, ReleaseLayout.GATEWAY))) return ReleaseLayout.GATEWAY;
+            if (release.equals(releaseConfig(instance, refs, ReleaseLayout.GATEWAY_UPGRADE))) return ReleaseLayout.GATEWAY_UPGRADE;
+        }
+        throw new IllegalArgumentException("版本覆盖文件含自定义配置。请核对应用和网关配置，平台不会覆盖。");
+    }
+
+    private Map<String, Object> vendorReleaseConfig(Map<String, Object> pkg, Map<String, Object> instance,
+            ReleaseLayout layout) {
+        var refs = new HashMap<String, String>();
+        vendorImages(pkg, instance).forEach((name, image) -> refs.put(name, text(image, "reference", "")));
+        return releaseConfig(instance, refs, layout);
+    }
+
+    private static Map<String, Object> releaseConfig(Map<String, Object> instance, Map<String, String> refs,
+            ReleaseLayout layout) {
+        var services = new LinkedHashMap<String, Object>();
+        for (String name : List.of("dataease", "task-actuator")) {
+            var definition = new LinkedHashMap<String, Object>();
+            definition.put("image", refs.get(name));
+            if (layout == ReleaseLayout.GATEWAY_UPGRADE) {
+                definition.put("environment", V3_SYNC_ENV);
+                if ("dataease".equals(name))
+                    definition.put("volumes", List.of(path(text(instance, "path", "")) + REPORT_MOUNT));
+            } else if (layout.v2Patch()) {
+                definition.put("environment", Map.of("DE_SYNC_AUTH_ENABLED", "${DE_SYNC_AUTH_ENABLED:-false}",
+                        "DE_SYNC_AUTH_SECRET", "${DE_SYNC_AUTH_SECRET:-}"));
+                if ("dataease".equals(name)) {
+                    String base = path(text(instance, "path", ""));
+                    definition.put("volumes", List.of(base + "/data/report:/opt/dataease2.0/data/report",
+                            base + "/data/report-artifacts:/opt/dataease2.0/data/report-artifacts"));
+                }
+            }
+            if (layout.v2Gateway()) {
+                var env = new LinkedHashMap<String, Object>();
+                if (definition.get("environment") instanceof Map<?, ?> values)
+                    values.forEach((k, v) -> env.put(k.toString(), v));
+                env.put("TZ", "Asia/Shanghai");
+                definition.put("environment", env);
+                if (name.equals("dataease")) definition.put("ports", List.of());
+            }
+            services.put(name, definition);
+        }
+        if (layout.v2Patch()) {
+            String db = text(instance, "databaseService", "");
+            services.put(db, Map.of("image", refs.get(db)));
+        }
+        if (layout.v2Gateway()) services.put("api", Map.of("image", refs.get("api")));
+        if (layout == ReleaseLayout.GATEWAY || layout == ReleaseLayout.GATEWAY_UPGRADE || layout.v2Gateway())
+            services.put("apisix", Map.of("image", refs.get("apisix")));
+        return Map.of("services", services);
+    }
+
+    private Map<?, ?> releaseFile(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        String release = quote(path(text(instance, "path", "")) + "/" + ComposeManager.RELEASE_OVERRIDE);
+        String contents = host.capture(instance, credentials, "test ! -L " + release + " && cat -- " + release);
+        try {
+            Map<?, ?> parsed = json.readerFor(Map.class)
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .readValue(contents.replace(PORT_RESET, "\"ports\":[]"));
+            if (parsed != null && parsed.get("services") instanceof Map<?, ?> services
+                    && services.get("dataease") instanceof Map<?, ?> app
+                    && app.containsKey("ports") == contents.contains(PORT_RESET)) return parsed;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
+            // A hand-edited override may contain credentials. Never echo its content.
+        }
+        throw new IllegalArgumentException("无法识别版本覆盖文件。请核对原部署，平台不会覆盖此文件。");
+    }
+
+    void restoreGatewayRelease(Map<String, Object> original, Map<String, Object> runtime,
+            Map<String, String> credentials, Map<String, Object> before, Map<String, Object> after,
+            Consumer<String> log) throws Exception {
+        var currentRelease = releaseFile(runtime, credentials);
+        var layout = ReleaseLayout.GATEWAY_UPGRADE;
+        if (DataEaseOfflinePackage.v2GatewayRelease(after))
+            layout = currentRelease.get("services") instanceof Map<?, ?> services && services.containsKey(runtime.get("databaseService"))
+                    ? ReleaseLayout.V2_PATCH_GATEWAY : ReleaseLayout.V2_GATEWAY;
+        if (!currentRelease.equals(vendorReleaseConfig(after, runtime, layout)))
+            throw new IllegalStateException("升级后的版本配置已被修改，不能自动覆盖。");
+        compose.verifyStopped(runtime, credentials);
+        boolean stock = original.get("composeFiles") instanceof List<?> files && !files.contains(ComposeManager.RELEASE_OVERRIDE);
+        var originals = vendorImages(before, runtime);
+        var local = inspectImages(runtime, credentials, originals.values());
+        boolean ready = originals.values().stream().allMatch(image -> imageMatches(local, image, text(before, "arch", "")));
+        // Docker may have pruned the old images. Import and check them before
+        // removing the new override or touching the database.
+        if (!stock || !ready) {
+            if (!ready) log.accept("旧版镜像缺失或不匹配，正在使用回退包核对并补齐镜像。");
+            install(before, runtime, credentials, true, log, ExecutionService.InstallProgress.NONE);
+        }
+        if (stock) {
+            String release = quote(path(text(runtime, "path", "")) + "/" + ComposeManager.RELEASE_OVERRIDE);
+            host.run(runtime, credentials, "test ! -L " + release + " && rm -- " + release, line -> {});
+        }
+        log.accept("已恢复升级前的应用、同步执行器和 APISIX " + DataEaseOfflinePackage.gatewayVersion(before) + " 配置。");
+    }
+
+    private void verifyGatewayDriver(Map<String, Object> pkg, Map<String, Object> instance,
+            Map<String, String> credentials) throws Exception {
+        if (!(pkg.get("files") instanceof Map<?, ?> files))
+            throw new IllegalArgumentException("离线包缺少 JDBC 驱动校验记录。");
+        String driver = files.keySet().stream().map(String::valueOf)
+                .filter(name -> name.matches("(?:dataease/)?drivers/mariadb-java-client-[0-9.]+[.]jar"))
+                .findFirst().orElseThrow(() -> new IllegalArgumentException("离线包缺少 MariaDB JDBC 驱动。"));
+        String dir = path(text(instance, "path", "")) + "/data/driver";
+        String file = dir + "/" + Path.of(driver).getFileName();
+        String found = host.capture(instance, credentials, "if test -f " + quote(file) + " && test ! -L " + quote(file)
+                + " && test ! -L " + quote(dir) + "; then find " + quote(dir)
+                + " -maxdepth 1 -name 'mariadb-java-client-*.jar' -print; fi").trim();
+        if (!file.equals(found)) throw new IllegalArgumentException("实例的 MariaDB JDBC 驱动缺失、重复或与当前离线包不符。");
+        verifyCopy(instance, credentials, MediaService.packageFileDigest(pkg, driver), file);
+    }
+
+    void verifyRunningRelease(Map<String, Object> pkg, Map<String, Object> instance,
+            Map<String, String> credentials, Consumer<String> log) throws Exception {
+        var images = vendorImages(pkg, instance);
+        boolean v2 = text(pkg, "version", "").startsWith("v2.");
+        for (String service : List.of("apisix", "dataease", "task-actuator", "api")) {
+            String id = compose.containerId(instance, credentials, service);
+            if (id.isBlank()) throw new IllegalStateException("未找到 " + service + " 容器。");
+            var details = compose.container(instance, credentials, id);
+            if (!(details.get("State") instanceof Map<?, ?> state) || !Boolean.TRUE.equals(state.get("Running"))
+                    || !imageIdentityMatches(images.get(service), details.get("Image")))
+                throw new IllegalStateException(service + " 未运行或实际镜像与离线包不符。");
+            if ("dataease".equals(service) && DataEaseOfflinePackage.v2GatewayRelease(pkg)
+                    && details.get("NetworkSettings") instanceof Map<?, ?> network
+                    && network.get("Ports") instanceof Map<?, ?> ports && ports.get("8100/tcp") != null)
+                throw new IllegalStateException("应用端口 8100 仍在直接映射，请核对 Compose 版本和端口覆盖配置。");
+        }
+        if (!v2) verifyGatewayDriver(pkg, instance, credentials);
+        log.accept("APISIX " + DataEaseOfflinePackage.gatewayVersion(pkg)
+                + "、应用、截图服务和同步执行器的运行镜像均与离线包一致。");
     }
 
     private void copyDrivers(
@@ -755,22 +1166,32 @@ final class OfflineComposeInstaller {
         if (!generation.equals("3.0")) return;
         if (drivers.size() != 1) throw new IllegalArgumentException("V3离线包必须包含唯一的MariaDB JDBC驱动");
         String name = drivers.get(0).getFileName().toString();
-        host.run(i, c, "mkdir -p " + quote(target + "/data/driver"), line -> {});
+        String directory = quote(target + "/data/driver");
+        host.run(i, c, "test ! -L " + quote(target + "/data") + " && test ! -L " + directory
+                + " && mkdir -p -- " + directory, line -> {});
         Path source = drivers.get(0);
         String stage = target + "/data/driver/.ops-driver-" + UUID.randomUUID();
-        host.upload(i, c, source, stage);
-        String relative = content.relativize(source).toString().replace('\\', '/');
-        verifyCopy(i, c, MediaService.packageFileDigest(pkg, relative), stage);
-        host.run(
-                i,
-                c,
-                "find "
-                        + quote(target + "/data/driver")
-                        + " -maxdepth 1 -type f -name 'mariadb-java-client-*.jar' -delete && mv "
-                        + quote(stage)
-                        + " "
-                        + quote(target + "/data/driver/" + name),
-                line -> {});
+        try {
+            host.upload(i, c, source, stage);
+            String relative = content.relativize(source).toString().replace('\\', '/');
+            verifyCopy(i, c, MediaService.packageFileDigest(pkg, relative), stage);
+            host.run(i, c, "mv -fT -- " + quote(stage) + " " + quote(target + "/data/driver/" + name)
+                    + " && find " + directory + " -maxdepth 1 -type f -name 'mariadb-java-client-*.jar'"
+                    + " ! -name " + quote(name) + " -delete", line -> {});
+        } catch (Exception failure) {
+            discardStagedFile(i, c, stage, failure);
+            throw failure;
+        }
+    }
+
+    private void discardStagedFile(Map<String, Object> instance, Map<String, String> credentials,
+            String file, Exception failure) {
+        if (HostCommands.uncertainCompletion(failure)) return;
+        try {
+            host.run(instance, credentials, "rm -f -- " + quote(file), line -> {});
+        } catch (Exception cleanup) {
+            failure.addSuppressed(cleanup);
+        }
     }
 
     private void copyResources(
@@ -828,17 +1249,41 @@ final class OfflineComposeInstaller {
         }
     }
 
-    private boolean imageMatches(
-            Map<String, Object> i, Map<String, String> c, Map<String, Object> image, String arch)
-            throws Exception {
-        String actual =
-                host.capture(
-                        i,
-                        c,
-                        "docker image inspect --format '{{.Id}} {{.Architecture}} {{.Os}}' "
-                                + quote(text(image, "reference", "")) + " 2>/dev/null || :");
-        String[] parts = actual.split("\\s+");
-        return parts.length == 3 && imageIdentityMatches(image, parts[0])
+    /** One remote command per phase. Docker errors must not be mistaken for missing images. */
+    private Map<String, String> inspectImages(Map<String, Object> instance, Map<String, String> credentials,
+            Collection<Map<String, Object>> images) throws Exception {
+        var refs = images.stream().map(image -> text(image, "reference", "")).distinct().toList();
+        if (refs.isEmpty() || refs.contains("")) throw new IllegalArgumentException("离线包缺少镜像名称。");
+        String command = "for ref in " + String.join(" ", refs.stream().map(HostCommands::quote).toList()) + """
+                 ; do
+                    if info=$(docker image inspect --format '{{.Id}} {{.Architecture}} {{.Os}}' -- "$ref" 2>&1); then
+                        printf '%s\\n' "$info"
+                    else
+                        case "$info" in
+                            *"No such image:"*|*"No such object:"*) echo missing ;;
+                            *) echo failed ;;
+                        esac
+                    fi
+                done
+                """;
+        var lines = host.capture(instance, credentials, command).lines().toList();
+        if (lines.size() != refs.size()) throw new IllegalStateException("Docker 返回的镜像清单不完整，请检查 Docker 服务。");
+        Map<String, String> local = new HashMap<>();
+        for (int n = 0; n < refs.size(); n++) {
+            String info = lines.get(n);
+            if ("missing".equals(info)) continue;
+            if (!info.matches("sha256:[0-9a-f]{64} [^ ]+ [^ ]+"))
+                throw new IllegalStateException("无法查询镜像 " + refs.get(n) + "，请检查 Docker 服务和账号权限。");
+            local.put(refs.get(n), info);
+        }
+        return local;
+    }
+
+    private boolean imageMatches(Map<String, String> local, Map<String, Object> image, String arch) {
+        String actual = local.get(image.get("reference"));
+        if (actual == null) return false;
+        String[] parts = actual.split(" ");
+        return imageIdentityMatches(image, parts[0])
                 && (arch.equals("ARM64") ? "arm64" : "amd64").equals(parts[1])
                 && parts[2].equals("linux");
     }
@@ -846,12 +1291,6 @@ final class OfflineComposeInstaller {
     private boolean imageIdentityMatches(Map<String, Object> image, Object identity) {
         return image.get("identities") instanceof List<?> list ? list.contains(identity)
                 : Objects.equals(image.get("id"), identity);
-    }
-
-    private boolean imageTagExists(Map<String, Object> config, Map<String, String> credentials,
-            Map<String, Object> image) throws Exception {
-        return !host.capture(config, credentials, "docker image inspect --format '{{.Id}}' "
-                + quote(text(image, "reference", "")) + " 2>/dev/null || :").isBlank();
     }
 
     private void verifyCopy(Map<String, Object> i, Map<String, String> c, String expected, String remote)
@@ -885,43 +1324,53 @@ final class OfflineComposeInstaller {
     }
 
     private void applyV2Patch(Map<String, Object> i, Map<String, String> c,
-            Map<String, Object> app, Map<String, Object> mysql, Map<String, Object> sync,
+            Map<String, Object> pkg, Map<String, Object> mysql,
             Consumer<String> log) throws Exception {
         var patch = new V2PatchUpgrade(host, compose, database);
         patch.stage(i, c, log);
-        String base = path(text(i, "path", ""));
-        String db = text(i, "databaseService", "");
-        var authentication = Map.of("DE_SYNC_AUTH_ENABLED", "${DE_SYNC_AUTH_ENABLED:-false}",
-                "DE_SYNC_AUTH_SECRET", "${DE_SYNC_AUTH_SECRET:-}");
-        var services = Map.of("dataease", Map.of("image", app.get("reference"), "environment", authentication,
-                    "volumes", List.of(base + "/data/report:/opt/dataease2.0/data/report",
-                            base + "/data/report-artifacts:/opt/dataease2.0/data/report-artifacts")),
-                "task-actuator", Map.of("image", sync.get("reference"), "environment", authentication),
-                db, Map.of("image", mysql.get("reference")));
-        upload(i, c, json.writeValueAsBytes(Map.of("services", services)),
+        upload(i, c, json.writeValueAsBytes(vendorReleaseConfig(pkg, i, ReleaseLayout.V2_PATCH)),
                 V2PatchUpgrade.recoveryPath(i) + "/release.next");
         patch.activate(i, c, log);
         var actual = compose.inspect(i, new LinkedHashMap<>(c));
         log.accept("正在启动新版内置 MySQL，并核对实际数据库版本和身份。");
-        recreateV2Mysql(actual, c, mysql);
+        recreateV2Mysql(actual, c, mysql, log);
         i.putAll(actual);
     }
 
-    void recreateV2Mysql(Map<String, Object> i, Map<String, String> c, Map<String, Object> image) throws Exception {
+    void recreateV2Mysql(Map<String, Object> i, Map<String, String> c, Map<String, Object> image,
+            Consumer<String> log) throws Exception {
         String name = text(i, "databaseService", "");
         host.run(i, c, compose.command(i) + " up -d --pull never --no-deps --force-recreate " + quote(name), line -> {});
-        awaitDatabase(i, c);
+        awaitDatabase(i, c, log);
         var details = compose.container(i, c, compose.containerId(i, c, name));
         if (!imageIdentityMatches(image, details.get("Image")))
             throw new IllegalStateException("内置 MySQL 运行镜像与离线包不一致。");
     }
 
-    private void awaitDatabase(Map<String, Object> i, Map<String, String> c) throws Exception {
-        long until = System.nanoTime() + Duration.ofMinutes(3).toNanos();
+    private void awaitDatabase(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        long started = System.nanoTime();
+        long until = started + Duration.ofMinutes(3).toNanos();
+        long nextProbe = started + Duration.ofSeconds(10).toNanos();
+        int attempts = 0;
+        String waitingForUserSwitch = "";
         while (true) {
+            attempts++;
             try (Connection ignored = database.connect(i, c)) {
+                log.accept("内置 MySQL 连接成功，耗时 " + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。");
                 return;
             } catch (java.sql.SQLException unavailable) {
+                if (System.nanoTime() >= nextProbe) {
+                    String blocked = mysqlStartup(i, c);
+                    if (!blocked.isBlank() && blocked.equals(waitingForUserSwitch))
+                        throw new IllegalStateException("内置 MySQL 容器的 gosu 持续卡在切换用户，数据库进程尚未启动。"
+                                + "请在目标机检查内核日志是否有 AppArmor 拒绝 gosu 发送信号的记录。"
+                                + "如有，请使用与系统兼容的 Docker 和 runc，保留 AppArmor 防护。");
+                    waitingForUserSwitch = blocked;
+                    log.accept("内置 MySQL 第 " + attempts + " 次连接尚未成功，已等待 "
+                            + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。"
+                            + (blocked.isBlank() ? "正在重试连接。" : "容器仍在切换运行用户。"));
+                    nextProbe = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                }
                 if (System.nanoTime() >= until)
                     throw new IllegalStateException(ComposeManager.isVendorEnterprise(i)
                             ? "local".equals(i.get("connection")) ? "本机内置 MySQL 未就绪，请核对容器状态和容器网络。"
@@ -930,6 +1379,22 @@ final class OfflineComposeInstaller {
                 Thread.sleep(1000);
             }
         }
+    }
+
+    private String mysqlStartup(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        String id = compose.containerId(instance, credentials, text(instance, "databaseService", ""));
+        if (!id.matches("[0-9a-f]{64}")) return "";
+        var details = compose.container(instance, credentials, id);
+        if (!(details.get("State") instanceof Map<?, ?> state)) return "";
+        if (Boolean.TRUE.equals(state.get("OOMKilled")))
+            throw new IllegalStateException("内置 MySQL 容器因内存不足被终止。请检查目标机可用内存和容器内存限制。");
+        if ("exited".equals(state.get("Status")) || "dead".equals(state.get("Status")))
+            throw new IllegalStateException("内置 MySQL 容器已退出，退出码 " + state.get("ExitCode")
+                    + "。请在目标机查看该容器的启动日志，核对数据目录权限和磁盘空间。");
+        if (!Boolean.TRUE.equals(state.get("Running"))) return "";
+        String process = host.capture(instance, credentials,
+                "docker exec " + id + " cat /proc/1/comm 2>/dev/null || true");
+        return "gosu".equals(process.strip()) ? id + "/" + state.get("StartedAt") : "";
     }
 
     private static int port(Map<String, Object> i, String key, int fallback) {

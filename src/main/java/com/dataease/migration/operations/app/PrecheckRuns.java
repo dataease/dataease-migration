@@ -15,6 +15,7 @@ import java.util.concurrent.*;
 
 @Component
 public final class PrecheckRuns {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(PrecheckRuns.class);
     private static final Duration RETENTION = Duration.ofMinutes(10);
     private final OperationsService operations;
     private final PlatformLogs logs;
@@ -32,17 +33,22 @@ public final class PrecheckRuns {
         this.logs = logs;
     }
 
-    public synchronized Map<String, Object> start(String owner, Map<String, Object> command) {
+    public Map<String, Object> start(String owner, Map<String, Object> command) {
         return start(owner, command, false);
     }
 
-    public synchronized Map<String, Object> start(String owner, Map<String, Object> command, boolean submit) {
-        cleanExpired();
-        if (runs.size() >= 128) throw busy();
+    public Map<String, Object> start(String owner, Map<String, Object> command, boolean submit) {
         Run run = new Run(owner);
-        runs.put(run.id, run);
+        synchronized (this) {
+            cleanExpired();
+            if (runs.size() >= 128) throw busy();
+            runs.put(run.id, run);
+        }
         try {
-            worker.execute(() -> execute(run, command, submit));
+            // Pausing checks only the local selection and locks. Remote work runs in the
+            // task, without waiting for unrelated connection checks in this pool.
+            if (OperationsService.pauseAllAutomation(command)) execute(run, command, submit);
+            else worker.execute(() -> execute(run, command, submit));
         } catch (RejectedExecutionException rejected) {
             runs.remove(run.id);
             throw busy();
@@ -58,20 +64,24 @@ public final class PrecheckRuns {
     }
 
     private void execute(Run run, Map<String, Object> command, boolean submit) {
+        LOG.info("[{}] 开始预检查", run.id);
         try {
             Map<String, Object> result = submit
                     ? operations.checkAndSubmit(command, run::event)
                     : operations.precheck(command, run::event);
+            String outcome = Boolean.TRUE.equals(result.get("passed")) ? "通过" : "未通过";
+            String reference = result.get("logReference") instanceof String ref ? "，诊断编号 " + ref : "";
+            LOG.info("[{}] 预检查{}，共 {} 项{}", run.id, outcome, run.checks.size(), reference);
             run.finish(submit ? "submission" : "precheck", result);
         } catch (OperationsApiException failure) {
             if (failure.diagnostic() != null)
                 logs.publish(PlatformLogs.Level.WARN, "预检查", failure.diagnostic().retainedMessage(), run.id);
+            else LOG.warn("[{}] 预检查未完成，HTTP {}", run.id, failure.status().value());
             run.fail(failure.getMessage(), failure.diagnostic());
         } catch (Exception failure) {
             var diagnostic = OperationDiagnostic.find(failure);
-            if (diagnostic == null) diagnostic = new OperationDiagnostic(run.failedStep(),
-                    "服务端未能完成检查。", "请在运维中心服务日志中按诊断编号查找对应记录。", "");
-            logs.publish(PlatformLogs.Level.ERROR, "预检查", diagnostic.retainedMessage(), run.id);
+            if (diagnostic == null) diagnostic = OperationDiagnostic.unexpected(run.failedStep());
+            logs.publishFailure("预检查", diagnostic.retainedMessage(), run.id, failure);
             run.fail(diagnostic.summary(), diagnostic);
         }
     }
@@ -114,6 +124,15 @@ public final class PrecheckRuns {
             state = "running";
             if ("running".equals(event.get("type"))) current = (String) event.get("title");
             else if (event.get("check") instanceof Map<?, ?> check) {
+                if (LOG.isDebugEnabled()) {
+                    String status = switch (Objects.toString(check.get("status"), "")) {
+                        case "passed" -> "通过";
+                        case "blocked" -> "阻断";
+                        case "warning" -> "需关注";
+                        default -> "未确认";
+                    };
+                    LOG.debug("[{}] {} · {}", id, Objects.toString(check.get("title"), current), status);
+                }
                 checks.add(check);
                 current = "";
             }

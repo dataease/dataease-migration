@@ -22,6 +22,13 @@ check_gateway() {
 mysql=data/mysql
 patch=.ops-v2-patch
 gateway=data/etcd_data
+check_patch_config() {
+    local part
+    for part in env application release; do
+        regular "$patch/$part.next"
+        [[ -s "$patch/$part.next" ]]
+    done
+}
 case "$action" in
     gateway-check|gateway-export)
         check_gateway "$gateway"
@@ -63,11 +70,12 @@ case "$action" in
         if [[ "$action" == mysql-check ]]; then du -sb -- "$mysql" | cut -f 1; exit; fi
         real_dir "$patch"
         regular "$patch/config-saved"
-        regular "$patch/release.next"
-        [[ -s "$patch/release.next" ]]
+        check_patch_config
         absent "$patch/mysql-next"
         absent "$patch/mysql-original"
         cp -aT --reflink=auto -- "$mysql" "$patch/mysql-next"
+        # Configuration may have changed while copying a large MySQL directory.
+        check_patch_config
         mv -T -- "$mysql" "$patch/mysql-original"
         if ! mv -T -- "$patch/mysql-next" "$mysql"; then
             mv -T -- "$patch/mysql-original" "$mysql"

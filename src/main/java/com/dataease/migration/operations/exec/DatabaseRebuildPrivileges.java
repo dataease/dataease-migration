@@ -17,8 +17,22 @@ final class DatabaseRebuildPrivileges {
 
     static void require(Connection connection, String database) throws SQLException {
         if (database == null || database.isBlank()) throw new IllegalArgumentException("未选择目标元数据库");
+        if (!effective(connection, database, Set.of("CREATE", "DROP")).containsAll(Set.of("CREATE", "DROP")))
+            throw new IllegalArgumentException("无法确认目标账户具备元数据库CREATE/DROP权限，已阻止迁移；请核对当前有效角色和授权");
+    }
+
+    static void requireInstall(Connection connection, String database) throws SQLException {
+        Set<String> missing = new LinkedHashSet<>(List.of("SELECT", "INSERT", "UPDATE", "DELETE",
+                "CREATE", "ALTER", "DROP", "INDEX", "REFERENCES"));
+        missing.removeAll(effective(connection, database, missing));
+        if (!missing.isEmpty())
+            throw new IllegalArgumentException("外部 MySQL 对该库缺少权限：" + String.join("、", missing)
+                    + "。请为安装账号补充库级授权。");
+    }
+
+    private static Set<String> effective(Connection connection, String database, Set<String> required) throws SQLException {
         if ("1".equals(scalar(connection, "SELECT @@read_only OR @@super_read_only")))
-            throw new IllegalArgumentException("目标MySQL处于只读模式，已阻止数据库重建");
+            throw new IllegalArgumentException("目标 MySQL 为只读。请使用可写的数据库地址。");
         String roles = scalar(connection, "SELECT CURRENT_ROLE()");
         if (!"NONE".equalsIgnoreCase(roles)
                 && !roles.matches(ROLE + "(?:\\s*,\\s*" + ROLE + ")*"))
@@ -45,14 +59,13 @@ final class DatabaseRebuildPrivileges {
                         continue;
                     Set<String> privileges = new HashSet<>();
                     for (String value : grant.group(2).split(",")) privileges.add(value.trim().toUpperCase(Locale.ROOT));
-                    if (privileges.contains("ALL PRIVILEGES")) privileges.addAll(Set.of("CREATE", "DROP"));
+                    if (privileges.contains("ALL PRIVILEGES")) privileges.addAll(required);
                     ("REVOKE".equalsIgnoreCase(grant.group(1)) ? denied : allowed).addAll(privileges);
                 }
             }
         }
         allowed.removeAll(denied);
-        if (!allowed.containsAll(Set.of("CREATE", "DROP")))
-            throw new IllegalArgumentException("无法确认目标账户具备元数据库CREATE/DROP权限，已阻止迁移；请核对当前有效角色和授权");
+        return allowed;
     }
 
     private static String scalar(Connection connection, String sql) throws SQLException {

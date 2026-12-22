@@ -32,6 +32,34 @@ final class OfflineDockerRuntime {
             [Install]
             WantedBy=multi-user.target
             """.formatted(HOME, HOME);
+    // Ubuntu attaches its packaged runc profile by executable path. Starting the
+    // same binary under /opt can leave a stacked label that blocks MySQL's gosu.
+    private static final String RUNC_PROBE = """
+            if grep -Eq '^VERSION_ID="?26[.]04"?$' /etc/os-release &&
+               grep -Eq '^ID="?ubuntu"?$' /etc/os-release &&
+               grep -q '^runc (' /sys/kernel/security/apparmor/profiles 2>/dev/null &&
+               grep -Fq 'profile runc /usr/{bin,sbin}/runc ' /etc/apparmor.d/runc 2>/dev/null; then
+                for f in /usr/bin/runc /usr/sbin/runc; do
+                    if [ -e "$f" ] || [ -L "$f" ]; then
+                        if [ ! -L "$f" ] && [ -f "$f" ] && [ -x "$f" ] &&
+                           [ "$(stat -c %u "$f")" = 0 ] && [ -z "$(find "$f" -perm /022 -print)" ]; then
+                            printf '%s' "$f"
+                        else printf conflict; fi
+                        exit
+                    fi
+                done
+                printf bundled
+            fi
+            """;
+
+    private static String unit(String runtime) {
+        if (runtime.isEmpty()) return UNIT_CONTENT;
+        String path = runtime.equals("bundled") ? "/usr/sbin/runc" : runtime;
+        if (!path.equals("/usr/bin/runc") && !path.equals("/usr/sbin/runc"))
+            throw new IllegalArgumentException("无法确认系统 runc 路径。");
+        return UNIT_CONTENT.replace("ExecStart=" + HOME + "/dockerd",
+                "ExecStart=" + HOME + "/dockerd --add-runtime deops-runc=" + path + " --default-runtime deops-runc");
+    }
     private static final String FRESH_CONFLICT = """
             for f in /usr/bin/docker /usr/bin/dockerd /usr/bin/docker-compose /usr/local/bin/docker \
                      /usr/local/bin/docker-compose /usr/sbin/dockerd /run/docker.sock /run/docker.pid \
@@ -57,8 +85,9 @@ final class OfflineDockerRuntime {
             test ! -L /opt/dataease-operations &&
             test "$(readlink /usr/local/bin/docker)" = %1$s/docker &&
             test "$(readlink /usr/local/bin/docker-compose)" = %1$s/docker-compose &&
-            test ! -L %2$s && printf '%%s' %3$s | cmp -s - %2$s
-            """.formatted(HOME, UNIT, quote(UNIT_CONTENT));
+            test ! -L %2$s && (printf '%%s' %3$s | cmp -s - %2$s ||
+                printf '%%s' %4$s | cmp -s - %2$s || printf '%%s' %5$s | cmp -s - %2$s)
+            """.formatted(HOME, UNIT, quote(UNIT_CONTENT), quote(unit("/usr/bin/runc")), quote(unit("/usr/sbin/runc")));
     private static final String MANAGED_ACTIVE = """
             managed_pid() {
                 [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] &&
@@ -88,7 +117,10 @@ final class OfflineDockerRuntime {
 
     enum Mode { REUSE, INSTALL, REPAIR }
 
-    record Plan(String identity, String arch, Mode mode, String composeVersion) {
+    record Plan(String identity, String arch, Mode mode, String composeVersion, String runtime) {
+        Plan(String identity, String arch, Mode mode, String composeVersion) {
+            this(identity, arch, mode, composeVersion, "");
+        }
         boolean bootstrap() { return mode != Mode.REUSE; }
 
         String description() {
@@ -176,7 +208,48 @@ final class OfflineDockerRuntime {
             return new Plan("machine:" + ready, arch, Mode.REPAIR, "");
         if (!ready.matches("[a-f0-9]{64}"))
             throw new IllegalArgumentException("无法确认目标 Linux 主机身份。");
-        return new Plan("machine:" + ready, arch, Mode.INSTALL, "");
+        String runc = host.capture(i, c, RUNC_PROBE);
+        if (!runc.isEmpty() && !runc.equals("bundled") && !runc.equals("/usr/bin/runc") && !runc.equals("/usr/sbin/runc"))
+            throw new IllegalArgumentException("无法安全复用系统 runc。请检查 runc 是否为 root 所有的常规可执行文件，且仅 root 可写。");
+        return new Plan("machine:" + ready, arch, Mode.INSTALL, "", runc);
+    }
+
+    String describe(Plan plan, Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        // On managed hosts /etc/os-release belongs to the controller container. Ask the daemon.
+        String observed = host.capture(instance, credentials, plan.bootstrap() ? """
+                sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1
+                uname -r
+                """ : """
+                docker info --format '{{.OperatingSystem}}|{{.KernelVersion}}|{{.ServerVersion}}|{{.DefaultRuntime}}' 2>/dev/null || :
+                docker version --format '{{range .Server.Components}}{{println .Name .Version}}{{end}}' 2>/dev/null || :
+                """);
+        return describe(plan, observed);
+    }
+
+    static String describe(Plan plan, String observed) {
+        String[] lines = observed.split("\\R");
+        if (lines.length == 0) return plan.description();
+        String[] values = plan.bootstrap() ? lines : lines[0].split("[|]", -1);
+        if (values.length != (plan.bootstrap() ? 2 : 4)) return plan.description();
+        for (String value : values)
+            if (!value.matches("[a-zA-Z0-9 ._()+~-]{1,96}")) return plan.description();
+        String system = "系统 " + values[0] + "，内核 " + values[1];
+        if (plan.bootstrap()) {
+            String hint = switch (plan.runtime()) {
+                case "" -> "";
+                case "bundled" -> "将把包内 runc 安装到 /usr/sbin/runc，以使用系统的 AppArmor 配置。";
+                default -> "将复用系统 runc，以使用系统的 AppArmor 配置。";
+            };
+            return plan.description() + system + "。" + hint;
+        }
+        String runtime = values[3];
+        for (String line : lines) {
+            if (!line.startsWith(values[3] + " ")) continue;
+            String version = line.substring(values[3].length() + 1);
+            if (version.matches("[a-zA-Z0-9._+~-]{1,64}")) runtime += " " + version;
+            break;
+        }
+        return plan.description() + system + "，Docker " + values[2] + "，运行时 " + runtime + "。";
     }
 
     private static boolean supportedCompose(String version) {
@@ -218,8 +291,10 @@ final class OfflineDockerRuntime {
                     conflict=$( %s )
                     test -z "$conflict"
                     test "$(machine_identity)" = %s
+                    test "$( %s )" = %s
                     install -d -m 0755 %s /usr/local/bin
                     install -m 0755 %s/* %s/
+                    %s
                     ln -s %s/docker /usr/local/bin/docker
                     ln -s %s/docker-compose /usr/local/bin/docker-compose
                     umask 022
@@ -228,7 +303,9 @@ final class OfflineDockerRuntime {
                     systemctl daemon-reload
                     systemctl enable --now docker.service
                     """.formatted(FRESH_CONFLICT, quote(expected.identity().substring("machine:".length())),
-                            HOME, quote(stage), HOME, HOME, HOME, quote(UNIT_CONTENT), UNIT);
+                            RUNC_PROBE, quote(expected.runtime()), HOME, quote(stage), HOME,
+                            expected.runtime().equals("bundled") ? INSTALL_RUNC : "",
+                            HOME, HOME, quote(unit(expected.runtime())), UNIT);
             try {
                 host.run(i, c, activate, line -> {});
             } catch (IllegalStateException e) {
@@ -246,6 +323,15 @@ final class OfflineDockerRuntime {
             catch (Exception ignored) { /* A failed staging cleanup does not change Docker state. */ }
         }
     }
+
+    // Publish atomically without overwriting even a dangling link or a file
+    // created between the last probe and activation. /opt may be another disk.
+    private static final String INSTALL_RUNC = """
+            tmp=$(mktemp /usr/sbin/.deops-runc.XXXXXXXX)
+            trap 'rm -f -- "$tmp"' EXIT
+            install -m 0755 /opt/dataease-operations/docker/runc "$tmp"
+            ln -T -- "$tmp" /usr/sbin/runc
+            """;
 
     private static String repairCommand(String stage, Map<String, Object> pkg, Plan expected) {
         return LOCK + LINUX_IDENTITY + repairCheck(pkg) + """

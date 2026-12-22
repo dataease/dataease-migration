@@ -28,7 +28,8 @@ target_command() {
     # supervisor took over local uninstall archiving.
     local digest
     digest=$(sha256sum -- "$target" | cut -d' ' -f1) || return 1
-    [[ "$digest" == "$expected" || "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
+    [[ "$digest" == "$expected" || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
+       "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
 }
 
 [[ -d "$bin" && -w "$bin" ]] || result denied

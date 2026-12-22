@@ -117,8 +117,17 @@ public class HostCommands {
         return HOST_AGENT && "local".equals(config.get("connection"));
     }
 
+    private static void requireLocalMount(Map<String, Object> instance) {
+        if (managedLocal(instance) && !text(instance, "path", "").isBlank()
+                && !LOCAL_ROOTS.contains(text(instance, "path", "")))
+            throw OperationDiagnostic.failure("读取安装目录", "核对本机 Compose 挂载",
+                    "这个目录未挂载到运维中心，请从下拉列表选择已挂载的目录。",
+                    "在运维中心原部署目录的 .env 中将 OPERATIONS_LOCAL_V2_DIR 或 OPERATIONS_LOCAL_V3_DIR 设为实际安装目录。等运维任务结束，在该目录执行 docker compose up -d migration，保留原启动参数，再刷新页面。");
+    }
+
     void requireLocalAgent(Map<String, Object> instance) throws Exception {
         if (!managedLocal(instance)) return;
+        requireLocalMount(instance);
         try {
             if ("ready".equals(capture(instance, Map.of(), HOST_CONTROL + "http://localhost/deops/ready"))) return;
         } catch (InterruptedException interrupted) {
@@ -126,9 +135,13 @@ public class HostCommands {
         } catch (Exception unavailable) {
             // The proxy may be stopped or its socket missing. Never fall back to the container's Docker context.
         }
+        String container = System.getenv("DEOPS_SETUP_CONTAINER");
+        String logs = container != null && container.matches("[0-9a-f]{12}")
+                ? "在运维中心服务器执行 docker logs --tail 100 " + container
+                : "在运维中心原部署目录执行 docker compose logs --tail 100 migration（保留原项目名和配置参数）";
         throw OperationDiagnostic.failure("连接本机执行组件", "运维中心本机管理",
                 "本机执行组件未就绪，无法访问宿主机 Docker。",
-                "在运维中心部署目录运行 docker compose logs migration，检查 Docker 服务和本机挂载。");
+                logs + "，检查 Docker 服务和本机挂载。");
     }
 
     static String localDectl(String root, String action) {
@@ -177,11 +190,7 @@ public class HostCommands {
         if (REMOTE_ONLY && !"ssh".equals(mode))
             throw OperationDiagnostic.failure("连接服务器", "运维中心部署方式", "当前仅支持通过 SSH 管理服务器。",
                     "请使用 SSH 连接，或切回默认的本机管理配置以管理本机。");
-        if (managedLocal(instance) && !text(instance, "path", "").isBlank()
-                && !LOCAL_ROOTS.contains(text(instance, "path", "")))
-            throw OperationDiagnostic.failure("读取安装目录", "核对本机 Compose 挂载",
-                    "这个目录未挂载到运维中心，请从下拉列表选择已挂载的目录。",
-                    "如使用其他目录，请在运维中心的 .env 中设置 OPERATIONS_LOCAL_V2_DIR 或 OPERATIONS_LOCAL_V3_DIR，再执行 docker compose up -d 更新挂载。");
+        requireLocalMount(instance);
         String portValue = credentials.getOrDefault("sshPort", text(instance, "sshPort", "22"));
         int port = "local".equals(mode) || portValue.isBlank() ? 22 : Integer.parseInt(portValue);
         return new ServerInfo(
@@ -194,6 +203,10 @@ public class HostCommands {
                 credentials.get("passphrase"),
                 credentials.get("hostKey"),
                 mode);
+    }
+
+    SshCommandExecutor.CommandScope commandScope() {
+        return ssh.commandScope();
     }
 
     public String capture(Map<String, Object> i, Map<String, String> c, String command)
@@ -261,6 +274,11 @@ public class HostCommands {
         }
     }
 
+    void verifySftp(Map<String, Object> i, Map<String, String> c) throws Exception {
+        var server = server(i, c);
+        if (!MigrationService.isLocalServer(server)) ssh.verifySftp(server);
+    }
+
     public void upload(Map<String, Object> i, Map<String, String> c, Path local, String remote)
             throws Exception {
         if (MigrationService.isLocalServer(server(i, c)))
@@ -283,11 +301,36 @@ public class HostCommands {
         else ssh.download(server(i, c), remote, local);
     }
 
+    // The address comes from Docker's verified published binding, never from a user-supplied URL.
+    ContainerApplicationHttp.Response publishedLoginKey(Map<String, Object> instance,
+            Map<String, String> credentials, String address, int port) throws Exception {
+        ServerInfo server = server(instance, credentials);
+        try (var route = MigrationService.isLocalServer(server) ? null : ssh.forward(server, address, port)) {
+            var uri = new java.net.URI("http", null, route == null ? address : "127.0.0.1",
+                    route == null ? port : route.port(), "/de2api/dekey", null, null);
+            var request = (java.net.HttpURLConnection) uri.toURL().openConnection(java.net.Proxy.NO_PROXY);
+            request.setInstanceFollowRedirects(false);
+            request.setUseCaches(false);
+            request.setConnectTimeout(3000);
+            request.setReadTimeout(5000);
+            request.setRequestProperty("Connection", "close");
+            try {
+                int status = request.getResponseCode();
+                if (status != 200) return new ContainerApplicationHttp.Response(status, new byte[0]);
+                try (var in = request.getInputStream()) {
+                    return new ContainerApplicationHttp.Response(status, in.readNBytes(8193));
+                }
+            } finally {
+                request.disconnect();
+            }
+        }
+    }
+
     SshCommandExecutor.LocalForward forwardDatabase(Map<String, Object> instance,
             Map<String, String> credentials, String destination) throws Exception {
         ServerInfo server = server(instance, credentials);
         if (MigrationService.isLocalServer(server))
-            throw new IllegalArgumentException("原厂企业版内置 MySQL 需要使用 SSH 管理连接。");
+            throw new IllegalArgumentException("无法为本机连接建立 SSH 隧道。请核对实例的连接方式和内置 MySQL 容器网络。");
         return ssh.forward(server, destination, 3306);
     }
 
@@ -308,6 +351,8 @@ public class HostCommands {
                         .anyMatch(
                                 cause -> cause.getClass().getName().startsWith("com.jcraft.jsch."));
         for (Throwable cause : chain) {
+            // A readiness deadline is local. Still examine any suppressed cleanup failures.
+            if (OperationDiagnostic.completedReadinessProbe(cause)) continue;
             if (cause instanceof com.jcraft.jsch.SftpException sftp
                     && (sftp.id == com.jcraft.jsch.ChannelSftp.SSH_FX_NO_CONNECTION
                             || sftp.id == com.jcraft.jsch.ChannelSftp.SSH_FX_CONNECTION_LOST))

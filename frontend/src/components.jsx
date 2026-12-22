@@ -4,11 +4,11 @@ import { readPrivateKey } from "./api";
 import TaskStageList from "./TaskStageList";
 export { Icon, Button, Select, TimeSelect } from "./ui";
 export const tone = (value) =>
-  ["失败", "异常", "校验失败", "blocked", "error", "fail"].includes(value)
+  ["失败", "异常", "校验失败", "版本不一致", "已损坏", "不可访问", "blocked", "error", "fail"].includes(value)
     ? "red"
-    : ["待验收", "关注", "待校验", "状态待确认", "warning"].includes(value)
+    : ["待验收", "待处理", "关注", "待校验", "待复核", "状态待确认", "warning"].includes(value)
       ? "amber"
-      : ["执行中", "排队中", "待安装", "安装中", "终止中", "核查中", "running"].includes(value)
+      : ["执行中", "排队中", "待安装", "安装中", "核验中", "终止中", "核查中", "running"].includes(value)
         ? "blue"
         : ["已停止", "未安装", "未知", "未检查", "待检查", "interrupted"].includes(value)
           ? "gray"
@@ -21,10 +21,23 @@ export const backupLocation = (backup) =>
 export const taskInProgress = (task) =>
   ["排队中", "执行中", "终止中", "核查中"].includes(task.status);
 
+export const statusLabel = (status) => status === "待验收" ? "待处理" : status;
+
+// A completed inspection can still report an unhealthy instance.
+export const taskResult = (task) =>
+  task.kind === "check" && task.status === "成功" && task.report?.checks?.some((check) => check.status !== "passed")
+    ? "关注"
+    : statusLabel(task.status);
+
+// A rollback still belongs in the failed-task filter.
+export const taskResultLabel = (task) =>
+  task.kind === "upgrade" && task.state === "failed" && task.upgradeRecovered
+    ? "失败 · 已回退" : taskResult(task);
+
 export function taskActivity(task) {
   if (task.state === "queued") return { title: "等待执行", since: task.createdAt, waiting: true };
   if (task.state === "aborting") return {
-    title: task.currentStage || "停止目标并结束验收", since: task.activityStartedAt,
+    title: task.currentStage || "停止目标并结束任务", since: task.activityStartedAt,
   };
   if (task.state === "reconciling") return { title: "核查目标运行状态", since: task.reconciliation?.confirmedAt };
   const stage = task.stages?.find((item) => item.title === task.currentStage);
@@ -63,6 +76,7 @@ export function Elapsed({ since, label = "已用" }) {
 }
 
 export function SubmissionProgress({ progress, onAction }) {
+  const openTasks = useContext(OpenTaskList);
   const openPlatformLogs = useContext(OpenPlatformLogs);
   const region = useRef(null);
   const [expanded, setExpanded] = useState(null);
@@ -104,6 +118,7 @@ export function SubmissionProgress({ progress, onAction }) {
     reconnecting: "正在重新获取任务状态",
     completed: submission?.passed ? "任务已创建" : "检查未通过，操作未执行",
     failed: "提交未完成",
+    uncertain: "提交结果待确认",
   }[state];
   return (
     <section ref={region} className="submission-progress" aria-label="执行条件检查">
@@ -113,6 +128,7 @@ export function SubmissionProgress({ progress, onAction }) {
           {label}
         </strong>
         {active && <Elapsed since={startedAt} />}
+        {state === "uncertain" && openTasks && <button type="button" className="link" onClick={openTasks}>查看任务中心</button>}
         {state === "completed" && submission?.logReference && openPlatformLogs && (
           <button type="button" className="link"
             onClick={() => openPlatformLogs(submission.logReference)}>查看对应平台日志</button>
@@ -197,6 +213,22 @@ export function Check({ children, checked, onChange, disabled }) {
     </label>
   );
 }
+export function OperationLimits({ instance }) {
+  const labels = { backup: "数据与整体备份", deployment: "单机部署", sameHost: "同机新建 V3", upgrade: "平台升级" };
+  const limits = Object.entries(instance.operationLimits || {}).filter(([key, value]) => labels[key] && value);
+  const services = instance.detectedServices;
+  if (!limits.length && !services?.length) return null;
+  return (
+    <details className="instance-capabilities">
+      <summary>{services?.length ? `Compose 服务 ${instance.serviceCount} 项` : "操作条件"}
+        {limits.length > 0 && <span> · {limits.map(([key]) => labels[key]).join("、")}受限</span>}
+      </summary>
+      {services?.length > 0 && <div>{services.join("、")}{services.length < instance.serviceCount ? " 等" : ""}</div>}
+      {limits.map(([key, reason]) => <div key={key}><b>{labels[key]}</b>　{reason}</div>)}
+    </details>
+  );
+}
+
 export function Notice({ children, tone = "blue" }) {
   return (
     <div
@@ -209,17 +241,21 @@ export function Notice({ children, tone = "blue" }) {
   );
 }
 
+export const OpenTaskList = createContext(null);
 export const OpenPlatformLogs = createContext(null);
 
-export function ErrorNotice({ error }) {
+export function ErrorNotice({ error, action }) {
   const openPlatformLogs = useContext(OpenPlatformLogs);
   const region = useRef(null);
   const reveal = () => {
     const panel = region.current;
     const body = panel?.closest(".ap-dialog-body, .wf-content");
     if (!body) return;
-    const bottom = panel.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom;
-    if (bottom > 0) body.scrollTop += bottom + 8;
+    const rect = panel.getBoundingClientRect();
+    const bounds = body.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.height > body.clientHeight - 16)
+      body.scrollTop += rect.top - bounds.top - 8;
+    else if (rect.bottom > bounds.bottom) body.scrollTop += rect.bottom - bounds.bottom + 8;
   };
   useLayoutEffect(reveal, [error]);
   if (!error) return null;
@@ -228,10 +264,11 @@ export function ErrorNotice({ error }) {
   return (
     <div className="operation-error" ref={region}>
       <Notice tone="red">
-        {message}
-        {diagnostic?.reason && !message.includes(diagnostic.reason) && (
-          <span className="operation-error-reason">{diagnostic.reason}</span>
+        {diagnostic?.reason || message}
+        {diagnostic?.advice && !(diagnostic.reason || message).includes(diagnostic.advice) && (
+          <span className="operation-error-reason">{diagnostic.advice}</span>
         )}
+        {action}
       </Notice>
       {diagnostic && (
         <details className="operation-error-details" onToggle={(event) => {
@@ -242,7 +279,8 @@ export function ErrorNotice({ error }) {
             ["失败阶段", diagnostic.step],
             ["检查项", diagnostic.check],
             ["错误码", diagnostic.code],
-            ["处理建议", diagnostic.advice],
+            ["错误信息", diagnostic.reason && message !== diagnostic.reason && !message.includes(diagnostic.reason)
+              && !message.includes(diagnostic.step) ? message : null],
             ["诊断编号", diagnostic.reference],
           ].filter(([, value]) => value)} />
           {diagnostic.reference && openPlatformLogs && (
@@ -410,6 +448,42 @@ export function WizardFrame({
     </div>
   );
 }
+export function validPort(port) {
+  return /^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535;
+}
+
+export function sshIssue(value, saved = false) {
+  if (!value.sshUser?.trim()) return "请输入 SSH 用户名。";
+  if (!validPort(value.sshPort))
+    return "SSH 端口须为 1 到 65535 之间的整数。";
+  if (value.sshAuth === "key") {
+    if (value.keyIssue) return value.keyIssue;
+    if (!saved && !value.privateKey?.trim()) return "请选择 SSH 私钥文件。";
+  } else if (!saved && !value.sshPassword?.trim()) return "请输入 SSH 密码。";
+  if (value.hostKey?.trim() && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(value.hostKey.trim()))
+    return "只填写以 SHA256: 开头的主机指纹，不含位数、主机名或括号。";
+  return "";
+}
+
+export const sshAddressHint = "SSH 连接由运维中心发起。同一 VPC 优先填写内网 IP。";
+
+export function clearConnectionSecrets(value) {
+  return {
+    ...value, sshPassword: "", privateKey: "", passphrase: "", keyName: "", keyIssue: "",
+    hostKey: "", dbPassword: "",
+  };
+}
+
+export function sshCredentials(value) {
+  return {
+    sshUser: value.sshUser.trim(), sshPort: value.sshPort, sshAuth: value.sshAuth,
+    hostKey: value.hostKey?.trim(),
+    ...(value.sshAuth === "key"
+      ? { privateKey: value.privateKey, passphrase: value.passphrase }
+      : { sshPassword: value.sshPassword }),
+  };
+}
+
 export function CredentialFields({
   value,
   onChange,
@@ -417,7 +491,9 @@ export function CredentialFields({
   saved = false,
 }) {
   const change = (key, item) => onChange({ ...value, [key]: item });
-  const [error, setError] = useState("");
+  const keyRead = useRef(0);
+  // A file can finish reading after the user has already switched hosts.
+  useLayoutEffect(() => () => { keyRead.current++; }, [local, value.sshAuth]);
   return (
     <>
       {!local && (
@@ -431,7 +507,7 @@ export function CredentialFields({
             <Field
               label="SSH 端口"
               type="number"
-              value={value.sshPort || 22}
+              value={value.sshPort ?? 22}
               onChange={(event) => change("sshPort", event.target.value)}
             />
           </div>
@@ -446,6 +522,7 @@ export function CredentialFields({
                   sshPassword: "",
                   privateKey: "",
                   keyName: "",
+                  keyIssue: "",
                   passphrase: "",
                 })
               }
@@ -469,23 +546,28 @@ export function CredentialFields({
                     type="file"
                     aria-label="SSH 私钥文件"
                     onChange={async (event) => {
+                      const file = event.target.files?.[0];
+                      if (!file) return;
+                      const read = ++keyRead.current;
+                      event.target.value = "";
+                      onChange({ ...value, privateKey: "", keyName: file.name, passphrase: "", keyIssue: "正在读取私钥文件…" });
                       try {
-                        const file = event.target.files?.[0];
-                        onChange({
-                          ...value,
-                          privateKey: await readPrivateKey(file),
-                          keyName: file?.name || "",
-                        });
-                        setError("");
+                        const privateKey = await readPrivateKey(file);
+                        if (read !== keyRead.current) return;
+                        if (!privateKey.trim()) throw new Error("私钥文件为空，请重新选择。");
+                        onChange((current) => ({ ...current, privateKey, keyIssue: "" }));
                       } catch (error) {
-                        setError(error.message || "无法读取私钥文件");
+                        if (read === keyRead.current)
+                          onChange((current) => ({ ...current, keyIssue: error.message || "无法读取私钥文件，请重新选择。" }));
                       }
                     }}
                   />
                 </span>
               </Field>
+              {value.keyIssue && <small role="status">{value.keyIssue}</small>}
               <Field
                 label="私钥口令"
+                hint={saved && !value.keyName ? "保留原私钥时可留空。更换私钥后，如有口令请重新填写。" : "仅加密私钥需要填写。"}
                 type="password"
                 value={value.passphrase || ""}
                 onChange={(event) => change("passphrase", event.target.value)}
@@ -508,11 +590,17 @@ export function CredentialFields({
             label="SSH 主机指纹"
             value={value.hostKey || ""}
             onChange={(event) => change("hostKey", event.target.value)}
-            hint={value.sshAuth === "key" ? "选填。留空时记录首次成功连接的主机指纹，后续自动核对。" : "首次使用密码连接时请核对主机指纹。"}
+            placeholder="SHA256:…"
+            hint={value.sshAuth === "key" ? "选填。留空时记录首次成功连接的主机指纹，后续自动核对。"
+              : "首次密码连接须提供目标服务器的 SHA256 主机指纹，运维中心已信任该主机时可留空。"}
           />
+          {value.sshAuth !== "key" && !saved && <details className="ssh-host-help">
+            <summary>如何获取主机指纹？</summary>
+            <p>通过云控制台或可信终端登录目标服务器，执行以下命令。只复制所用主机密钥对应的 SHA256 字段。</p>
+            <code>{'for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f" -E sha256; done'}</code>
+          </details>}
         </>
       )}
-      {error && <Notice tone="red">{error}</Notice>}
     </>
   );
 }
@@ -564,7 +652,9 @@ export function DatabaseFields({
       <Field
         label="数据库端口"
         type="number"
-        value={value.dbPort || 3306}
+        min={1}
+        max={65535}
+        value={value.dbPort ?? 3306}
         onChange={(event) => set("dbPort", event.target.value)}
       />
       <Field
@@ -646,6 +736,7 @@ export function CheckResults({
   onAction,
   prioritize = false,
   actionTypes,
+  statusLabels,
 }) {
   const [showAll, setShowAll] = useState(false);
   const passed = (check) =>
@@ -722,7 +813,7 @@ export function CheckResults({
             <span
               className={`live-result ${success ? "pass" : pending ? "pending" : ["warning", "unknown"].includes(status) ? "warning" : "fail"}`}
             >
-              {success
+              {statusLabels?.[status] ?? (success
                 ? "通过"
                 : status === "running"
                   ? "执行中"
@@ -734,7 +825,7 @@ export function CheckResults({
                         ? "注意"
                         : status === "failed"
                           ? "失败"
-                          : "阻断"}
+                          : "阻断")}
             </span>
           </div>
         );

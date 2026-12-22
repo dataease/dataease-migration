@@ -1,5 +1,6 @@
 package com.dataease.migration.operations.api;
 
+import com.dataease.migration.operations.app.CenterStatus;
 import com.dataease.migration.operations.app.OperationsService;
 import com.dataease.migration.operations.app.PrecheckRuns;
 import com.dataease.migration.operations.auth.OperationsAuthService;
@@ -37,6 +38,7 @@ import java.util.concurrent.Semaphore;
 @RequestMapping("/api/ops")
 public final class OperationsController {
     private final OperationsService operations;
+    private final CenterStatus center;
     private final OperationsAuthService authentication;
     private final PrecheckRuns prechecks;
     private final ConcurrentHashMap<String, Download> exports = new ConcurrentHashMap<>();
@@ -45,10 +47,26 @@ public final class OperationsController {
     private record Download(Path file, String owner, Instant expires) {}
 
     public OperationsController(
-            OperationsService operations, OperationsAuthService authentication, PrecheckRuns prechecks) {
+            OperationsService operations, OperationsAuthService authentication, PrecheckRuns prechecks, CenterStatus center) {
         this.operations = operations;
+        this.center = center;
         this.authentication = authentication;
         this.prechecks = prechecks;
+    }
+
+    @GetMapping("/center/status")
+    public CenterStatus.Snapshot centerStatus() {
+        return center.snapshot();
+    }
+
+    @GetMapping("/packages/storage")
+    public Map<String,Object> packageStorage() {
+        return operations.packageStorage();
+    }
+
+    @PostMapping("/packages/cleanup")
+    public Map<String,Object> cleanupPackages(@RequestBody List<Map<String,Object>> selected) throws Exception {
+        return operations.cleanupPackages(selected);
     }
 
     @GetMapping("/state")
@@ -88,12 +106,6 @@ public final class OperationsController {
     public ResponseEntity<Map<String, Object>> service(
             @PathVariable String id, @RequestBody Map<String, Object> input) throws Exception {
         return ResponseEntity.accepted().body(operations.service(id, input));
-    }
-
-    @PostMapping("/instances/{id}/open-access")
-    public ResponseEntity<Map<String, Object>> openAccess(
-            @PathVariable String id, @RequestBody Map<String, Object> input) {
-        return ResponseEntity.accepted().body(operations.openAccess(id, input));
     }
 
     @PostMapping("/instances/{id}/uninstall")
@@ -181,21 +193,9 @@ public final class OperationsController {
         return operations.logs(id);
     }
 
-    @PostMapping("/tasks/{id}/acceptance/check")
-    public Map<String, Object> acceptanceCheck(@PathVariable String id) throws Exception {
-        return operations.acceptanceCheck(id);
-    }
-
-    @PutMapping("/tasks/{id}/acceptance")
-    public Map<String, Object> acceptance(
-            @PathVariable String id, @RequestBody Map<String, Object> input) {
-        return operations.saveAcceptance(id, input);
-    }
-
-    @PostMapping("/tasks/{id}/acceptance/complete")
-    public Map<String, Object> completeAcceptance(@PathVariable String id,
-            @RequestBody(required = false) Map<String, Object> input) {
-        return operations.finishAcceptance(id, input == null || input.isEmpty() ? null : input);
+    @PostMapping("/tasks/{id}/retry-verification")
+    public ResponseEntity<Map<String, Object>> retryVerification(@PathVariable String id) {
+        return ResponseEntity.accepted().body(operations.retryVerification(id));
     }
 
     @PostMapping(value = "/packages", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)

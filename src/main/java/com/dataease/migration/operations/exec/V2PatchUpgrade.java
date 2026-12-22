@@ -1,5 +1,7 @@
 package com.dataease.migration.operations.exec;
 
+import com.dataease.migration.operations.core.OperationDiagnostic;
+
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -11,6 +13,15 @@ import static com.dataease.migration.operations.exec.HostCommands.text;
 final class V2PatchUpgrade {
     private static final String RECOVERY = ".ops-v2-patch";
     private static final String DATA = "data/mysql";
+    private static final String CHECK_STAGED_CONFIG = """
+            for part in env application release; do
+                file=".ops-v2-patch/$part.next"
+                if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -s "$file" ] || [ "$(stat -c %h -- "$file")" != 1 ]; then
+                    printf '%s' "$part"
+                    exit 0
+                fi
+            done
+            """;
     private final HostCommands host;
     private final ComposeManager compose;
     private final DatabaseArchive database;
@@ -119,6 +130,8 @@ final class V2PatchUpgrade {
                     """, line -> {});
         } catch (IllegalStateException failure) {
             if (HostCommands.uncertainCompletion(failure)) throw failure;
+            String invalid = host.capture(i, c, workingDirectory(i) + CHECK_STAGED_CONFIG);
+            if (!invalid.isBlank()) throw invalidStagedConfig(invalid);
             throw new IllegalStateException("复制旧 MySQL 数据目录失败，请核对目标磁盘余量、目录权限和回退文件。", failure);
         }
         log.accept("旧 MySQL 数据目录已复制，正在切换部署配置。");
@@ -126,11 +139,27 @@ final class V2PatchUpgrade {
                 mv -T -- data/mysql .ops-v2-patch/mysql-original
                 mv -T -- .ops-v2-patch/mysql-next data/mysql
                 """;
-        host.run(i, c, workingDirectory(i) + switchData + """
+        // The MySQL copy may take minutes. Recheck every staged configuration
+        // before moving the original directory or replacing any live file.
+        String result = host.capture(i, c, workingDirectory(i) + CHECK_STAGED_CONFIG + switchData + """
                 mv -fT -- .ops-v2-patch/env.next .env
                 mv -fT -- .ops-v2-patch/application.next conf/application.yml
                 mv -fT -- .ops-v2-patch/release.next .ops-compose-release.yml
-                """, line -> {});
+                printf switched
+                """);
+        if (!"switched".equals(result)) throw invalidStagedConfig(result);
+    }
+
+    private static IllegalStateException invalidStagedConfig(String result) {
+        String file = switch (result) {
+            case "env" -> "环境变量";
+            case "application" -> "应用";
+            case "release" -> "镜像版本";
+            default -> throw new IllegalStateException("未能确认 V2 部署配置已切换，请核对升级任务日志。");
+        };
+        return OperationDiagnostic.failure("切换 V2 部署配置", "核对升级暂存文件",
+                "升级所需的" + file + "配置文件缺失或无效。",
+                "请检查安装目录的写入权限和磁盘空间，避免在升级期间清理临时文件。");
     }
 
     void restore(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {

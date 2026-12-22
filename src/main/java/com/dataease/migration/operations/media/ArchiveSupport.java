@@ -15,8 +15,14 @@ import java.util.zip.*;
 public final class ArchiveSupport {
     private static final long MAX_BYTES = 50L * 1024 * 1024 * 1024;
     private static final int MAX_ENTRIES = 200_000;
+    private static final int BUFFER = 128 * 1024;
 
     private ArchiveSupport() {}
+
+    /** Only fixed messages here may be shown. Never forward parser text or entry names. */
+    static final class RejectedEntry extends IOException {
+        private RejectedEntry(String reason) { super(reason); }
+    }
 
     public static String sha256(Path path) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -32,11 +38,21 @@ public final class ArchiveSupport {
 
     /** Indexes Docker-save entries and measures compressed layers without writing them to disk. */
     public static TarIndex imageIndex(Path archive) throws Exception {
-        try (BufferedInputStream source = new BufferedInputStream(Files.newInputStream(archive))) {
+        return imageIndex(Files.newInputStream(archive));
+    }
+
+    static TarIndex imageIndex(InputStream stream) throws Exception {
+        try (BufferedInputStream source = new BufferedInputStream(stream, BUFFER)) {
             source.mark(2);
             boolean gzip = source.read() == 0x1f && source.read() == 0x8b;
             source.reset();
-            try (InputStream input = gzip ? new GZIPInputStream(source) : source) {
+            try (InputStream input = gzip ? new GZIPInputStream(source, BUFFER) {
+                // Docker layers can be several GiB. Inflate past them in blocks while still checking the CRC.
+                private final byte[] discard = new byte[BUFFER];
+                @Override public long skip(long count) throws IOException {
+                    return count <= 0 ? 0 : Math.max(0, read(discard, 0, (int)Math.min(discard.length, count)));
+                }
+            } : source) {
                 Map<String, byte[]> metadata = new HashMap<>();
                 Set<String> files = new HashSet<>();
                 Map<String, String> global = new HashMap<>(), next = Map.of();
@@ -54,6 +70,7 @@ public final class ArchiveSupport {
                         while ((value = input.read()) != -1)
                             if (value != 0 || ++trailing > 1024 * 1024)
                                 throw new IOException("镜像尾部异常");
+                        if (gzip && source.read() != -1) throw new IOException("镜像压缩包尾部异常");
                         return new TarIndex(Map.copyOf(metadata), Set.copyOf(files),
                                 measurable ? 2 * total + expandedLayers : null);
                     }
@@ -156,7 +173,7 @@ public final class ArchiveSupport {
             blob.reset();
             if (prefix.length >= 2 && prefix[0] == 0x1f && prefix[1] == (byte) 0x8b) {
                 long expanded = 0;
-                try (var gzip = new GZIPInputStream(blob)) {
+                try (var gzip = new GZIPInputStream(blob, BUFFER)) {
                     byte[] buffer = new byte[64 * 1024];
                     for (int read; (read = gzip.read(buffer)) != -1; ) {
                         expanded += read;
@@ -173,11 +190,11 @@ public final class ArchiveSupport {
     }
 
     public static void extract(Path archive, Path directory) throws Exception {
-        extract(archive, directory, false);
+        extract(archive, directory, false, null);
     }
 
     public static void extractResources(Path archive, Path directory) throws Exception {
-        extract(archive, directory, true);
+        extract(archive, directory, true, null);
     }
 
     /** Merge into a mounted deployment without chmod/chown on installer-owned directories. */
@@ -204,18 +221,19 @@ public final class ArchiveSupport {
         }
     }
 
-    private static void extract(Path archive, Path directory, boolean backupResources) throws Exception {
+    static void extract(Path archive, Path directory, boolean backupResources, PackageScan scan) throws Exception {
         Path root = directory.toAbsolutePath().normalize();
         Files.createDirectories(root);
         if (Files.isSymbolicLink(root)) throw new IOException("解包目录不能是符号链接");
-        try (BufferedInputStream input = new BufferedInputStream(Files.newInputStream(archive))) {
+        try (BufferedInputStream input = new BufferedInputStream(
+                scan == null ? Files.newInputStream(archive) : scan.open(archive), BUFFER)) {
             input.mark(4);
             int first = input.read(), second = input.read();
             input.reset();
-            if (first == 'P' && second == 'K') unzip(input, root, zipEntries(archive));
+            if (first == 'P' && second == 'K') unzip(input, root, zipEntries(archive), scan);
             else if (first == 0x1f && second == 0x8b) {
-                try (GZIPInputStream gzip = new GZIPInputStream(input)) {
-                    untar(gzip, root, backupResources);
+                try (GZIPInputStream gzip = new GZIPInputStream(input, BUFFER)) {
+                    untar(gzip, root, backupResources, scan);
                 }
             } else throw new IOException("仅支持完整的 ZIP / JAR 或 TAR.GZ 归档");
         }
@@ -228,12 +246,12 @@ public final class ArchiveSupport {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
-                if (names.size() >= MAX_ENTRIES || !names.add(entry.getName()))
-                    throw new IOException("归档文件过多或含重复条目");
-                if (entry.getSize() > MAX_BYTES) throw new IOException("归档条目过大");
+                if (names.size() >= MAX_ENTRIES) throw new RejectedEntry("包内条目超过 20 万个。");
+                if (!names.add(entry.getName())) throw new RejectedEntry("包内存在重复路径。");
+                if (entry.getSize() > MAX_BYTES) throw new RejectedEntry("包内单个文件超过 50 GiB 上限。");
             }
         }
-        if (names.isEmpty()) throw new IOException("归档中没有可读取的条目");
+        if (names.isEmpty()) throw new RejectedEntry("压缩包内没有文件。");
         return names;
     }
 
@@ -243,28 +261,28 @@ public final class ArchiveSupport {
                 || name.chars().anyMatch(value -> value < 32)
                 || name.contains("\\")
                 || name.startsWith("/")
-                || name.matches("^[A-Za-z]:.*")) throw new IOException("归档含非法路径");
+                || name.matches("^[A-Za-z]:.*")) throw new RejectedEntry("包内包含不安全的路径。");
         Path relative;
         try {
             relative = Path.of(name);
         } catch (InvalidPathException exception) {
-            throw new IOException("归档路径无效");
+            throw new RejectedEntry("包内存在无效路径。");
         }
         for (Path part : relative)
-            if (part.toString().equals("..")) throw new IOException("归档目录穿越已阻止");
+            if (part.toString().equals("..")) throw new RejectedEntry("包内路径超出解压目录。");
         Path result = root.resolve(relative).normalize();
-        if (!result.startsWith(root) || result.equals(root)) throw new IOException("归档目录穿越已阻止");
+        if (!result.startsWith(root) || result.equals(root)) throw new RejectedEntry("包内路径超出解压目录。");
         for (Path ancestor = result.getParent();
                 ancestor != null && ancestor.startsWith(root);
                 ancestor = ancestor.getParent()) {
-            if (Files.isSymbolicLink(ancestor)) throw new IOException("解包路径含符号链接");
+            if (Files.isSymbolicLink(ancestor)) throw new RejectedEntry("解压路径包含符号链接。");
             if (ancestor.equals(root)) break;
         }
-        if (Files.isSymbolicLink(result)) throw new IOException("解包路径含符号链接");
+        if (Files.isSymbolicLink(result)) throw new RejectedEntry("解压路径包含符号链接。");
         return result;
     }
 
-    private static void unzip(InputStream source, Path root, Set<String> declared)
+    private static void unzip(InputStream source, Path root, Set<String> declared, PackageScan scan)
             throws Exception {
         long total = 0;
         Set<Path> seen = new HashSet<>();
@@ -282,7 +300,7 @@ public final class ArchiveSupport {
                     continue;
                 }
                 Path target = destination(root, entry.getName());
-                if (!seen.add(target)) throw new IOException("归档存在重复路径");
+                if (!seen.add(target)) throw new RejectedEntry("包内存在重复路径。");
                 if (entry.isDirectory()) {
                     if (input.read() != -1) throw new IOException("ZIP 目录不能包含文件内容");
                     Files.createDirectories(target);
@@ -290,13 +308,13 @@ public final class ArchiveSupport {
                     continue;
                 }
                 Files.createDirectories(target.getParent());
-                try (OutputStream output =
-                        Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                try (var output = scan == null ? Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)
+                        : scan.create(root, target)) {
                     byte[] buffer = new byte[65536];
                     int count;
                     while ((count = input.read(buffer)) != -1) {
                         total += count;
-                        if (total > MAX_BYTES) throw new IOException("归档解包体积超过 50GB 上限");
+                        if (total > MAX_BYTES) throw new RejectedEntry("解压后超过 50 GiB 上限。");
                         output.write(buffer, 0, count);
                     }
                 }
@@ -306,7 +324,7 @@ public final class ArchiveSupport {
         if (!actual.equals(declared)) throw new IOException("ZIP 文件不完整");
     }
 
-    private static void untar(InputStream input, Path root, boolean backupResources) throws Exception {
+    private static void untar(InputStream input, Path root, boolean backupResources, PackageScan scan) throws Exception {
         byte[] header = new byte[512];
         long total = 0;
         int count = 0;
@@ -326,17 +344,17 @@ public final class ArchiveSupport {
             }
             verifyTarChecksum(header);
             total += 512;
-            if (total > MAX_BYTES) throw new IOException("归档解包体积超过 50GB 上限");
-            if (++count > MAX_ENTRIES) throw new IOException("归档文件数量超过上限");
+            if (total > MAX_BYTES) throw new RejectedEntry("解压后超过 50 GiB 上限。");
+            if (++count > MAX_ENTRIES) throw new RejectedEntry("包内条目超过 20 万个。");
             long length = number(header, 124, 12);
-            if (length < 0 || length > MAX_BYTES) throw new IOException("归档条目过大");
+            if (length < 0 || length > MAX_BYTES) throw new RejectedEntry("包内单个文件超过 50 GiB 上限。");
             char type = (char) header[156];
             String name = text(header, 0, 100), prefix = text(header, 345, 155);
             if (!prefix.isEmpty()) name = prefix + "/" + name;
             if (type == 'x' || type == 'g' || type == 'L') {
                 if (length > 1024 * 1024) throw new IOException("归档扩展头过大");
                 total += length + padding(length);
-                if (total > MAX_BYTES) throw new IOException("归档解包体积超过 50GB 上限");
+                if (total > MAX_BYTES) throw new RejectedEntry("解压后超过 50 GiB 上限。");
                 byte[] metadata = input.readNBytes((int) length);
                 if (metadata.length != length) throw new EOFException("归档扩展头不完整");
                 skip(input, padding(length));
@@ -354,7 +372,7 @@ public final class ArchiveSupport {
                 if (!backupResources || (type != '0' && type != 0)
                         || !"1".equals(next.get("GNU.sparse.major")) || !"0".equals(next.get("GNU.sparse.minor"))
                         || !next.containsKey("GNU.sparse.name"))
-                    throw new IOException("不支持此归档的稀疏文件格式，请使用普通文件重新打包。");
+                    throw new RejectedEntry("包内存在不支持的稀疏文件。");
                 // PAX 1.0 stores a synthetic GNUSparseFile.* path in the normal header.
                 name = next.get("GNU.sparse.name");
                 logicalSize = sparseNumber(next.get("GNU.sparse.realsize"));
@@ -374,24 +392,25 @@ public final class ArchiveSupport {
                 continue;
             }
             Path target = destination(root, name);
-            if (!seen.add(target)) throw new IOException("归档存在重复路径");
+            if (!seen.add(target)) throw new RejectedEntry("包内存在重复路径。");
             if (type == '5') {
                 if (length != 0) throw new IOException("TAR 目录条目大小无效");
                 Files.createDirectories(target);
             } else if (type == '0' || type == 0) {
                 total += Math.max(logicalSize, length) + padding(length);
-                if (total > MAX_BYTES) throw new IOException("归档解包体积超过 50GB 上限");
+                if (total > MAX_BYTES) throw new RejectedEntry("解压后超过 50 GiB 上限。");
                 Files.createDirectories(target.getParent());
                 if (sparse) extractSparse(input, target, length, logicalSize);
                 else {
-                    try (OutputStream output = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                    try (var output = scan == null ? Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)
+                            : scan.create(root, target)) {
                         copy(input, output, length);
                     }
                 }
                 if ((number(header, 100, 8) & 0111) != 0
                         && !target.toFile().setExecutable(true, true))
                     throw new IOException("无法设置离线入口执行权限");
-            } else throw new IOException("归档含链接、设备或不支持的条目，已拒绝解包");
+            } else throw new RejectedEntry("包内包含链接或特殊文件，无法安全解压。");
             skip(input, padding(length));
         }
     }

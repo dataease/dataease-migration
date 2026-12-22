@@ -1,12 +1,102 @@
+import { VENDOR_ENTERPRISE_ADAPTER } from "./instanceEnvironment.js";
+
 export const date = (value) =>
   value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 
+// Match currentRecoveryTask on the server, including a failed attempt that
+// inherited the original protection backup. Tasks are ordered newest first.
+export function currentProtection(state, taskId, target, backup) {
+  if (!target?.recoveryRequired || backup?.status !== "已校验" || backup.restoreMode === "manual"
+      || backup.scope !== "整体备份" || backup.instanceId !== target.id) return false;
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (task?.state !== "failed" || task.upgradeRecovered || !task.dataChanged || task.currentTarget === false
+      || !["upgrade", "migrate", "restore", "plugin"].includes(task.kind)
+      || task.targetId !== target.id || task.targetBackupId !== backup.id)
+    return false;
+  const latest = state.tasks.find((item) => item.targetId === target.id && item.currentTarget !== false && item.dataChanged);
+  return latest?.id === taskId || (latest?.kind === "restore" && latest.state === "failed"
+    && latest.inheritedProtectionTaskId === taskId && latest.targetBackupId === backup.id);
+}
+
 export function canRebuildFromBackup(backup) {
-  return backup?.status === "已校验" && backup.scope === "整体备份" && backup.dbType === "MySQL"
+  return backup?.status === "已校验" && !backup.rebuildIssue && backup.scope === "整体备份" && backup.dbType === "MySQL"
     && (!backup.restoreMode || backup.restoreMode === "original-enterprise" && backup.consistent === "pause");
 }
 
 export const backupInstanceId = (backup) => backup?.currentInstanceId ?? backup?.instanceId;
+
+// Keep the stored status stable for older records and distinguish it from a different restore target.
+export const backupStatusLabel = (status) => status === "版本不一致" ? "备份内版本冲突" : status;
+
+export const sameVersion = (a, b) => Boolean(a && b) &&
+  String(a).replace(/^v/i, "") === String(b).replace(/^v/i, "");
+
+export function restoreMismatch(backup, item) {
+  const enterprise = backup?.restoreMode === "original-enterprise";
+  if (enterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false))
+    return "此备份仅可还原到原部署";
+  if (enterprise !== (item.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER)
+      || item.deploymentAdapter === "dataease-enterprise-compose-v1")
+    return "备份与目标的部署方式不匹配";
+  if (!sameVersion(item.version, backup?.version))
+    return item.version && backup?.version ? `当前 ${item.version}，需 ${backup.version}` : "无法核对版本";
+  if (item.dbType !== backup.dbType) return "数据库类型不匹配";
+  return item.arch === backup.arch ? "" : "架构不匹配";
+}
+
+export function matchingRestorePackage(backup, item) {
+  return sameVersion(item.version, backup.version) && item.arch === backup.arch
+    && (backup.restoreMode === "original-enterprise") === (item.edition === "enterprise");
+}
+
+export function supportsRestore(backup, item) {
+  return item.purposes?.includes("restore") || (backup.restoreMode !== "original-enterprise" && !item.purposes?.length);
+}
+
+export function readyToRebuild(backup, item) {
+  return item.status === "已校验" && item.installSupported !== false
+    && (!item.dbTypes?.length || item.dbTypes.includes("MySQL")) && supportsRestore(backup, item);
+}
+
+// These are candidate destinations. The server checks the selected deployment again before any write.
+export function restoreOptions(backup, instances, packages) {
+  if (backup.status !== "已校验") return { label: "暂不可还原", available: false };
+  if (backup.restoreMode === "manual") return { label: "仅供导出", available: false };
+  const matches = instances.filter(item => item.status !== "未安装" && !restoreMismatch(backup, item));
+  const original = matches.find(item => item.id === backupInstanceId(backup) && backup.currentInstanceDeployment !== false);
+  const existing = original ? "原部署还原" : matches.length ? "已有实例还原" : "";
+  const source = backup.restoreMode === "original-enterprise"
+    && instances.find(item => item.id === backupInstanceId(backup));
+  let existingDetail = "当前无匹配实例";
+  if (original) existingDetail = original.name;
+  else if (matches.length) existingDetail = `${matches.length} 个匹配实例`;
+  else if (source) {
+    if (source.status === "未安装" || backup.currentInstanceDeployment === false) existingDetail = "原部署已卸载或更换";
+    else if (source.version && !sameVersion(source.version, backup.version))
+      existingDetail = `${source.name} 当前为 ${source.version}，不能直接还原 ${backup.version} 备份`;
+    else existingDetail = restoreMismatch(backup, source);
+  }
+  const rebuild = canRebuildFromBackup(backup);
+  const media = rebuild && packages.some(item => matchingRestorePackage(backup, item) && readyToRebuild(backup, item));
+  const rebuildLabel = backup.restoreMode === "original-enterprise" ? "异机重建" : "空机重建";
+  return {
+    available: Boolean(existing || rebuild),
+    label: existing && rebuild
+      ? (media ? (original ? "原部署 / 异机" : "已有实例 / 空机") : existing)
+      : existing || (rebuild ? (media ? rebuildLabel : "重建需补包") : "无匹配目标"),
+    existing: existingDetail,
+    rebuild: rebuild ? (media ? `${rebuildLabel} · 已有 ${backup.version} 离线包` : `需上传 ${backup.version} · ${backup.arch} 离线包`)
+      : backup.rebuildIssue || (backup.scope === "整体备份" ? "此备份不支持重建" : "仅整体备份支持重建"),
+  };
+}
+
+export function matchesEnterpriseSource(backup, instance) {
+  const source = backup?.instanceSnapshot;
+  if (backup?.restoreMode !== "original-enterprise" || !source || !instance) return false;
+  if (instance.id && Array.isArray(backup.sourceHostIds)) return backup.sourceHostIds.includes(instance.id);
+  return Boolean((source.hostIdentity && source.hostIdentity === instance.hostIdentity)
+    || (source.host && source.host.toLowerCase() === instance.host?.toLowerCase()));
+}
 
 // Coverage describes the saved, verified recovery point; it does not infer off-site safety.
 export function backupProtection(instance, backups) {
@@ -16,9 +106,14 @@ export function backupProtection(instance, backups) {
   );
   const version = (value) => String(value || "").replace(/^v/i, "");
   const deployment = verified.filter((backup) => backup.currentInstanceDeployment !== false);
-  const current = deployment.filter((backup) => !backup.beforeMigration);
-  if (!current.length && deployment.length)
+  const current = deployment.filter((backup) => !backup.restoreResourceCopy && !backup.beforeRestore
+    && (!backup.beforeMigration || backup.restoredProtection));
+  if (!current.length && deployment.some((backup) => backup.beforeRestore))
+    return { protected: false, label: "还原后暂无备份", detail: "请创建整体备份" };
+  if (!current.length && deployment.some((backup) => backup.beforeMigration))
     return { protected: false, label: "迁移后暂无备份", detail: "请创建整体备份" };
+  if (!current.length && deployment.length)
+    return { protected: false, label: "仅有恢复前副本", detail: "请创建整体备份" };
   const compatible = current.filter(
     (backup) =>
       version(backup.version) === version(instance.version) &&

@@ -23,19 +23,23 @@ final class SharedEngineConfiguration {
     SharedEngineConfiguration(ObjectMapper json, DatabaseArchive database) { this.json = json; this.database = database; }
 
     boolean verify(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
-        DatabaseConnection route = route(credentials);
         try (Connection connection = database.connect(instance, credentials)) {
-            Codec codec = codec(connection);
-            try (Statement query = connection.createStatement();
-                    ResultSet rows = query.executeQuery("SELECT type,configuration FROM core_de_engine")) {
-                int count = 0;
-                while (rows.next()) {
-                    if (!"mysql".equalsIgnoreCase(rows.getString(1))
-                            || !matches(decode(rows.getString(2), codec), route)) return false;
-                    count++;
-                }
-                return count > 0;
+            return verify(connection, credentials);
+        }
+    }
+
+    boolean verify(Connection connection, Map<String, String> credentials) throws Exception {
+        DatabaseConnection route = route(credentials);
+        Codec codec = codec(connection);
+        try (Statement query = connection.createStatement();
+                ResultSet rows = query.executeQuery("SELECT type,configuration FROM core_de_engine")) {
+            int count = 0;
+            while (rows.next()) {
+                if (!"mysql".equalsIgnoreCase(rows.getString(1))
+                        || !matches(decode(rows.getString(2), codec), route)) return false;
+                count++;
             }
+            return count > 0;
         }
     }
 
@@ -178,7 +182,7 @@ final class SharedEngineConfiguration {
                     while (rows.next()) {
                         Map<String, Object> config = decode(rows.getString(3), codec);
                         if (!"mysql".equalsIgnoreCase(rows.getString(2)) || !matches(config, previous))
-                            throw new IllegalArgumentException("迁入引擎不属于已保护的源元数据库，已阻止隔离启动");
+                            throw new IllegalArgumentException("迁入引擎不属于已保护的源元数据库，已停止启动流程");
                         updates.add(Map.entry(rows.getLong(1), encode(versionMigration
                                 ? rebindEngine(config, next, tc) : rebind(config, next, tc), codec)));
                     }

@@ -99,9 +99,24 @@ public final class OperationsStore {
         }
     }
 
+    // An execution may still hold a snapshot after another request reverified or removed the package.
+    public synchronized void invalidatePackage(Map<String, Object> snapshot, String reason) {
+        if (!(snapshot.get("id") instanceof String id) || !"package".equals(snapshot.get("kind"))
+                || !"已校验".equals(snapshot.get("status"))) return;
+        var current = find("packages", id).orElse(null);
+        if (current == null || !"已校验".equals(current.get("status"))) return;
+        for (String field : List.of("sha256", "packageFileState", "revision"))
+            if (!java.util.Objects.equals(current.get(field), snapshot.get(field))) return;
+        current.put("status", "待校验");
+        current.put("validationMessage", reason);
+        current.put("revision", current.get("revision") instanceof Number value ? value.longValue() + 1 : 1L);
+        put("packages", id, current);
+    }
+
     // Verification can outlive a retention run or a concurrent recheck. Never upsert a
     // stale backup, or copy identities / metadata back from an imported manifest.
-    public synchronized Optional<Map<String, Object>> recordBackupCheck(Map<String, Object> snapshot, String status) {
+    public synchronized Optional<Map<String, Object>> recordBackupCheck(
+            Map<String, Object> snapshot, String status, boolean releaseChecked, String releaseIssue) {
         if (!(snapshot.get("id") instanceof String id)) return Optional.empty();
         var current = find("backups", id);
         if (current.isEmpty()) return Optional.empty();
@@ -109,6 +124,10 @@ public final class OperationsStore {
         for (String field : List.of("artifactPath", "sha256", "verificationRevision"))
             if (!java.util.Objects.equals(record.get(field), snapshot.get(field))) return Optional.empty();
         record.put("status", status);
+        if (releaseChecked) record.put("releaseChecked", true);
+        else record.remove("releaseChecked");
+        if (releaseIssue.isBlank()) record.remove("releaseIssue");
+        else record.put("releaseIssue", releaseIssue);
         record.put("verificationRevision", java.util.UUID.randomUUID().toString());
         record.put("lastCheckedAt", Instant.now().toString());
         return Optional.of(put("backups", id, record));
@@ -123,6 +142,32 @@ public final class OperationsStore {
             if (delete.executeUpdate() == 0) throw OperationsApiException.notFound("记录不存在");
         } catch (SQLException failure) {
             throw new IllegalStateException("Cannot remove operations record", failure);
+        }
+    }
+
+    /** Atomically retire the whole selection before deleting any files. The IDs also
+     * serve as a durable cleanup queue if the process is interrupted after commit. */
+    public synchronized void retireMedia(List<String> ids) {
+        try {
+            database.setAutoCommit(false);
+            try (PreparedStatement update = database.prepareStatement("""
+                    UPDATE operations_records SET collection = 'retiredMedia'
+                    WHERE collection IN ('packages','plugins') AND id = ?
+                    """)) {
+                for (String id : ids) {
+                    update.setString(1, id);
+                    if (update.executeUpdate() != 1)
+                        throw OperationsApiException.conflict("软件包已变化，请刷新后重新选择。");
+                }
+                database.commit();
+            } catch (SQLException | RuntimeException failure) {
+                database.rollback();
+                throw failure;
+            } finally {
+                database.setAutoCommit(true);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot retire software packages", failure);
         }
     }
 
@@ -255,28 +300,35 @@ public final class OperationsStore {
         }
     }
 
-    synchronized void appendPlatformLog(PlatformLogs.Level level, String source, String message,
-            String reference, Instant time, Instant cutoff, int capacity) throws SQLException {
+    synchronized void appendPlatformLogs(List<PlatformLogs.Entry> entries, boolean console, int capacity)
+            throws SQLException {
+        if (entries.isEmpty()) return;
         database.setAutoCommit(false);
-        try (PreparedStatement insert = database.prepareStatement(
-                "INSERT INTO platform_logs (time, level, source, message, reference) VALUES (?, ?, ?, ?, ?)");
+        try (PreparedStatement insert = database.prepareStatement("""
+                    INSERT INTO platform_logs (time, level, source, message, reference, console)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """);
                 PreparedStatement trim = database.prepareStatement("""
-                        DELETE FROM platform_logs WHERE time < ?
-                            OR sequence <= (SELECT sequence FROM platform_logs WHERE time >= ?
-                                ORDER BY sequence DESC LIMIT 1 OFFSET ?)
-                        """)) {
-            insert.setLong(1, time.toEpochMilli());
-            insert.setString(2, level.name());
-            insert.setString(3, source);
-            insert.setString(4, message);
-            insert.setString(5, reference);
-            insert.executeUpdate();
-            trim.setLong(1, cutoff.toEpochMilli());
-            trim.setLong(2, cutoff.toEpochMilli());
+                    DELETE FROM platform_logs WHERE console = ?
+                        AND sequence <= (SELECT sequence FROM platform_logs WHERE console = ?
+                            ORDER BY sequence DESC LIMIT 1 OFFSET ?)
+                    """)) {
+            for (var entry : entries) {
+                insert.setLong(1, entry.time().toEpochMilli());
+                insert.setString(2, entry.level());
+                insert.setString(3, entry.source());
+                insert.setString(4, entry.message());
+                insert.setString(5, entry.reference());
+                insert.setInt(6, console ? 1 : 0);
+                insert.addBatch();
+            }
+            insert.executeBatch();
+            trim.setInt(1, console ? 1 : 0);
+            trim.setInt(2, console ? 1 : 0);
             trim.setInt(3, capacity);
             trim.executeUpdate();
             database.commit();
-        } catch (SQLException failure) {
+        } catch (SQLException | RuntimeException failure) {
             database.rollback();
             throw failure;
         } finally {
@@ -291,16 +343,26 @@ public final class OperationsStore {
         }
     }
 
-    synchronized List<PlatformLogs.Entry> platformLogs(String level, String query, long before, Instant cutoff,
+    public synchronized long errorCountSince(Instant cutoff) throws SQLException {
+        try (var query = database.prepareStatement("SELECT count(*) FROM platform_logs WHERE level = 'ERROR' AND time >= ?")) {
+            query.setLong(1,cutoff.toEpochMilli());
+            try (var result = query.executeQuery()) {
+                if (!result.next()) throw new SQLException("Could not read platform log count");
+                return result.getLong(1);
+            }
+        }
+    }
+
+    synchronized List<PlatformLogs.Entry> platformLogs(String level, String query, long cursor, boolean forward, Instant cutoff,
             int limit) throws SQLException {
         try (PreparedStatement select = database.prepareStatement("""
                 SELECT sequence, time, level, source, message, reference FROM platform_logs
-                WHERE sequence < ? AND time >= ? AND (? = '' OR level = ?)
+                WHERE sequence %s ? AND time >= ? AND (? = '' OR level = ?)
                     AND (? = '' OR instr(lower(message), lower(?)) > 0
                         OR instr(lower(reference), lower(?)) > 0 OR instr(lower(source), lower(?)) > 0)
-                ORDER BY sequence DESC LIMIT ?
-                """)) {
-            select.setLong(1, before);
+                ORDER BY sequence %s LIMIT ?
+                """.formatted(forward ? ">" : "<", forward ? "ASC" : "DESC"))) {
+            select.setLong(1, cursor);
             select.setLong(2, cutoff.toEpochMilli());
             select.setString(3, level);
             select.setString(4, level);
@@ -309,8 +371,8 @@ public final class OperationsStore {
             try (ResultSet rows = select.executeQuery()) {
                 List<PlatformLogs.Entry> entries = new ArrayList<>();
                 while (rows.next()) entries.add(new PlatformLogs.Entry(rows.getLong(1),
-                        Instant.ofEpochMilli(rows.getLong(2)), rows.getString(3), rows.getString(4),
-                        rows.getString(5), rows.getString(6)));
+                        Instant.ofEpochMilli(rows.getLong(2)), rows.getString(3), LogText.clean(rows.getString(4)),
+                        LogText.clean(rows.getString(5)), LogText.reference(rows.getString(6))));
                 return entries;
             }
         }
@@ -358,9 +420,19 @@ public final class OperationsStore {
                             level TEXT NOT NULL,
                             source TEXT NOT NULL,
                             message TEXT NOT NULL,
-                            reference TEXT NOT NULL
+                            reference TEXT NOT NULL,
+                            console INTEGER NOT NULL DEFAULT 0
                         ) STRICT
                         """);
+                // Pre-console volumes only contain curated events. Keep their retention independent.
+                boolean hasConsole;
+                try (var columns = statement.executeQuery(
+                        "SELECT 1 FROM pragma_table_info('platform_logs') WHERE name = 'console'")) {
+                    hasConsole = columns.next();
+                }
+                if (!hasConsole)
+                    statement.executeUpdate("ALTER TABLE platform_logs ADD COLUMN console INTEGER NOT NULL DEFAULT 0");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS platform_logs_channel ON platform_logs(console, sequence)");
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS platform_logs_time ON platform_logs(time)");
             }
             if (!initialized)

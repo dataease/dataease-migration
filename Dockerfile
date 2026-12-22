@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/root/.m2/repository,sharing=locked \
 
 FROM ${JAVA_BASE_IMAGE}
 ARG APP_VERSION=1.1
-LABEL org.opencontainers.image.version="v${APP_VERSION}"
+LABEL org.opencontainers.image.version="v${APP_VERSION}" io.dataease.migration="true"
 STOPSIGNAL SIGTERM
 
 WORKDIR /opt/apps
@@ -37,6 +37,7 @@ WORKDIR /opt/apps
 RUN apk add --no-cache bash tar docker-cli docker-cli-compose curl iproute2 coreutils findutils util-linux procps acl && \
     addgroup -g 61537 migration && adduser -D -u 61537 -G migration -s /sbin/nologin migration && \
     install -d -o root -g root -m 0700 /run/de-private && \
+    install -d -o migration -g migration -m 0700 /home/migration/sqlite && \
     install -d -o root -g migration -m 0750 /run/dataease-host
 COPY --from=agent-build /de-host-agent /usr/local/sbin/de-host-agent
 COPY --chmod=0755 src/main/resources/operations/migration-dectl.sh /usr/local/sbin/de-migration-dectl
@@ -46,6 +47,8 @@ COPY --chmod=0755 docker/setup-code /usr/local/bin/setup-code
 COPY --from=application-build /build/target/dataease-migration-${APP_VERSION}.jar /opt/apps/app.jar
 COPY plugins /opt/apps/plugins
 
+# SQLite JDBC extracts its native library at startup. Docker tmpfs mounts may be noexec.
+ENV JAVA_OPTIONS="-Dorg.sqlite.tmpdir=/home/migration/sqlite"
 ENV JAVA_APP_JAR=/opt/apps/app.jar
 ENV JAVA_APP_DIR=/opt/apps
 ENV MIGRATION_PLUGINS_DIRECTORY=/opt/apps/plugins

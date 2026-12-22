@@ -33,6 +33,9 @@ public final class DataEaseOfflinePackage {
     }
 
     public static Map<String, Object> inspect(Path root, ObjectMapper json) throws Exception {
+        return inspect(root, json, null);
+    }
+    static Map<String, Object> inspect(Path root, ObjectMapper json, PackageScan scan) throws Exception {
         if (!Files.isRegularFile(root.resolve("dataease/templates/application.yml"))
                 || !Files.isDirectory(root.resolve("images")))
             throw new IllegalArgumentException("离线包缺少应用配置模板或 images 目录");
@@ -60,7 +63,7 @@ public final class DataEaseOfflinePackage {
         if (archives.isEmpty() || archives.size() > 32)
             throw new IllegalArgumentException("离线包须包含完整 Docker-save 镜像归档，最多32个");
         for (Path archive : archives) {
-            ArchiveSupport.TarIndex index = ArchiveSupport.imageIndex(archive);
+            ArchiveSupport.TarIndex index = scan==null ? ArchiveSupport.imageIndex(archive) : scan.index(archive, archives.size());
             byte[] manifestBytes = index.metadata().get("manifest.json");
             if (manifestBytes == null)
                 throw new IllegalArgumentException("镜像归档缺少 Docker-save manifest.json");
@@ -185,7 +188,7 @@ public final class DataEaseOfflinePackage {
             for (Path file : files.filter(Files::isRegularFile).toList())
                 hashes.put(
                         root.relativize(file).toString().replace('\\', '/'),
-                        ArchiveSupport.sha256(file));
+                        scan==null ? ArchiveSupport.sha256(file) : scan.hash(file));
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("version", version);
@@ -226,11 +229,18 @@ public final class DataEaseOfflinePackage {
             if (dbName.matches("[A-Za-z][A-Za-z0-9_]{0,63}")) result.put("defaultDatabaseName", dbName);
             if (dbHost.matches("[a-z][a-z0-9_-]+")) result.put("defaultDatabaseHost", dbHost);
             int gateway = defaultPort(defaults, "DE_APISIX_PORT");
-            int app = defaultPort(defaults, "DE_PORT");
             if (gateway > 0) result.put("defaultServicePort", gateway);
-            if (v2 && app > 0) result.put("defaultApplicationPort", app);
         }
         return result;
+    }
+
+    public static boolean gatewayOnly(Path root) throws java.io.IOException {
+        Path script = root.resolve("install.sh");
+        if (!Files.isRegularFile(script) || Files.size(script) > 2 * 1024 * 1024) return false;
+        try (var lines = Files.lines(script)) {
+            return lines.map(String::strip).anyMatch(line ->
+                    line.equals("sed -i '/^    ports:$/,+1d' docker-compose.yml"));
+        }
     }
 
     public static Map<String, String> vendorEnvironment(Path settings) throws Exception {
@@ -344,6 +354,44 @@ public final class DataEaseOfflinePackage {
                 && "v2.10.28".equals(pkg.get("version"))
                 && managedPurposes(pkg).contains("restore")) return "v2.10.26";
         return "";
+    }
+
+    public static String gatewayVersion(Map<String, Object> pkg) {
+        if (!ADAPTER.equals(pkg.get("adapter")) || !"enterprise".equals(pkg.get("edition"))
+                || !(pkg.get("enterpriseImages") instanceof Map<?, ?> images)
+                || !(images.get("apisix") instanceof Map<?, ?> gateway)
+                || !(gateway.get("reference") instanceof String ref)) return "";
+        String name = ref.substring(ref.lastIndexOf('/') + 1);
+        return name.matches("apisix:[0-9]+[.][0-9]+[.][0-9]+-debian") ? name.substring("apisix:".length()) : "";
+    }
+
+    /** The installer also compares the service set, deployment templates and image IDs. */
+    public static String gatewayUpgradeFrom(Map<String, Object> target) {
+        return "builtin".equals(target.get("manifestSource"))
+                && (String.valueOf(target.get("version")).startsWith("v3.") || v2GatewayRelease(target))
+                && "3.20.0-debian".equals(gatewayVersion(target)) ? "3.17.0-debian" : "";
+    }
+
+    public static boolean v2GatewayRelease(Map<String, Object> pkg) {
+        return "v2.10.29".equals(pkg.get("version")) && "builtin".equals(pkg.get("manifestSource"))
+                && "3.20.0-debian".equals(gatewayVersion(pkg))
+                && screenshotImage(pkg).equals("de-playwright-api:v1.65.1-noble-1120");
+    }
+
+    private static String screenshotImage(Map<String, Object> pkg) {
+        if (!(pkg.get("enterpriseImages") instanceof Map<?, ?> images)
+                || !(images.get("api") instanceof Map<?, ?> api)
+                || !(api.get("reference") instanceof String ref)) return "";
+        return ref.substring(ref.lastIndexOf('/') + 1);
+    }
+
+    public static boolean supportsGatewayUpgrade(Map<String, Object> source, Map<String, Object> target) {
+        String from = gatewayUpgradeFrom(target);
+        if (from.isEmpty() || !"builtin".equals(source.get("manifestSource"))
+                || !from.equals(gatewayVersion(source))) return false;
+        if (v2GatewayRelease(target)) return "v2.10.28".equals(source.get("version"))
+                && "de-playwright-api:v1.58.2-noble-0421".equals(screenshotImage(source));
+        return String.valueOf(source.get("version")).startsWith("v3.");
     }
 
     public static boolean supportsV2ComponentUpgrade(String from, Map<String, Object> target) {
