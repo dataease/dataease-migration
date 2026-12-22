@@ -1,4 +1,13 @@
 let csrfToken = "";
+const gatewayFailure = (status) => [408, 502, 503, 504].includes(status);
+function httpMessage(status) {
+  if (status === 413) return "文件或请求过大（HTTP 413）。请检查反向代理和运维中心的上传限制。";
+  if (gatewayFailure(status)) {
+    const reason = { 408: "请求超时", 502: "网关未收到有效响应", 503: "服务暂不可用", 504: "网关等待响应超时" };
+    return `${reason[status]}（HTTP ${status}）。如已提交操作，请先核对结果，避免重复执行。`;
+  }
+  return `请求失败（HTTP ${status}）`;
+}
 function apiError(value, fallback) {
   const error = new Error(value?.message || fallback);
   if (value?.diagnostic) error.diagnostic = value.diagnostic;
@@ -29,7 +38,7 @@ async function request(path, options = {}) {
       : null;
     if (response.status === 401)
       window.dispatchEvent(new Event("session-expired"));
-    const error = apiError(value, `请求失败（HTTP ${response.status}）`);
+    const error = apiError(value, httpMessage(response.status));
     error.status = response.status;
     throw error;
   }
@@ -64,20 +73,30 @@ export function uploadFile(path, body, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response) resolve(xhr.response);
       else {
         if (xhr.status === 401) window.dispatchEvent(new Event("session-expired"));
-        reject(apiError(xhr.response, `请求失败（HTTP ${xhr.status}）`));
+        reject(apiError(xhr.response, httpMessage(xhr.status)));
       }
     };
-    xhr.onerror = () => reject(new Error("上传连接中断，请核对软件包或备份列表。"));
+    xhr.onerror = () => reject(new Error("上传中断。请先刷新" + (path === "/backups/import" ? "备份" : "软件包") + "列表，确认未入库后再上传。"));
     xhr.send(body);
   });
 }
 export async function pollTaskSubmission(body, onUpdate, signal) {
-  const connectionLost = () => new Error("暂时无法确认提交结果，请先在任务中心核对。");
+  const connectionLost = (cause) => {
+    const code = cause?.status ? `（HTTP ${cause.status}）` : "";
+    const error = new Error(`暂时无法确认提交结果${code}。请先在任务中心按实例和提交时间核对，避免重复执行。`);
+    error.uncertain = true;
+    return error;
+  };
+  const interrupted = (error) => error instanceof TypeError || error instanceof SyntaxError || gatewayFailure(error.status);
+  const validate = (result) => {
+    if (!result?.id || !result.state) throw new TypeError("任务提交响应不完整");
+    return result;
+  };
   let snapshot;
   try {
-    snapshot = await api("/task-submissions", { method: "POST", body, signal });
+    snapshot = validate(await api("/task-submissions", { method: "POST", body, signal }));
   } catch (error) {
-    throw error instanceof TypeError ? connectionLost() : error;
+    throw interrupted(error) ? connectionLost(error) : error;
   }
   const path = `/task-submissions/${encodeURIComponent(snapshot.id)}`;
   let failures = 0;
@@ -90,12 +109,11 @@ export async function pollTaskSubmission(body, onUpdate, signal) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     if (signal.aborted) return null;
     try {
-      snapshot = await api(path, { cache: "no-store", signal });
+      snapshot = validate(await api(path, { cache: "no-store", signal }));
       failures = 0;
     } catch (error) {
       if (signal.aborted) return null;
-      if (!(error instanceof TypeError)) throw error;
-      if (++failures >= 5) throw connectionLost();
+      if (!interrupted(error) || ++failures >= 5) throw connectionLost(error);
       snapshot = { ...snapshot, state: "reconnecting" };
     }
   }

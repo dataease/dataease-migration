@@ -47,13 +47,18 @@ public final class DownloadHttp implements AutoCloseable {
             public String resolveCanonicalHostname(String host) throws UnknownHostException { resolve(host); return host; }
         };
         var manager = PoolingHttpClientConnectionManagerBuilder.create().setDnsResolver(dns)
-                .setMaxConnTotal(24).setMaxConnPerRoute(16)
+                // Eight transfers of at most eight ranges, plus catalogue/redirect requests.
+                .setMaxConnTotal(68).setMaxConnPerRoute(64)
                 .setDefaultConnectionConfig(ConnectionConfig.custom().setConnectTimeout(Timeout.ofSeconds(15))
                         .setSocketTimeout(Timeout.ofSeconds(30)).build()).build();
         client = HttpClients.custom().setConnectionManager(manager).disableRedirectHandling()
                 .disableAutomaticRetries().disableCookieManagement().disableContentCompression()
                 .setDefaultRequestConfig(RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofSeconds(20))
                         .setResponseTimeout(Timeout.ofSeconds(30)).build()).build();
+    }
+
+    static final class OriginDenied extends IllegalArgumentException {
+        private OriginDenied(String reason) { super(reason); }
     }
 
     public URI validate(String value) {
@@ -63,14 +68,18 @@ public final class DownloadHttp implements AutoCloseable {
                     || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawFragment() != null
                     || port(uri) < 1 || port(uri) > 65535 || value.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException();
             if (privateHosts.contains(uri.getHost().toLowerCase(Locale.ROOT)) && !privatePorts.containsKey(origin(uri)))
-                throw new IllegalArgumentException("此内网来源端口不在下载白名单内");
+                throw new OriginDenied("下载地址的协议或端口与可信仓库配置不符。");
             for (InetAddress address : InetAddress.getAllByName(uri.getHost()))
                 if (!publicAddress(address) && !privatePorts.containsKey(origin(uri)))
-                    throw new IllegalArgumentException("下载地址不允许访问内网或保留地址；内网仓库需由管理员配置来源白名单");
+                    throw new OriginDenied("该内网或保留地址不在允许下载的范围内。");
             return uri;
+        } catch (OriginDenied denied) {
+            throw denied;
         } catch (IllegalArgumentException error) {
-            throw new IllegalArgumentException(error.getMessage() == null ? "请填写可直接下载文件的HTTP或HTTPS地址" : error.getMessage());
-        } catch (Exception error) { throw new IllegalArgumentException("下载地址格式无效或域名无法解析"); }
+            throw new IllegalArgumentException("请填写可直接下载文件的 HTTP 或 HTTPS 地址。");
+        } catch (UnknownHostException error) {
+            throw new IllegalArgumentException("运维中心无法解析下载域名，请检查服务器的 DNS 设置或上传本地文件。");
+        } catch (Exception error) { throw new IllegalArgumentException("请填写完整的 HTTP 或 HTTPS 文件直链，地址中不能含空格。"); }
     }
 
     public Response open(String url, String range, String validator, Set<HttpGet> active) throws Exception {

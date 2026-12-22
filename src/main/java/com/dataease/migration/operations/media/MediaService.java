@@ -3,8 +3,10 @@ package com.dataease.migration.operations.media;
 import com.dataease.migration.operations.core.OperationsApiException;
 import com.dataease.migration.operations.core.OperationsFiles;
 import com.dataease.migration.operations.core.OperationsProperties;
+import com.dataease.migration.operations.core.OperationsStore;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 
 import org.springframework.stereotype.Service;
 
@@ -29,34 +31,119 @@ public final class MediaService {
     private final Path root;
     private final Path backups;
     private final ObjectMapper json;
+    private final OperationsStore store;
 
-    public MediaService(OperationsProperties properties, ObjectMapper json) throws IOException {
+    public MediaService(OperationsProperties properties, ObjectMapper json, OperationsStore store) throws IOException {
         root = properties.dataDirectory().resolve("media");
         backups = properties.dataDirectory().resolve("backups");
         OperationsFiles.createPrivateDirectory(root);
         this.json = json;
+        this.store = store;
     }
 
     public Map<String, Object> upload(InputStream source, String kind, String filename)
             throws Exception {
-        return upload(source, kind, filename, null, null);
+        var record = stageUpload(source, kind, filename);
+        try {
+            return inspectStaged(record, MediaProgress.NONE);
+        } catch (Exception failure) {
+            delete(record);
+            throw failure;
+        }
     }
 
     public void discardDownloadReservation(String id) throws IOException {
         if (!id.matches(UUID_PATTERN)) throw bad("下载入库标识无效");
+        if (store.find("packages",id).isPresent() || store.find("plugins",id).isPresent()) return;
         ArchiveSupport.deleteTree(root.resolve(id));
     }
 
-    /** Only the downloader supplies a reserved ID; HTTP upload never accepts an artifact ID. */
-    public Map<String, Object> upload(InputStream source, String kind, String filename, String reservedId, String expectedSha256)
+    @PostConstruct
+    void resumeCleanup() {
+        for (var retired : store.list("retiredMedia")) finishCleanup(text(retired.get("id")));
+    }
+
+    public boolean finishCleanup(String id) {
+        if (store.find("retiredMedia",id).isEmpty()) return true;
+        try {
+            if (!id.matches(UUID_PATTERN) || Files.isSymbolicLink(root)
+                    || store.find("packages", id).isPresent() || store.find("plugins", id).isPresent())
+                throw new IOException("Invalid retired package");
+            ArchiveSupport.deleteTree(root.resolve(id));
+            store.remove("retiredMedia",id);
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("软件包 {} 文件未清理完毕，服务重启后重试", id);
+            return false;
+        }
+    }
+
+    // Report the original file, extracted contents and manifests. Never follow links,
+    // accept client paths, or count imported backups in the software library.
+    public long storageBytes(Map<String,Object> record) throws IOException {
+        return directoryBytes(getPath(record).getParent());
+    }
+
+    public long transferBytes(List<Map<String,Object>> downloads, Set<String> published) throws IOException {
+        long size = directoryBytes(root.resolveSibling("downloads"));
+        for (var record : downloads) {
+            String id = text(record.get("reservedMediaId"));
+            if (id.matches(UUID_PATTERN) && !published.contains(id)
+                    && !Set.of("completed", "cancelled").contains(text(record.get("state"))))
+                size += directoryBytes(root.resolve(id));
+        }
+        return size;
+    }
+
+    private static long directoryBytes(Path directory) throws IOException {
+        if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) return 0;
+        class Usage extends SimpleFileVisitor<Path> {
+            long total;
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (attrs.isRegularFile()) total += attrs.size();
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
+                // Checkpoints may be replaced while a download is in progress.
+                if (error instanceof NoSuchFileException) return FileVisitResult.CONTINUE;
+                throw error;
+            }
+        }
+        var usage = new Usage();
+        Files.walkFileTree(directory, usage);
+        return usage.total;
+    }
+
+    /** A reserved file has no published record. Only the transfer that holds its ID may write it. */
+    public Path downloadTarget(String id) throws IOException {
+        if (!id.matches(UUID_PATTERN) || store.find("packages",id).isPresent() || store.find("plugins",id).isPresent()
+                || store.find("retiredMedia",id).isPresent())
+            throw bad("该下载的入库标识已被使用，请重新下载。");
+        Path directory = root.resolve(id);
+        OperationsFiles.createPrivateDirectory(directory);
+        Path file = directory.resolve("artifact");
+        if (Files.isSymbolicLink(directory) || Files.isSymbolicLink(file))
+            throw bad("下载文件类型异常，请重新下载。");
+        return file;
+    }
+
+    public Map<String,Object> stagedDownload(String id, String kind, String name, String digest) throws Exception {
+        Path file = downloadTarget(id);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) <= 0 || Files.size(file) > MAX_UPLOAD)
+            throw bad("下载文件不完整或超过上传上限。");
+        // A failed attempt may leave an unpublished extraction. Never trust it on retry.
+        try (var children=Files.list(file.getParent())) {
+            for (var child : children.toList()) if (!child.equals(file)) ArchiveSupport.deleteTree(child);
+        }
+        return staged(id, kind, name, file, digest);
+    }
+
+    public Map<String, Object> stageUpload(InputStream source, String kind, String filename)
             throws Exception {
         if (!Set.of("package", "plugin", "backup", "install", "upgrade").contains(kind))
             throw bad("不支持的介质类型");
-        if (reservedId != null && (!reservedId.matches(UUID_PATTERN) || !Set.of("package", "plugin").contains(kind)))
-            throw bad("下载入库标识无效");
-        String id = reservedId == null ? UUID.randomUUID().toString() : reservedId;
+        String id = UUID.randomUUID().toString();
         Path directory = root.resolve(id), file = directory.resolve("artifact");
-        if (reservedId != null && Files.exists(directory)) ArchiveSupport.deleteTree(directory);
         OperationsFiles.createPrivateDirectory(directory);
         try {
             MessageDigest checksum = MessageDigest.getInstance("SHA-256");
@@ -73,38 +160,51 @@ public final class MediaService {
                     output.write(buffer, 0, count);
                     checksum.update(buffer, 0, count);
                 }
-                if (size == 0) throw bad("上传文件为空");
+                if (size == 0) throw bad("文件为空，请选择已下载完成的文件。");
             }
-            Map<String, Object> record = new LinkedHashMap<>();
-            record.put("id", id);
-            record.put("kind", kind.equals("install") || kind.equals("upgrade") ? "package" : kind);
-            record.put("fileName", filename(filename));
-            record.put("artifactPath", file.toString());
-            record.put("sizeBytes", Files.size(file));
-            record.put("size", size(Files.size(file)));
-            String digest = HexFormat.of().formatHex(checksum.digest());
-            if (expectedSha256 != null && !expectedSha256.equals(digest))
-                throw bad("下载介质摘要在入库前发生变化");
-            record.put("sha256", digest);
-            record.put("uploadedAt", Instant.now().toString());
-            record.put("status", "待校验");
-            // BackupService decrypts and validates the actual backup manifest; upload metadata
-            // never supplies one.
-            return kind.equals("backup") ? record : inspect(record, file, digest);
+            return staged(id,kind,filename,file,HexFormat.of().formatHex(checksum.digest()));
         } catch (Exception exception) {
             ArchiveSupport.deleteTree(directory);
             throw exception;
         }
     }
 
+    private Map<String,Object> staged(String id, String kind, String name, Path file, String digest) throws IOException {
+        Map<String,Object> record=new LinkedHashMap<>();
+        record.put("id",id);
+        record.put("kind",kind.equals("install") || kind.equals("upgrade") ? "package" : kind);
+        record.put("fileName",filename(name));
+        record.put("artifactPath",file.toString());
+        record.put("sizeBytes",Files.size(file));
+        record.put("size",size(Files.size(file)));
+        record.put("sha256",digest);
+        record.put("uploadedAt",Instant.now().toString());
+        record.put("status","待校验");
+        return record;
+    }
+
+    public Map<String,Object> inspectStaged(Map<String,Object> record, MediaProgress progress) throws Exception {
+        if ("backup".equals(record.get("kind"))) return record;
+        return inspect(record, getPath(record), text(record.get("sha256")), progress);
+    }
+
     public synchronized Map<String, Object> verify(Map<String, Object> record) throws Exception {
+        try {
+            return verifyContents(record);
+        } catch (Exception failure) {
+            store.invalidatePackage(record, "离线包校验未通过，请检查文件并重新校验。");
+            throw failure;
+        }
+    }
+
+    private Map<String, Object> verifyContents(Map<String, Object> record) throws Exception {
         Path file = getPath(record);
         String before = record.containsKey(FILE_STATE) ? packageFileState(file) : null;
         String digest = ArchiveSupport.sha256(file);
         if (!(record.get("sha256") instanceof String expected) || !digest.equals(expected))
             throw bad("介质 SHA-256 与入库记录不一致，已阻止使用");
         Map<String, Object> verified = inspect(record, file, digest);
-        if ("package".equals(record.get("kind")) && "已校验".equals(record.get("status"))
+        if ("package".equals(record.get("kind")) && ("已校验".equals(record.get("status")) || before != null)
                 && record.get("files") instanceof Map<?, ?> files
                 && !files.isEmpty() && !files.equals(verified.get("files")))
             throw bad("解包文件与原校验清单不一致，请移除后重新上传离线包。");
@@ -124,7 +224,11 @@ public final class MediaService {
     }
 
     private Map<String, Object> inspect(Map<String, Object> record, Path file, String digest) throws Exception {
-        Map<String, Object> result = inspectContents(record, file, digest);
+        return inspect(record, file, digest, MediaProgress.NONE);
+    }
+
+    private Map<String, Object> inspect(Map<String, Object> record, Path file, String digest, MediaProgress progress) throws Exception {
+        Map<String, Object> result = inspectContents(record, file, digest, progress);
         if ("package".equals(result.get("kind")) && "已校验".equals(result.get("status")))
             result.put(FILE_STATE, packageFileState(file));
         return result;
@@ -177,13 +281,18 @@ public final class MediaService {
             throw bad(text(record.getOrDefault("validationMessage", "离线包尚未通过校验。")));
         if (needsPackageVerification(record))
             throw bad("该离线包需要在软件包库完成一次校验后才能使用。");
-        checkPackageFileState(record, getPath(record));
+        checkPackageFileState(record);
         return packageDisplay(record);
     }
 
-    private void checkPackageFileState(Map<String, Object> record, Path artifact) throws Exception {
-        if (!Objects.equals(record.get(FILE_STATE), packageFileState(artifact)))
-            throw bad("离线包或解包文件的状态已变化，请先在软件包库重新校验。");
+    private void checkPackageFileState(Map<String, Object> record) throws Exception {
+        try {
+            if (!Objects.equals(record.get(FILE_STATE), packageFileState(getPath(record))))
+                throw bad("离线包或解包文件的状态已变化，请先在软件包库重新校验。");
+        } catch (OperationsApiException failure) {
+            store.invalidatePackage(record, failure.getMessage());
+            throw failure;
+        }
     }
 
     private static String packageFileState(Path artifact) throws Exception {
@@ -219,7 +328,7 @@ public final class MediaService {
         }
     }
 
-    private Map<String, Object> inspectContents(Map<String, Object> record, Path file, String digest) throws Exception {
+    private Map<String, Object> inspectContents(Map<String, Object> record, Path file, String digest, MediaProgress progress) throws Exception {
         Map<String, Object> result = cleanRecord(record);
         result.put("sha256", digest);
         if ("backup".equals(record.get("kind"))
@@ -229,22 +338,25 @@ public final class MediaService {
         }
         if (!Set.of("package", "plugin").contains(String.valueOf(record.get("kind"))))
             throw bad("介质类型无效");
-        Path content = extract(file, digest);
+        if ("plugin".equals(record.get("kind"))) progress.update("校验插件和版本信息",0,0,"");
+        var scan = new PackageScan(file.getParent().resolve("content"), progress);
+        Path content = extract(file, digest, "plugin".equals(record.get("kind")), scan);
         Path supplied = file.getParent().resolve("operator-manifest.json");
+        Path embeddedPlugin = Files.isRegularFile(content.resolve("META-INF/dataease-plugin.json"))
+                ? content.resolve("META-INF/dataease-plugin.json") : content.resolve("plugin.json");
         if ("plugin".equals(record.get("kind"))) {
-            Path embedded =
-                    Files.isRegularFile(content.resolve("META-INF/dataease-plugin.json"))
-                            ? content.resolve("META-INF/dataease-plugin.json")
-                            : content.resolve("plugin.json");
+            if (DataEaseOfflinePackage.locate(content).isPresent()
+                    || Files.isRegularFile(content.resolve("operations-manifest.json")))
+                throw bad("识别到安装或升级包。请在「安装 / 升级包」中上传离线包，或重新选择插件包。");
             if (Files.exists(supplied))
                 return plugin(record, content, readManifest(supplied), "operator");
-            if (!Files.isRegularFile(embedded)) {
+            if (!Files.isRegularFile(embeddedPlugin)) {
                 Map<String, Object> nativeInfo = nativePlugin(content);
                 if (!nativeInfo.isEmpty())
                     return plugin(record, content, nativeInfo, "jar-descriptor");
-                return unavailable(result, "待补充清单", "JAR 缺少插件描述及兼容清单，请补充可核验的版本信息。");
+                return unavailable(result, "待补充清单", "未找到插件描述。请确认选对了插件包，或向提供方索取兼容清单。");
             }
-            return plugin(record, content, readManifest(embedded), "embedded");
+            return plugin(record, content, readManifest(embeddedPlugin), "embedded");
         }
         if (Files.exists(supplied)) {
             Map<String, Object> manifest = readManifest(supplied);
@@ -267,16 +379,17 @@ public final class MediaService {
             Optional<Path> vendor = DataEaseOfflinePackage.locate(content);
             if (vendor.isPresent()) {
                 try {
-                    return builtinPackage(record, vendor.get());
+                    return builtinPackage(record, vendor.get(), Map.of(), scan);
                 } catch (IllegalArgumentException invalid) {
                     return unavailable(result, "待补充清单", invalid.getMessage());
                 }
             }
+            if (Files.isRegularFile(embeddedPlugin) || !nativePlugin(content).isEmpty())
+                throw bad("识别到 DataEase 插件包。请在「插件包」中上传原始 JAR 或 ZIP，或重新选择离线包。");
             return unavailable(
                     result,
                     "待补充清单",
-                    "离线包未提供平台执行清单。请补充精确版本、架构、数据库、用途、全部文件摘要及 operationsProtocol=1"
-                            + " 的非交互入口；不会从文件名推断，也不会执行原始安装脚本。");
+                    "无法识别安装包。请选择原厂离线包，或向提供方索取执行清单。");
         }
         if (manifests.size() != 1)
             return unavailable(result, "校验失败", "离线包存在多个 operations-manifest.json，无法确定唯一执行入口。");
@@ -295,11 +408,11 @@ public final class MediaService {
             throw bad("备份清单必须从实际备份归档解析，不能手工替换");
         if (manifest == null || json.writeValueAsBytes(manifest).length > MAX_MANIFEST)
             throw bad("介质清单为空或超过 1MB 上限");
+        if (record.containsKey(FILE_STATE)) checkPackageFileState(record);
         Path file = getPath(record);
-        if (record.containsKey(FILE_STATE)) checkPackageFileState(record, file);
         String digest = ArchiveSupport.sha256(file);
         if (!digest.equals(record.get("sha256"))) throw bad("介质内容已改变，不能补充执行清单");
-        Path content = extract(file, digest);
+        Path content = extract(file, digest, "plugin".equals(record.get("kind")));
         Map<String, Object> candidate = new LinkedHashMap<>(record);
         candidate.remove("upgradeCompatibility");
         Map<String, Object> result;
@@ -331,22 +444,28 @@ public final class MediaService {
             throws Exception {
         if (DataEaseOfflinePackage.ADAPTER.equals(raw.get("adapter")))
             return builtinPackage(record, packageRoot, raw);
+        var missing = List.of("version", "arch", "dbTypes", "purposes", "offlineComplete",
+                        "operationsProtocol", "files", "entrypoint").stream()
+                .filter(key -> raw.get(key) == null || raw.get(key) instanceof String value && value.isBlank())
+                .toList();
+        if (!missing.isEmpty())
+            throw bad("离线包清单缺少 " + String.join("、", missing) + "。请向软件包提供方索取完整清单。");
         String version = version(raw.get("version")), arch = text(raw.get("arch"));
-        if (!Set.of("x86_64", "ARM64").contains(arch)) throw bad("清单架构须为 x86_64 或 ARM64");
+        if (!Set.of("x86_64", "ARM64").contains(arch)) throw bad("请将清单中的 arch 设为 x86_64 或 ARM64。");
         List<String> dbTypes = strings(raw.get("dbTypes"), "数据库支持");
         if (dbTypes.stream().anyMatch(type -> !DATABASES.contains(type))
                 || version.startsWith("v2.") && !dbTypes.equals(List.of("MySQL")))
-            throw bad("数据库支持清单无效；V2 仅支持 MySQL");
+            throw bad(version.startsWith("v2.") ? "V2 的 dbTypes 只能包含 MySQL。" : "dbTypes 中包含不支持的数据库类型。");
         List<String> purposes = strings(raw.get("purposes"), "允许用途");
         if (purposes.stream()
                 .anyMatch(purpose -> !Set.of("install", "upgrade", "restore").contains(purpose)))
             throw bad("允许用途只能为 install、upgrade、restore");
-        if (!Boolean.TRUE.equals(raw.get("offlineComplete"))) throw bad("清单未声明离线介质完整，不能执行");
+        if (!Boolean.TRUE.equals(raw.get("offlineComplete"))) throw bad("清单未确认离线包完整，请联系软件包提供方核对 offlineComplete。");
         if (!(raw.get("operationsProtocol") instanceof Number protocol)
                 || protocol.doubleValue() != 1.0)
-            throw bad("缺少 operationsProtocol=1 平台非交互执行协议；不能直接运行原始安装脚本");
+            throw bad("该包不支持自动执行，请向提供方索取支持 operationsProtocol=1 的离线包。");
         if (raw.containsKey("deployment") && !"single-compose".equals(raw.get("deployment")))
-            throw bad("首版仅执行单机 Docker Compose 介质");
+            throw bad("仅支持单机 Docker Compose 部署。");
         if (!(raw.get("files") instanceof Map<?, ?> files)
                 || files.isEmpty()
                 || files.size() > 200_000) throw bad("清单必须提供全部介质文件的 SHA-256");
@@ -426,11 +545,6 @@ public final class MediaService {
         return result;
     }
 
-    private Map<String, Object> builtinPackage(Map<String, Object> record, Path root)
-            throws Exception {
-        return builtinPackage(record, root, Map.of());
-    }
-
     public Map<String, Object> packageDisplay(Map<String, Object> record) {
         if (needsPackageVerification(record)) {
             var pending = new LinkedHashMap<>(record);
@@ -450,6 +564,10 @@ public final class MediaService {
                 result.putAll(DataEaseOfflinePackage.deploymentMetadata(packageRoot, text(record.get("version"))));
             }
             if ("enterprise".equals(result.get("edition"))) {
+                String gateway = DataEaseOfflinePackage.gatewayVersion(result);
+                if (!gateway.isEmpty()) result.put("gatewayVersion", gateway);
+                String gatewayFrom = DataEaseOfflinePackage.gatewayUpgradeFrom(result);
+                if (!gatewayFrom.isEmpty()) result.put("gatewayUpgradeFrom", gatewayFrom);
                 String knownMinimum = DataEaseOfflinePackage.knownUpgradeMinimum(result);
                 String declaredMinimum = text(result.get("minimumUpgradeSource"));
                 if (!knownMinimum.isEmpty() && (declaredMinimum.isEmpty()
@@ -470,7 +588,11 @@ public final class MediaService {
 
     private Map<String, Object> builtinPackage(
             Map<String, Object> record, Path root, Map<String, Object> supplied) throws Exception {
-        Map<String, Object> manifest = DataEaseOfflinePackage.inspect(root, json);
+        return builtinPackage(record, root, supplied, null);
+    }
+    private Map<String, Object> builtinPackage(Map<String,Object> record, Path root, Map<String,Object> supplied,
+            PackageScan scan) throws Exception {
+        Map<String, Object> manifest = DataEaseOfflinePackage.inspect(root, json, scan);
         Map<?, ?> declaration = record.get("upgradeCompatibility") instanceof Map<?, ?> value ? value : Map.of();
         Object recordedMinimum = Objects.equals(record.get("sha256"), declaration.get("sha256"))
                 ? declaration.get("minimumUpgradeSource") : null;
@@ -511,9 +633,14 @@ public final class MediaService {
             }
         }
         String pluginVersion = text(raw.get("version")), major = text(raw.get("major"));
-        if (!pluginVersion.matches("[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
-                || !Set.of("V2", "V3").contains(major))
-            return unavailable(result, "校验失败", "插件缺少有效版本和 V2 / V3 兼容声明");
+        if (!pluginVersion.matches("[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")) {
+            String reason = pluginVersion.isBlank() ? "缺少 version"
+                    : pluginVersion.matches("[vV]?[0-9.,]{1,32}") ? "version 格式错误（" + pluginVersion + "）"
+                    : "version 格式错误";
+            return unavailable(result, "校验失败", "插件包的 " + reason + "。请联系提供方修正插件描述后重新下载。");
+        }
+        if (!Set.of("V2", "V3").contains(major))
+            return unavailable(result, "校验失败", "插件包未声明适用的 DataEase 大版本。请核对 requireVersion 或兼容清单中的 major。");
         Map<String, Object> manifest = new LinkedHashMap<>();
         manifest.put("version", pluginVersion);
         manifest.put("major", major);
@@ -534,7 +661,7 @@ public final class MediaService {
         result.put(
                 "validationMessage",
                 installable
-                        ? "已校验JAR描述、CRC及兼容版本；安装需目标DataEase管理员令牌与有效授权，并通过应用接口登记核验。"
+                        ? "已校验插件信息和兼容版本。安装需要目标 DataEase 的 admin 密码和有效授权。"
                         : "已校验兼容声明；缺少受支持的原生插件描述，暂不能通过应用接口安装。");
         return result;
     }
@@ -571,7 +698,11 @@ public final class MediaService {
         return result;
     }
 
-    private Path extract(Path file, String digest) throws Exception {
+    private Path extract(Path file, String digest, boolean plugin) throws Exception {
+        return extract(file,digest,plugin,null);
+    }
+
+    private Path extract(Path file, String digest, boolean plugin, PackageScan scan) throws Exception {
         Path content = file.getParent().resolve("content"),
                 marker = file.getParent().resolve("extracted.sha256");
         // Execution may be consuming this tree after verify returns. Never delete a published tree.
@@ -584,7 +715,8 @@ public final class MediaService {
         Path staging = file.getParent().resolve("unpack-" + UUID.randomUUID());
         OperationsFiles.createPrivateDirectory(staging);
         try {
-            ArchiveSupport.extract(file, staging);
+            if (scan==null || plugin) ArchiveSupport.extract(file, staging);
+            else scan.extract(file, staging);
             // An unmarked tree can only be left by interrupted first-time extraction.
             ArchiveSupport.deleteTree(content);
             Files.move(staging, content, StandardCopyOption.ATOMIC_MOVE);
@@ -593,7 +725,12 @@ public final class MediaService {
             return content;
         } catch (Exception exception) {
             ArchiveSupport.deleteTree(staging);
-            throw bad("归档不完整、包含不安全路径或存在不支持的文件类型，已拒绝使用");
+            if (exception instanceof ArchiveSupport.RejectedEntry rejected)
+                throw bad(rejected.getMessage() + "请更换软件包。");
+            if (exception instanceof FileSystemException)
+                throw bad("运维中心无法读写解压文件，请检查磁盘空间和目录权限。");
+            throw bad(plugin ? "无法解压插件包。请重新下载完整的 JAR 或 ZIP 文件。"
+                    : "无法解压离线包。请核对 SHA-256 或重新下载完整的安装包。");
         }
     }
 
@@ -640,11 +777,17 @@ public final class MediaService {
         } catch (InvalidPathException exception) {
             throw bad("介质记录路径无效");
         }
-        if (!expected.equals(declared)
-                || Files.isSymbolicLink(expected)
-                || Files.isSymbolicLink(expected.getParent())
-                || !Files.isRegularFile(expected, LinkOption.NOFOLLOW_LINKS))
-            throw bad("介质文件不存在或记录路径不匹配");
+        boolean backup = id.startsWith("BK-") || "backup".equals(record.get("kind"));
+        String type = backup ? "备份" : "plugin".equals(record.get("kind")) ? "插件包" : "离线包";
+        String version = text(record.get("version"));
+        String label = type + (version.matches("v?[23]\\.\\d+\\.\\d+") ? " " + version + " " : "");
+        String action = backup ? "请在备份详情重新校验。" : "请在软件包管理中重新校验或上传。";
+        if (!expected.equals(declared) || Files.isSymbolicLink(expected) || Files.isSymbolicLink(expected.getParent()))
+            throw bad(label + "的存放位置与登记不符。" + action);
+        if (Files.notExists(expected, LinkOption.NOFOLLOW_LINKS))
+            throw bad("运维中心找不到" + label.stripTrailing() + "。" + action);
+        if (!Files.isRegularFile(expected, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(expected))
+            throw bad(label + "无法读取。请检查运维中心数据卷的挂载和权限。");
         return expected;
     }
 

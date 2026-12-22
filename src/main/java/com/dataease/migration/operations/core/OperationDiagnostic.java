@@ -14,6 +14,12 @@ import java.util.concurrent.TimeoutException;
 
 /** Operator-facing details derived from known failures, excluding raw commands and service output. */
 public record OperationDiagnostic(String step, String reason, String advice, String code, boolean retainDetails, String check) {
+    private static final String VIEW_LOG = "请在平台运行日志中按诊断编号查看异常类型和调用堆栈。";
+
+    public static OperationDiagnostic unexpected(String step) {
+        return new OperationDiagnostic(step, "服务端未能完成本次请求。", VIEW_LOG, "");
+    }
+
     public OperationDiagnostic(String step, String reason, String advice, String code) {
         this(step, reason, advice, code, true, "");
     }
@@ -41,6 +47,15 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
         return new StepFailure(new OperationDiagnostic(step, reason, advice, "", true, check), null);
     }
 
+    /** The read-only startup polling loop ended locally after the last probe returned. */
+    public IllegalStateException readinessFailure() {
+        return new ReadinessFailure(this);
+    }
+
+    public static boolean completedReadinessProbe(Throwable error) {
+        return error instanceof ReadinessFailure;
+    }
+
     public IllegalStateException asFailure() {
         return asFailure(null);
     }
@@ -64,6 +79,7 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
     }
 
     public String retainedMessage() {
+        if (VIEW_LOG.equals(advice)) return summary();
         String message = retainDetails ? logMessage() : step + "失败。请在操作界面核对配置和错误详情。";
         return check.isBlank() ? message : message + " 检查项 · " + check;
     }
@@ -93,13 +109,19 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
             }
             if (cause instanceof SQLException failure) {
                 if (failure.getCause() instanceof StepFailure detail) return detail.diagnostic;
+                if (failure instanceof org.sqlite.SQLiteException sqlite) return sqlite(sqlite);
                 var diagnostic = mysql(failure);
                 if (diagnostic != null) return diagnostic;
+                if (Objects.toString(failure.getMessage(), "").startsWith("无法确认本机内置 MySQL 的容器归属"))
+                    fallback = new OperationDiagnostic("通过本机访问内置 MySQL", "未能确定本机内置 MySQL 的容器地址。",
+                            "请核对所选目录下的 Compose 项目名、MySQL 容器运行状态和容器网络。", "");
                 if (Objects.toString(failure.getMessage(), "").startsWith("无法通过 SSH 访问受管的内置 MySQL")) {
                     fallback = new OperationDiagnostic("通过 SSH 访问内置 MySQL", "无法建立到内置 MySQL 的连接。",
                             "请核对内置 MySQL 容器状态与 SSH 转发权限。", "");
                 }
             }
+            if (cause instanceof InterruptedException)
+                return new OperationDiagnostic("任务执行", "运维中心的执行线程被中断。", "请核对任务最后执行的步骤和目标服务状态。", "");
             if (cause instanceof SocketTimeoutException || cause instanceof TimeoutException)
                 return new OperationDiagnostic("等待操作响应", "等待响应超时。", "请核对目标服务是否可访问，以及当前操作是否仍在执行。", "超时");
             if (cause instanceof UnknownHostException || cause instanceof NoRouteToHostException || cause instanceof ConnectException)
@@ -115,13 +137,22 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
         return fallback;
     }
 
+    public static OperationDiagnostic sshPortTimeout(String host, int port, int timeoutMillis) {
+        String address = host.matches("[A-Za-z0-9_.:\\[\\]-]{1,253}") ? host : "目标服务器";
+        if (address.contains(":") && !address.startsWith("[")) address = "[" + address + "]";
+        String wait = timeoutMillis % 1000 == 0 ? timeoutMillis / 1000 + " 秒" : timeoutMillis + " 毫秒";
+        return new OperationDiagnostic("SSH 连接",
+                "运维中心连接 " + address + ":" + port + " 超时（" + wait + "），尚未进行 SSH 认证。",
+                "请先确认服务器已开机，同一 VPC 优先使用内网 IP。再检查安全组和防火墙是否放行 SSH 端口。", "TCP 连接超时");
+    }
+
     private static OperationDiagnostic ssh(JSchException error) {
         String message = Objects.toString(error.getMessage(), "").toLowerCase(Locale.ROOT);
         if (message.contains("hostkey") || message.contains("reject host key"))
             return new OperationDiagnostic("SSH 主机身份校验", "SSH 主机指纹未受信任或与已记录值不一致。",
                     "请从服务器可信渠道核对指纹和连接地址。", "");
         if (message.contains("privatekey") || message.contains("private key"))
-            return new OperationDiagnostic("SSH 私钥读取", "无法使用提供的 SSH 私钥。", "请核对私钥格式及解密口令。", "");
+            return new OperationDiagnostic("SSH 私钥读取", "无法读取 SSH 私钥。", "请选择私钥文件，勿选 .pub 公钥。加密私钥还需核对口令。", "");
         if (message.contains("auth fail") || message.contains("auth cancel") || message.contains("userauth"))
             return new OperationDiagnostic("SSH 认证", "目标服务器未接受所提供的 SSH 认证。",
                     "请核对 SSH 用户、密码或私钥，以及服务器允许的认证方式。", "");
@@ -129,13 +160,36 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
             return new OperationDiagnostic("SSH 主机解析", "无法解析目标 SSH 主机。", "请核对填写的 IP 或主机名。", "");
         if (message.contains("portforwarding") || message.contains("port forwarding"))
             return new OperationDiagnostic("SSH 端口转发", "无法建立访问实例服务所需的 SSH 转发。", "请核对 SSH 账号的 TCP 转发权限。", "");
-        if (message.contains("refused") || error.getCause() instanceof ConnectException)
-            return new OperationDiagnostic("SSH 连接", "目标 SSH 端口无法建立连接。", "请核对 SSH 服务状态、端口和网络访问权限。", "");
+        if (error.getCause() instanceof NoRouteToHostException)
+            return new OperationDiagnostic("SSH 连接", "运维中心无法到达目标服务器。", "请核对目标地址和两台服务器之间的网络路由。", "");
+        if (message.contains("refused"))
+            return new OperationDiagnostic("SSH 连接", "目标 SSH 端口拒绝连接。", "请核对端口，确认 SSH 服务已启动且允许连接。", "");
+        if (message.contains("socket is not established") && error.getCause() instanceof SocketTimeoutException)
+            return new OperationDiagnostic("SSH 连接", "运维中心连接目标 SSH 端口超时，尚未进行 SSH 认证。",
+                    "请先确认服务器已开机、地址和 SSH 端口正确，再检查安全组和防火墙。", "TCP 连接超时");
         if (message.contains("timeout") || message.contains("timed out") || error.getCause() instanceof SocketTimeoutException)
-            return new OperationDiagnostic("SSH 连接", "等待目标 SSH 服务响应超时。", "请核对网络路由、SSH 端口及防火墙规则。", "超时");
+            return new OperationDiagnostic("SSH 连接", "等待 SSH 服务响应超时。", "请核对 SSH 服务状态和服务器负载。", "超时");
+        if (error.getCause() instanceof ConnectException)
+            return new OperationDiagnostic("SSH 连接", "运维中心无法连接目标 SSH 端口。", "请核对端口和安全组的访问来源。", "");
         if (message.contains("algorithm negotiation fail"))
             return new OperationDiagnostic("SSH 握手", "未能协商双方支持的 SSH 算法。", "请核对服务器 SSH 的密钥及算法配置。", "");
         return new OperationDiagnostic("SSH 连接", "未能建立 SSH 会话。", "请核对目标地址、端口、主机指纹和认证信息。", "");
+    }
+
+    private static OperationDiagnostic sqlite(org.sqlite.SQLiteException failure) {
+        String code = failure.getResultCode().name();
+        String message = Objects.toString(failure.getMessage(), "");
+        String reason = switch (failure.getErrorCode() & 255) {
+            case 5, 6 -> "数据库正被占用，请检查是否有其他进程在写入同一数据卷。";
+            case 8 -> "数据库只读，请检查数据卷挂载方式和写入权限。";
+            case 10, 14 -> "无法读写数据库，请检查数据卷及文件权限。";
+            case 11, 26 -> "数据库文件格式异常，请保留数据卷并检查数据库完整性。";
+            case 13 -> "存储空间不足，请检查数据卷可用空间。";
+            default -> message.contains("no such table:") || message.contains("no such column:")
+                    ? "缺少所需的表或字段，请核对数据卷和运维中心版本。"
+                    : "请检查数据卷状态和数据库错误码。";
+        };
+        return new OperationDiagnostic("访问运维中心 SQLite 数据库", reason, "", code);
     }
 
     private static OperationDiagnostic mysql(SQLException error) {
@@ -192,7 +246,13 @@ public record OperationDiagnostic(String step, String reason, String advice, Str
         return new OperationDiagnostic("MySQL 连接", reason, advice, code);
     }
 
-    private static final class StepFailure extends IllegalStateException {
+    private static final class ReadinessFailure extends StepFailure {
+        private ReadinessFailure(OperationDiagnostic diagnostic) {
+            super(diagnostic, null);
+        }
+    }
+
+    private static class StepFailure extends IllegalStateException {
         private final OperationDiagnostic diagnostic;
 
         private StepFailure(OperationDiagnostic diagnostic, Throwable cause) {

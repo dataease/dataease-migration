@@ -87,6 +87,10 @@ public final class OperationsAuthService {
         return account == null;
     }
 
+    boolean usesDefaultSetupDirectory() {
+        return setupCodeFile.getParent().equals(Path.of("data", "operations").toAbsolutePath().normalize());
+    }
+
     public boolean requiresSetupCode(HttpServletRequest request) {
         return !isLoopback(request.getRemoteAddr())
                 || !isLoopback(request.getServerName())

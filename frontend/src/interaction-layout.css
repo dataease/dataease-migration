@@ -603,8 +603,12 @@ body {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.operation-error + .field { margin-top: 14px; }
+.operation-error .notice .link { margin-top: 4px; font-size: inherit; }
 .operation-error-reason {
   display: block;
+  margin-top: 3px;
+  color: var(--text-secondary);
 }
 .operation-error-details {
   color: #384657;

@@ -209,6 +209,15 @@
   flex: 1;
   min-height: 0;
 }
+.backup-records :is(th, td) {
+  padding-inline: clamp(10px, 1.1vw, 18px);
+}
+.backup-records :is(th, td:nth-child(3), td:nth-child(5), td:first-child small) {
+  white-space: nowrap;
+}
+.backup-records td:nth-child(2) {
+  min-width: 9em;
+}
 .task-context {
   max-height: 32%;
   min-height: 0;
@@ -243,26 +252,30 @@
   flex-wrap: wrap;
   color: #ac2424;
 }
+.task-issue-links {
+  display: flex;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+.task-issue-links:empty { display: none; }
 .migration-issue-head .link {
   white-space: nowrap;
   font-size: inherit;
 }
-.migration-issue-reason,
 .migration-issue b {
   color: #222b3a;
-}
-.migration-issue b {
   margin-right: 10px;
 }
+.migration-issue-head strong {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 14px;
+}
+.migration-issue-head + div { margin-top: 3px; }
 @media (max-width: 660px) {
   .migration-issue {
     padding: 7px 9px;
     line-height: 1.5;
-  }
-  /* The selected log already contains the code and the complete observation. */
-  .migration-issue-head strong span,
-  .migration-observation {
-    display: none;
   }
 }
 .task-dialog .task-context > .lc-acceptance {
@@ -304,6 +317,10 @@
   margin: 0;
   font-size: 14px;
   line-height: 20px;
+}
+.task-pane-head .activity-elapsed {
+  color: #52627a;
+  font-size: 12px;
 }
 .task-log-activity {
   flex: none;
@@ -400,6 +417,7 @@ button.task-stage-row:focus-visible {
 .task-stage-state.unknown { color: #8a5808; }
 .task-log-scroll {
   position: relative;
+  overflow-anchor: none;
   background: #101a2c;
   color: #d4e2f6;
   color-scheme: dark;
@@ -417,6 +435,22 @@ button.task-stage-row:focus-visible {
   content: "";
 }
 .task-log-line { display: block; }
+.task-log-expand {
+  margin-left: 8px;
+  padding: 0 3px;
+  background: none;
+  border: none;
+  font: inherit;
+  color: #a6d4ff;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.task-log-original {
+  display: block;
+  color: #d5deed;
+  font-weight: 400;
+}
 .task-log-marker {
   color: #92c7ff;
   font-weight: 600;
@@ -682,6 +716,9 @@ button.task-stage-row:focus-visible {
   .task-context {
     max-height: min(21%, 58px);
   }
+  .task-context:has(.migration-issue) {
+    max-height: min(36%, 158px);
+  }
   .task-dialog .task-context details > summary {
     padding-block: 5px;
   }
@@ -876,8 +913,7 @@ body .table-wrap .instance-name-link {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.instance-task-outcome,
-.instance-task-release {
+.instance-task-outcome {
   flex-shrink: 0;
 }
 .instance-task-outcome.red {
@@ -885,11 +921,6 @@ body .table-wrap .instance-name-link {
 }
 .instance-task-outcome.green {
   color: #23734c;
-}
-.instance-task-release {
-  margin-inline-start: auto;
-  font-size: inherit;
-  line-height: inherit;
 }
 .ap-dialog.task-submitted-dialog {
   width: 440px;
@@ -972,3 +1003,22 @@ body .table-wrap .instance-name-link {
   color: #ad6e17;
   font-size: 12px;
 }
+
+.instance-capabilities {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+.instance-capabilities summary { cursor: pointer; color: #334155; }
+.instance-capabilities summary span { color: #935000; }
+.instance-capabilities div { margin: 4px 0 0 14px; }
+
+.business-comparison { font-size: 13px; color: #475569; }
+.business-comparison summary { cursor: pointer; color: #22304a; font-weight: 600; padding: 6px 0; }
+.business-comparison summary span, .business-comparison .needs-review td { color: #934d00; }
+.business-comparison p { margin: 4px 0 10px; }
+.business-comparison table { width: 100%; min-width: 0; table-layout: fixed; }
+.business-comparison :is(th, td) { height: auto; padding: 5px 8px; white-space: normal; overflow-wrap: anywhere; text-align: right; }
+.business-comparison :is(th, td):first-child { width: 38%; text-align: left; }

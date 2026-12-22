@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @RestController
@@ -32,11 +33,21 @@ public final class OperationsSessionController {
         var session = auth.session(request);
         if (session.isPresent()) return details(session.get());
         boolean setup = auth.setupRequired();
-        return Map.of(
-                "authenticated", false,
-                "setupRequired", setup,
-                "setupCodeRequired", setup && auth.requiresSetupCode(request),
-                "username", "admin");
+        boolean needsCode = setup && auth.requiresSetupCode(request);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("authenticated", false);
+        result.put("setupRequired", setup);
+        result.put("setupCodeRequired", needsCode);
+        result.put("username", "admin");
+        if (needsCode) {
+            String container = System.getenv("DEOPS_SETUP_CONTAINER");
+            if (container != null && container.matches("docker|[0-9a-f]{12}")) {
+                result.put("setupContainer", container);
+            } else if (!auth.usesDefaultSetupDirectory()) {
+                result.put("customSetupDirectory", true);
+            }
+        }
+        return result;
     }
 
     @PostMapping(value = "/setup", consumes = MediaType.APPLICATION_JSON_VALUE)

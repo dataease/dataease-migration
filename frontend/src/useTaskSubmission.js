@@ -7,7 +7,7 @@ export function useTaskSubmission() {
   useEffect(() => () => request.current?.abort(), []);
 
   const submit = async (command) => {
-    if (request.current) return null;
+    if (request.current || progress?.state === "uncertain") return null;
     const controller = new AbortController();
     request.current = controller;
     const startedAt = new Date().toISOString();
@@ -18,7 +18,7 @@ export function useTaskSubmission() {
       }, controller.signal);
     } catch (error) {
       if (controller.signal.aborted) return null;
-      setProgress((previous) => ({ ...previous, state: "failed", current: "" }));
+      setProgress((previous) => ({ ...previous, state: error.uncertain ? "uncertain" : "failed", current: "" }));
       throw error;
     } finally {
       if (request.current === controller) request.current = null;

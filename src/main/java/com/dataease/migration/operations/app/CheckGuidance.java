@@ -6,10 +6,78 @@ import java.util.*;
 final class CheckGuidance {
     private CheckGuidance() {}
 
+    private static String code(Map<String, Object> row) {
+        if (row.get("code") instanceof String id && !id.isBlank()) return id;
+        String title = String.valueOf(row.get("title"));
+        if (title.matches("目标端口 [0-9]+")) return "target-port";
+        return switch (title) {
+            case "升级磁盘空间" -> "upgrade-space";
+            case "原厂部署与回退条件" -> "rollback";
+            case "同机迁移条件" -> "same-host";
+            case "实例安装状态" -> "not-installed";
+            case "恢复介质" -> "restore-media";
+            case "插件安装条件", "企业版插件兼容性" -> "plugin";
+            case "已有DataEase部署" -> "single-host";
+            case "目录权限与可用空间" -> "target-disk";
+            case "备份范围" -> "backup-scope";
+            case "源 V2 的 Excel 已导入数据" -> "source-excel";
+            case "源 V2 同步执行状态" -> "source-sync";
+            default -> "";
+        };
+    }
+
+    // Only log known conditions or capacity numbers. A remote error may include secrets or private paths.
+    static String retained(Map<String, Object> row) {
+        String id = code(row);
+        String detail = String.valueOf(row.get("detail"));
+        if (Set.of("target-disk", "upgrade-space").contains(id)) {
+            var capacity = java.util.regex.Pattern.compile("需 [0-9]+ MiB，可用 [0-9]+ MiB，还差 [0-9]+ MiB").matcher(detail);
+            if (capacity.find()) return capacity.group();
+            var legacy = java.util.regex.Pattern.compile("可用 [0-9]{1,9}(?:[.][0-9]{1,3})? GiB，至少需要 [0-9]{1,9} GiB").matcher(detail);
+            if (legacy.find()) return legacy.group();
+            if (detail.contains("不可写")) return "安装目录不可写或上级目录不存在";
+        }
+        return switch (id) {
+            case "not-installed" -> "尚未安装 DataEase，请先安装或从整体备份还原";
+            case "target-port" -> detail.contains("重复") ? "部署端口重复" : "目标端口已被占用";
+            case "target-directory" -> "目标目录已有内容";
+            case "single-host" -> detail.startsWith("除所选 V2 外") ? "除源 V2 外还存在其他部署" : "已识别现有部署";
+            case "target-architecture" -> {
+                var arch = java.util.regex.Pattern.compile("服务器架构为 (x86_64|ARM64)，所选架构为 (x86_64|ARM64)\\b").matcher(detail);
+                yield arch.find() ? arch.group() : "架构不匹配";
+            }
+            case "same-host" -> detail.contains("外部数据库") || detail.contains("未识别到内置 MySQL")
+                    ? "源端未满足内置 MySQL 条件，请核对数据库部署方式"
+                    : detail.contains("未识别为原厂单机企业版") ? "源端未识别为原厂单机企业版" : "请核对源端、安装目录和 V3 原厂包";
+            case "backup-scope" -> "无法覆盖所选范围，请先核对引擎、数据库及节点";
+            case "rollback" -> "当前部署与回退介质校验未通过";
+            default -> "";
+        };
+    }
+
     static Map<String, Object> apply(Map<String, Object> row) {
         if (Set.of("passed", "通过", "正常").contains(String.valueOf(row.get("status")))) return row;
         String title = String.valueOf(row.get("title"));
-        String[] guidance =
+        String id = code(row);
+        if (!id.isEmpty()) {
+            row = new LinkedHashMap<>(row);
+            row.put("code", id);
+        }
+        if (row.containsKey("remediation")) return row;
+        String[] guidance = switch (id) {
+            case "target-architecture" -> new String[] {"media", "", "核对架构与离线包", "请核对服务器实际架构，并选择匹配的离线包。"};
+            case "target-port" -> new String[] {"port", "", "修改端口", "为当前服务选择未占用的端口，保留已有服务。"};
+            case "single-host" -> new String[] {"target", "", "核对目标", "已安装的环境请先接入。安装新环境请选择空服务器。"};
+            case "target-directory" -> new String[] {"configure", "", "核对安装路径", "请使用独立的空目录，不要删除原部署。"};
+            case "same-host" -> new String[] {"target", "", "核对迁移方式", "核对源端内置 MySQL、独立安装目录和 V3 企业版离线包。不满足同机条件时可选择已有独立 V3。"};
+            case "rollback" -> new String[] {"media", "", "核对回退包", "确认当前部署归属及原版本、架构与 SHA-256。无需删除其他文件。"};
+            case "restore-media" -> new String[] {"target", "", "核对恢复点", "确认整体备份已校验，版本、架构与目标一致。"};
+            case "plugin" -> pluginGuidance(title, String.valueOf(row.get("detail")));
+            case "source-sync" -> new String[] {"manual", "", "", "请在 V2 的同步管理中核实任务已结束，再重新检查。"};
+            case "source-excel" -> new String[] {"manual", "", "", "请在 V2 预览对应工作表，核实已导入的引擎表和数据。"};
+            default -> null;
+        };
+        if (guidance == null) guidance =
                 switch (title) {
                     case "源环境连接", "源环境识别", "源环境安装文件" ->
                             new String[] {
@@ -36,19 +104,25 @@ final class CheckGuidance {
                                 "检查目标环境组成",
                                 "核对目标数据库、引擎及部署。覆盖目标前需有平台可自动还原的整体保护备份。"
                             };
-                    case "离线包入库状态", "离线介质兼容性", "隔离启动执行约束" ->
+                    case "离线包入库状态", "离线介质兼容性", "安装与自动任务保护" ->
                             new String[] {
                                 "media",
                                 "",
                                 "重新选择离线包",
-                                "选择与用途、版本和服务器架构匹配的已校验离线包；不执行无法保证离线与隔离的原始安装脚本。"
+                                "请选择与用途、版本和服务器架构匹配且支持自动部署的离线包。"
                             };
+                    case "外部 MySQL 连接、权限与空库" -> new String[] {
+                        "media", "", "修改数据库连接", "请核对地址和授权，使用专供本实例的 utf8mb4 空库。"
+                    };
                     case "离线包与目标配置" ->
                             new String[] {
                                 "media", "", "核对离线包与安装配置",
                                 "按上面的阻断原因调整离线包或目标配置，再运行预检查。"
                             };
-                    case "迁移兼容性", "恢复点与目标兼容性", "目标主机隔离", "未接入目标去重", "演练隔离", "原服务器状态" ->
+                    case "目标主机检查" -> new String[] {
+                        "target", "", "核对目标服务器", "若已在平台外卸载 DataEase，请先核实原实例已移除，再清理旧登记。"
+                    };
+                    case "迁移兼容性", "恢复点与目标兼容性", "未接入目标去重", "演练目标检查", "原服务器状态" ->
                             new String[] {
                                 "target",
                                 "",
@@ -65,11 +139,11 @@ final class CheckGuidance {
                             };
                     case "Excel / CSV 引擎查询" ->
                             new String[] {
-                                "manual", "", "", "在 V3 的系统设置中核对默认引擎连接，再到数据源预览工作表。确认能读到数据后重新验收。"
+                                "manual", "", "", "请查看本阶段日志，核对 V3 数据引擎的数据库连接、读权限和对应数据表，再重新核验。"
                             };
-                    case "隔离与自动任务保护", "实际网络与访问隔离", "自动任务强制暂停", "隔离编排支持" ->
+                    case "单机部署与自动任务保护", "自动任务强制暂停", "单机部署结构" ->
                             new String[] {
-                                "manual", "", "", "核对容器网络、端口及应用调度隔离。保持业务入口关闭，处理后重新检查；不能直接启动或跳过隔离。"
+                                "manual", "", "", "请核对 Compose 服务清单和应用启动日志，确认自动任务保护组件已加载后再核验。"
                             };
                     case "目录权限与可用空间", "磁盘与资源目录" ->
                             new String[] {
@@ -95,5 +169,19 @@ final class CheckGuidance {
             return copy;
         }
         return row;
+    }
+
+    private static String[] pluginGuidance(String title, String detail) {
+        if ("插件安装条件".equals(title)) {
+            if (detail.contains("admin") || detail.contains("API 前缀") || detail.contains("登录"))
+                return new String[] {"configure", "", "核对登录信息", "请使用目标 DataEase 的 admin 密码。"};
+            if (detail.contains("授权"))
+                return new String[] {"manual", "", "", "在目标 DataEase 更新企业授权后重试。"};
+            if (detail.contains("已在目标登记"))
+                return new String[] {"manual", "", "", "请在目标 DataEase 的插件管理中更新已有插件。"};
+            if (detail.contains("空间") || detail.contains("目录"))
+                return new String[] {"manual", "", "", "请检查目标插件目录的权限与可用空间。"};
+        }
+        return new String[] {"media", "", "核对软件包", "请核对插件声明支持的 DataEase 版本范围。"};
     }
 }

@@ -42,7 +42,7 @@ public class DataEaseVersionValidator {
         String image = findImage(compose.config(instance, credentials));
         if (image == null) throw new IllegalArgumentException(UNSUPPORTED_MESSAGE);
         String tag = tagOf(image);
-        if (!isSupportedTag(tag) || !(DEV_TAG.equals(tag) || tag != null && tag.matches("[vV]?2\\.\\d+\\.\\d+"))) {
+        if (!isSupportedV2Source(tag)) {
             job.log("dataease 镜像标签不满足最低版本要求：" + (tag == null ? image : tag)
                     + "，最低要求为 " + MINIMUM_TAG + "。");
             throw new IllegalArgumentException(UNSUPPORTED_MESSAGE);
@@ -92,6 +92,14 @@ public class DataEaseVersionValidator {
         return tag.isEmpty() ? null : tag;
     }
 
+    public static boolean isSupportedV2Source(String tag) {
+        return DEV_TAG.equals(tag) || isSupportedV2Release(tag);
+    }
+
+    public static boolean isSupportedV2Release(String tag) {
+        return tag != null && tag.matches("[vV]?2\\.\\d+\\.\\d+") && isSupportedTag(tag);
+    }
+
     static boolean isSupportedTag(String tag) {
         if (tag == null) {
             return false;
@@ -111,11 +119,15 @@ public class DataEaseVersionValidator {
         if (!matcher.matches()) {
             return null;
         }
-        return new int[]{
-                Integer.parseInt(matcher.group(1)),
-                Integer.parseInt(matcher.group(2)),
-                Integer.parseInt(matcher.group(3))
-        };
+        try {
+            return new int[]{
+                    Integer.parseInt(matcher.group(1)),
+                    Integer.parseInt(matcher.group(2)),
+                    Integer.parseInt(matcher.group(3))
+            };
+        } catch (NumberFormatException overflow) {
+            return null;
+        }
     }
 
     private static int compareVersion(int[] left, int[] right) {

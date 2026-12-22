@@ -38,7 +38,7 @@ final class BackupCipher {
 
     static void validatePassword(char[] password) {
         if (password == null || password.length < 8 || password.length > 256)
-            throw new IllegalArgumentException("备份密码须为 8–256 个字符，请单独妥善保管；遗失后无法恢复。");
+            throw new IllegalArgumentException("备份密码须为 8–256 个字符。");
     }
 
     static void encrypt(Path source, Path target, byte[] key) throws Exception {
@@ -61,7 +61,7 @@ final class BackupCipher {
         boolean created = false;
         try (InputStream input = Files.newInputStream(source)) {
             if (!Arrays.equals(input.readNBytes(8), MANAGED))
-                throw new IllegalArgumentException("不是当前平台的受管备份；请通过导入功能上传密码保护的导出包。");
+                throw new IllegalArgumentException("无法识别备份文件。请选择运维中心导出的完整 .debackup 文件。");
             byte[] nonce = exact(input, 12);
             try (OutputStream output = create(target)) {
                 created = true;
@@ -70,7 +70,7 @@ final class BackupCipher {
         } catch (Exception error) {
             if (created) Files.deleteIfExists(target);
             if (error instanceof IllegalArgumentException) throw error;
-            throw new IllegalArgumentException("备份解密或完整性验证失败。其他平台的旧备份须在原平台导出为密码保护包后再导入。", error);
+            throw new IllegalArgumentException("无法解密备份。若来自其他运维中心，请在原平台重新导出加密备份。", error);
         }
     }
 
@@ -94,6 +94,7 @@ final class BackupCipher {
     }
 
     static void importFile(Path source, Path target, char[] password) throws Exception {
+        if (password == null || password.length == 0) throw new IllegalArgumentException("请输入导出备份时设置的密码。");
         validatePassword(password);
         byte[] derived = null;
         boolean created = false;
@@ -107,7 +108,7 @@ final class BackupCipher {
             }
         } catch (Exception error) {
             if (created) Files.deleteIfExists(target);
-            throw new IllegalArgumentException("备份密码不正确，或文件不完整、已被修改；未导入任何备份。", error);
+            throw new IllegalArgumentException("备份解密失败。请核对导出密码和文件完整性。", error);
         } finally {
             if (derived != null) Arrays.fill(derived, (byte) 0);
         }

@@ -2,6 +2,8 @@ server:
   port: ${SERVER_PORT:8080}
 
 spring:
+  main:
+    banner-mode: log
   application:
     name: dataease-migration
   mvc:
@@ -15,6 +17,10 @@ spring:
 operations:
   data-directory: ${OPERATIONS_DATA_DIRECTORY:data/operations}
   allowed-origins: ${OPERATIONS_ALLOWED_ORIGINS:}
+  download:
+    private-origins: ${OPERATIONS_DOWNLOAD_PRIVATE_ORIGINS:}
+    concurrency: ${OPERATIONS_DOWNLOAD_CONCURRENCY:4}
+    verification-concurrency: ${OPERATIONS_VERIFY_CONCURRENCY:2}
 
 migration:
   plugins:

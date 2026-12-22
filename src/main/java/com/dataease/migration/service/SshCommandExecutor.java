@@ -1,6 +1,7 @@
 package com.dataease.migration.service;
 
 import com.dataease.migration.model.ServerInfo;
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.core.OperationsFiles;
 import com.dataease.migration.operations.core.OperationsProperties;
 import com.jcraft.jsch.*;
@@ -9,21 +10,30 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.*;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 @Component
 public class SshCommandExecutor {
+    private static final ThreadLocal<Boolean> CONNECTION_PROBE = new ThreadLocal<>();
+    private final ThreadLocal<Map<ServerInfo, Session>> transports = new ThreadLocal<>();
     private final int connectTimeoutMillis;
     private final Path pinnedHosts;
     private int commandTimeoutMillis = 3600000;
+    @Value("${migration.ssh.probe-tcp-timeout-millis:5000}")
+    private int probeTcpTimeoutMillis = 5000;
 
     public SshCommandExecutor(
             @Value("${migration.ssh.connect-timeout-millis:30000}") int timeout,
@@ -37,8 +47,87 @@ public class SshCommandExecutor {
         commandTimeoutMillis = Math.max(1000, timeout);
     }
 
+    /** Scope the shorter TCP deadline to synchronous instance registration and connection edits. */
+    public static <T> T withConnectionProbe(Callable<T> action) throws Exception {
+        if (Boolean.TRUE.equals(CONNECTION_PROBE.get())) return action.call();
+        CONNECTION_PROBE.set(true);
+        try {
+            return action.call();
+        } finally {
+            CONNECTION_PROBE.remove();
+        }
+    }
+
+    // Use the actual session socket. A separate port check would open a second SSH connection.
+    private static final class ProbeSocketFactory implements SocketFactory {
+        private final int timeout;
+        private boolean timedOut;
+
+        ProbeSocketFactory(int timeout) {
+            this.timeout = timeout;
+        }
+
+        @Override public Socket createSocket(String host, int port) throws IOException {
+            Socket socket = new Socket();
+            try {
+                socket.connect(new InetSocketAddress(host, port), timeout);
+                return socket;
+            } catch (IOException | RuntimeException failure) {
+                timedOut = failure instanceof SocketTimeoutException;
+                try { socket.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
+        }
+
+        @Override public InputStream getInputStream(Socket socket) throws IOException {
+            return socket.getInputStream();
+        }
+
+        @Override public OutputStream getOutputStream(Socket socket) throws IOException {
+            return socket.getOutputStream();
+        }
+    }
+
     public void execute(ServerInfo server, String command, MigrationJob job) throws Exception {
         run(server, command, job::log);
+    }
+
+    public interface CommandScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    /** One synchronous check or task. Never share sessions across requests, worker threads
+     * or credentials. Nested helpers borrow the outer scope, including during recovery. */
+    public CommandScope commandScope() {
+        if (transports.get() != null) return () -> {};
+        Map<ServerInfo, Session> sessions = new HashMap<>();
+        transports.set(sessions);
+        return () -> {
+            transports.remove();
+            sessions.values().forEach(Session::disconnect);
+            sessions.clear();
+        };
+    }
+
+    private Session openTransport(ServerInfo server) throws Exception {
+        var sessions = transports.get();
+        if (sessions == null) return connect(server);
+        // Install directories can differ on the two sides of a same-host migration.
+        // A transport is bound to authentication and host trust, not to a working directory.
+        ServerInfo endpoint = new ServerInfo(server.host(), server.username(), server.password(),
+                server.port(), "", server.privateKey(), server.passphrase(), server.hostKey(), server.connectionMode());
+        Session existing = sessions.get(endpoint);
+        if (existing != null && existing.isConnected()) return existing;
+        // Only the next, distinct operation can open a new connection. Never replay a command.
+        Session session = connect(server);
+        // A shared-database check can visit many unrelated hosts. Bound retained sessions.
+        if (existing != null || sessions.size() < 4) sessions.put(endpoint, session);
+        return session;
+    }
+
+    private void releaseTransport(Session connection) {
+        var sessions = transports.get();
+        if (sessions == null || !sessions.containsValue(connection)) connection.disconnect();
     }
 
     public String capture(ServerInfo server, String command) throws Exception {
@@ -59,7 +148,7 @@ public class SshCommandExecutor {
     }
 
     public void run(ServerInfo server, String command, Consumer<String> log) throws Exception {
-        Session session = connect(server);
+        Session session = openTransport(server);
         ChannelExec channel = null;
         ExecutorService reader =
                 Executors.newFixedThreadPool(
@@ -79,12 +168,14 @@ public class SshCommandExecutor {
             Future<?> stdout = reader.submit(() -> CommandFailure.readLines(output, log));
             Future<?> stderr = reader.submit(() -> CommandFailure.readLines(errors, diagnostics::inspect));
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(commandTimeoutMillis);
+            int delayMillis = 10;
             while (!channel.isClosed()) {
                 if (System.nanoTime() > deadline)
                     throw new IllegalStateException("SSH 命令执行超时，已断开执行通道");
                 if (stdout.isDone()) stdout.get();
                 if (stderr.isDone()) stderr.get();
-                Thread.sleep(80);
+                Thread.sleep(delayMillis);
+                delayMillis = Math.min(80, delayMillis * 2);
             }
             int exitStatus = channel.getExitStatus();
             if (exitStatus < 0)
@@ -98,7 +189,7 @@ public class SshCommandExecutor {
             if (exitStatus != 0) throw diagnostics.failure(true, exitStatus);
         } finally {
             if (channel != null) channel.disconnect();
-            session.disconnect();
+            releaseTransport(session);
             reader.shutdownNow();
         }
     }
@@ -107,17 +198,44 @@ public class SshCommandExecutor {
         return capture(server, "cat " + ShellEscaper.quote(path));
     }
 
-    public record LocalForward(int port, Session session) implements AutoCloseable {
-        @Override public void close() { session.disconnect(); }
+    public static final class LocalForward implements AutoCloseable {
+        private final int port;
+        private final Session session;
+        private final boolean shared;
+        private boolean closed;
+
+        private LocalForward(int port, Session session, boolean shared) {
+            this.port = port;
+            this.session = session;
+            this.shared = shared;
+        }
+
+        public int port() { return port; }
+
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            if (!shared) {
+                session.disconnect();
+                return;
+            }
+            try {
+                session.delPortForwardingL("127.0.0.1", port);
+            } catch (JSchException failure) {
+                // A local database listener must never outlive its route.
+                session.disconnect();
+            }
+        }
     }
 
     public LocalForward forward(ServerInfo server, String destination, int port) throws Exception {
-        Session session = connect(server);
+        Session session = openTransport(server);
         try {
             int local = session.setPortForwardingL("127.0.0.1", 0, destination, port);
-            return new LocalForward(local, session);
+            var sessions = transports.get();
+            return new LocalForward(local, session, sessions != null && sessions.containsValue(session));
         } catch (Exception failure) {
-            session.disconnect();
+            releaseTransport(session);
             throw failure;
         }
     }
@@ -204,6 +322,12 @@ public class SshCommandExecutor {
         session.setTimeout(commandTimeoutMillis);
         session.setServerAliveInterval(15000);
         session.setServerAliveCountMax(3);
+        ProbeSocketFactory probe = null;
+        if (Boolean.TRUE.equals(CONNECTION_PROBE.get()) && probeTcpTimeoutMillis > 0) {
+            probe = new ProbeSocketFactory(connectTimeoutMillis > 0
+                    ? Math.min(probeTcpTimeoutMillis, connectTimeoutMillis) : probeTcpTimeoutMillis);
+            session.setSocketFactory(probe);
+        }
         try {
             session.connect(connectTimeoutMillis);
             if (keyAuth && !explicitPin)
@@ -211,6 +335,8 @@ public class SshCommandExecutor {
             return session;
         } catch (Exception e) {
             session.disconnect();
+            if (probe != null && probe.timedOut)
+                throw OperationDiagnostic.sshPortTimeout(server.host(), server.port(), probe.timeout).asFailure(e);
             if (e instanceof JSchException && e.getMessage() != null
                     && (e.getMessage().contains("HostKey has been changed") || e.getMessage().contains("reject HostKey")))
                 throw new IllegalStateException("SSH 主机指纹与已记录值不一致，请核对服务器身份和指纹。", e);
@@ -244,16 +370,26 @@ public class SshCommandExecutor {
         OperationsFiles.writePrivate(file, observed.getBytes(StandardCharsets.UTF_8));
     }
 
+    public void verifySftp(ServerInfo server) throws Exception {
+        // Opening the subsystem performs the SFTP handshake without writing any files.
+        transfer(server, channel -> {});
+    }
+
     private void transfer(ServerInfo server, SftpOperation operation) throws Exception {
-        Session s = connect(server);
+        Session s = openTransport(server);
         ChannelSftp c = null;
         try {
-            c = (ChannelSftp) s.openChannel("sftp");
-            c.connect(connectTimeoutMillis);
+            try {
+                c = (ChannelSftp) s.openChannel("sftp");
+                c.connect(connectTimeoutMillis);
+            } catch (JSchException error) {
+                throw new OperationDiagnostic("SSH 文件传输", "SSH 已连接，但无法打开 SFTP 通道。",
+                        "请检查服务器是否启用 SFTP，以及当前账号是否有文件传输权限。", "").asFailure(error);
+            }
             operation.apply(c);
         } finally {
             if (c != null) c.disconnect();
-            s.disconnect();
+            releaseTransport(s);
         }
     }
 

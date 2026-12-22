@@ -27,6 +27,9 @@
             <directory>${project.basedir}</directory>
             <includes>
                 <include>README.md</include>
+                <include>docker-compose.yml</include>
+                <include>docker-compose.remote.yml</include>
+                <include>images/operations-overview.png</include>
             </includes>
             <outputDirectory>/</outputDirectory>
         </fileSet>

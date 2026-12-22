@@ -35,23 +35,33 @@ final class ContainerApplicationHttp implements AutoCloseable {
         return container;
     }
 
-    @SuppressWarnings("unchecked")
     ContainerApplicationHttp(HostCommands host, Map<String, Object> i, Map<String, String> c,
             String container, Map<String, Object> cfg) throws Exception {
-        this.host = host;
-        instance = i;
-        credentials = c;
-        this.container = requireContainer(container);
+        this(host, i, c, container, applicationPort(i, cfg));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int applicationPort(Map<String, Object> i, Map<String, Object> cfg) {
         Map<String, Object> services = (Map<String, Object>) cfg.get("services");
         Map<String, Object> app = (Map<String, Object>) services.get(i.get("applicationService"));
         List<?> ports = app.get("ports") instanceof List<?> list ? list : List.of();
         if (!ports.isEmpty() && ports.get(0) instanceof Map<?, ?> p)
-            port = Integer.parseInt(String.valueOf(p.get("target")));
-        else if (app.get("expose") instanceof List<?> exposed && exposed.size() == 1
+            return Integer.parseInt(String.valueOf(p.get("target")));
+        if (app.get("expose") instanceof List<?> exposed && exposed.size() == 1
                 && String.valueOf(exposed.get(0)).matches("[0-9]{1,5}(/tcp)?"))
-            port = Integer.parseInt(String.valueOf(exposed.get(0)).split("/")[0]);
-        else if (ComposeManager.isVendorEnterprise(i)) port = 8100;
-        else throw new IllegalArgumentException("未识别应用容器端口");
+            return Integer.parseInt(String.valueOf(exposed.get(0)).split("/")[0]);
+        if (ComposeManager.isVendorEnterprise(i)) return 8100;
+        throw new IllegalArgumentException("未识别应用容器端口");
+    }
+
+    ContainerApplicationHttp(HostCommands host, Map<String, Object> i, Map<String, String> c,
+            String container, int port) throws Exception {
+        this.host = host;
+        instance = i;
+        credentials = c;
+        this.container = requireContainer(container);
+        if (port < 1 || port > 65535) throw new IllegalArgumentException("应用容器端口无效");
+        this.port = port;
         remote = "/tmp/deops-http-" + UUID.randomUUID();
         local = Files.createTempDirectory("deops-http-");
         OperationsFiles.createPrivateDirectory(local);
@@ -104,6 +114,10 @@ final class ContainerApplicationHttp implements AutoCloseable {
         return request(prefix + "/login/localLogin", "", null, null, null, body);
     }
 
+    Response modifyPassword(String token, String body) throws Exception {
+        return request("/de2api/user/modifyPwd", token, null, null, null, body);
+    }
+
     Response validateLicense(String prefix, String token) throws Exception {
         return request(prefix + "/license/validate", token, null, null, null, "{}");
     }
@@ -119,6 +133,8 @@ final class ContainerApplicationHttp implements AutoCloseable {
         if (probe) properties.setProperty("probe", "true");
         properties.setProperty("port", String.valueOf(port));
         properties.setProperty("path", path);
+        if (path.endsWith("/plugin/query") && ComposeManager.isVendorEnterprise(instance))
+            properties.setProperty("pluginGeneration", text(instance, "version", "").startsWith("v2.") ? "2" : "3");
         properties.setProperty("token", token);
         if (body != null) properties.setProperty("control", body);
         if (jsonPost != null) properties.setProperty("jsonPost", jsonPost);
@@ -193,6 +209,8 @@ final class ContainerApplicationHttp implements AutoCloseable {
         String prefix = ContainerHttpBridge.RESPONSE_PREFIX;
         var frames = output.lines().filter(line -> line.startsWith(prefix)).limit(2).toList();
         String[] fields = frames.size() == 1 ? frames.get(0).substring(prefix.length()).split(":", 2) : new String[0];
+        if (fields.length == 2 && fields[0].equals("0") && fields[1].equals("PLUGIN_READ_ONLY"))
+            throw new IllegalArgumentException("DataEase 容器无法写入 data/plugin。请检查目录权限和挂载是否只读。");
         if (fields.length != 2 || !fields[0].matches("[1-5][0-9]{2}")) {
             if (!probe) throw new SocketException("容器内应用接口连接未确认，请检查应用启动状态和接口路径");
             String reason = fields.length == 2 && fields[0].equals("0") && fields[1].matches("[A-Z_]{1,32}")

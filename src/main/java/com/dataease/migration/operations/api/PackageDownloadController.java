@@ -13,6 +13,10 @@ public final class PackageDownloadController {
         try { return market.catalogue(); }
         catch(Exception unavailable) { throw OperationsApiException.conflict("无法读取应用市场，请稍后重试，也可使用下载地址或上传文件"); }
     }
+    @GetMapping("/downloads/settings") public Map<String,Object> settings() {return downloads.settings();}
+    @PostMapping("/downloads/settings") public Map<String,Object> configure(@RequestBody Map<String,Object> input) {
+        return downloads.configure(input);
+    }
     @PostMapping("/downloads") public ResponseEntity<Map<String,Object>> create(@RequestBody Map<String,Object> input) throws Exception {
         try { return ResponseEntity.accepted().body(downloads.create(input)); }
         catch(IllegalArgumentException invalid) { throw OperationsApiException.badRequest("下载参数或所选应用市场版本无效，请核对后重试"); }

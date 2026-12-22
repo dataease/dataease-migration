@@ -26,6 +26,19 @@ import java.util.function.Consumer;
 @Service
 public class BackupService {
     public static final String ORIGINAL_ENTERPRISE = "original-enterprise";
+    public static final String MIXED_RELEASE = "版本不一致";
+
+    // Older records only have the status. Never infer the archived schema from a live instance.
+    public static BackupCheckFailure releaseMismatch(Map<String, Object> backup) {
+        return new BackupCheckFailure(MIXED_RELEASE,
+                text(backup, "releaseIssue", "备份中的应用版本与数据库升级记录不符。"));
+    }
+
+    public static boolean checksRelease(Map<String, Object> backup) {
+        return ORIGINAL_ENTERPRISE.equals(backup.get("restoreMode"))
+                && Set.of("v3.2.1", "v3.3.1").contains(text(backup, "version", ""))
+                && !"资源备份".equals(backup.get("scope"));
+    }
 
     // The application may already be stopped while gateway services are still running.
     // Only a requested, verified pause can produce a consistent recovery point.
@@ -33,9 +46,25 @@ public class BackupService {
 
     public static boolean canRebuild(Map<String, Object> backup) {
         String mode = text(backup, "restoreMode", "");
-        return "整体备份".equals(backup.get("scope"))
+        return !MIXED_RELEASE.equals(backup.get("status")) && "整体备份".equals(backup.get("scope"))
                 && (mode.isBlank() || ORIGINAL_ENTERPRISE.equals(mode)
                         && "pause".equals(backup.get("consistent")));
+    }
+
+    // Loopback is scoped to one controller. Never use a different IP to overrule a matching identity.
+    public static boolean matchesSourceHost(Map<?, ?> snapshot, Map<?, ?> target) {
+        String engine = text(snapshot, "hostIdentity", ""), machine = text(snapshot, "machineIdentity", "");
+        String otherEngine = text(target, "hostIdentity", ""), otherMachine = text(target, "machineIdentity", "");
+        if (!engine.isBlank() && engine.equals(otherEngine) || !machine.isBlank() && machine.equals(otherMachine))
+            return true;
+        String a = text(snapshot, "host", "").strip(), b = text(target, "host", "").strip();
+        if (!loopback(a) || !loopback(b)) return !a.isBlank() && a.equalsIgnoreCase(b);
+        return !"local".equals(snapshot.get("connection")) || !"local".equals(target.get("connection"))
+                || engine.isBlank() || otherEngine.isBlank() || machine.isBlank() || otherMachine.isBlank();
+    }
+
+    private static boolean loopback(String value) {
+        return "localhost".equalsIgnoreCase(value) || "127.0.0.1".equals(value) || "::1".equals(value);
     }
 
     // The built-in host keeps its record ID after uninstall. Adopted installations may not
@@ -129,7 +158,21 @@ public class BackupService {
         checkResourceLinks(instance, credentials, archiveArguments(instance, roots));
     }
 
-    public Map<String, Object> create(
+    /** Only produced after the newly encrypted artifact has been read back and authenticated. */
+    public static final class CreatedBackup {
+        private final Map<String, Object> record;
+        private final Optional<Boolean> pluginRegistry;
+
+        private CreatedBackup(Map<String, Object> record, Optional<Boolean> pluginRegistry) {
+            this.record = record;
+            this.pluginRegistry = pluginRegistry;
+        }
+
+        public Map<String, Object> record() { return new LinkedHashMap<>(record); }
+        public Optional<Boolean> pluginRegistry() { return pluginRegistry; }
+    }
+
+    public CreatedBackup create(
             Map<String, Object> i,
             Map<String, String> c,
             String scope,
@@ -154,7 +197,7 @@ public class BackupService {
         return failure;
     }
 
-    private Map<String, Object> createArchive(Map<String, Object> i, Map<String, String> c, String scope,
+    private CreatedBackup createArchive(Map<String, Object> i, Map<String, String> c, String scope,
             boolean images, Mode mode, Consumer<String> log) throws Exception {
         if (!Set.of("数据备份", "资源备份", "整体备份").contains(scope))
             throw new IllegalArgumentException("不支持的备份范围");
@@ -170,10 +213,8 @@ public class BackupService {
                 throw new IllegalArgumentException("应用尚未停止，未创建停服备份。");
             compose.verifyStopped(i, c);
         }
-        String gatewayBinding = "";
-        if (vendor && full && paused)
-            gatewayBinding = compose.gatewayBackupBinding(i, c, true);
-        boolean restorable = vendor && (!full || !gatewayBinding.isBlank());
+        var gatewayBinding = vendor && full && paused ? compose.gatewayBackupBinding(i, c, true) : null;
+        boolean restorable = vendor && (!full || gatewayBinding != null);
         if (mode == Mode.PROTECTION && enterprise && !restorable)
             throw new IllegalArgumentException("无法为当前企业版部署创建可还原的整体保护备份。");
         String id = UUID.randomUUID().toString();
@@ -189,12 +230,12 @@ public class BackupService {
             }
             if (resources) {
                 boolean archiveConfig = full && !vendor;
-                log.accept("正在归档资源文件" + (!gatewayBinding.isBlank() ? "与已停止的网关状态"
+                log.accept("正在归档资源文件" + (gatewayBinding != null ? "与已停止的网关状态"
                         : archiveConfig ? "与部署配置" : ""));
-                roots = resourceRoots(i, c, archiveConfig, !gatewayBinding.isBlank());
+                roots = resourceRoots(i, c, archiveConfig, gatewayBinding != null);
                 if (roots.isEmpty()) throw new IllegalArgumentException("安装目录未发现可备份资源");
                 archiveResources(i, c, roots, payload.resolve("resources.tar.gz"));
-                log.accept("已归档并验证资源文件" + (!gatewayBinding.isBlank() ? "与网关状态" : ""));
+                log.accept("已归档并验证资源文件" + (gatewayBinding != null ? "与网关状态" : ""));
             }
             Map<String, Object> manifest = new LinkedHashMap<>();
             manifest.put("formatVersion", 1);
@@ -205,11 +246,11 @@ public class BackupService {
             if (paused) compose.verifyStopped(i, c);
             if (enterprise) {
                 manifest.put("restoreMode", restorable ? ORIGINAL_ENTERPRISE : "manual");
-                if (!gatewayBinding.isBlank()) {
+                if (gatewayBinding != null) {
                     if (!roots.contains(ComposeManager.ETCD_DATA)
                             || !gatewayBinding.equals(compose.gatewayBackupBinding(i, c, true)))
                         throw new IllegalArgumentException("备份期间企业版网关配置或 etcd 挂载发生变化，请重试。");
-                    manifest.put("gatewayBinding", gatewayBinding);
+                    manifest.put("gatewayBinding", gatewayBinding.normalized());
                 }
             }
             for (String field : List.of("version", "arch", "dbType"))
@@ -255,21 +296,19 @@ public class BackupService {
             ArchiveSupport.zip(payload, zip);
             Path artifact = root.resolve(id + ".debackup");
             Map<String, Object> record = new LinkedHashMap<>(manifest);
+            Optional<Boolean> registry = data ? Optional.of(hasPluginRegistry(database.readManifest(payload))) : Optional.empty();
             try {
                 encrypt(zip, artifact);
                 record.put("artifactPath", artifact.toString());
                 record.put("sha256", ArchiveSupport.sha256(artifact));
-                record.put("sizeBytes", Files.size(artifact));
-                record.put("size", Files.size(artifact) + " B");
-                record.put("status", "已校验");
-                verify(record);
+                record = verify(record);
             } catch (Exception failure) {
                 try { Files.deleteIfExists(artifact); }
                 catch (IOException cleanup) { failure.addSuppressed(cleanup); }
                 throw failure;
             }
             log.accept("备份已完成AES-GCM加密、文件清单和SHA-256校验");
-            return record;
+            return new CreatedBackup(record, registry);
         } finally {
             ArchiveSupport.deleteTree(temp);
         }
@@ -325,8 +364,8 @@ public class BackupService {
     public Map<String, Object> reverify(Map<String, Object> record) throws Exception {
         var retry = new LinkedHashMap<>(record);
         retry.remove("status");
-        verify(retry);
-        return store.recordBackupCheck(record, "已校验")
+        var verified = verify(retry);
+        return store.recordBackupCheck(record, "已校验", Boolean.TRUE.equals(verified.get("releaseChecked")), "")
                 .orElseThrow(() -> OperationsApiException.conflict("备份记录已变化，请刷新后重新核对。"));
     }
 
@@ -335,11 +374,19 @@ public class BackupService {
         try {
             Map<String, Object> manifest = unpack(record, temp);
             Map<String, Object> result = new LinkedHashMap<>(manifest);
-            result.put("artifactPath", artifact(record).toString());
-            result.put("sha256", ArchiveSupport.sha256(artifact(record)));
-            result.put("sizeBytes", Files.size(artifact(record)));
-            result.put("size", Files.size(artifact(record)) + " B");
+            Path file = artifact(record);
+            // unpack has already compared the encrypted archive to the recorded SHA-256.
+            String digest = text(record, "sha256", "");
+            long bytes = Files.size(file);
+            result.put("artifactPath", file.toString());
+            result.put("sha256", digest.isBlank() ? ArchiveSupport.sha256(file) : digest);
+            result.put("sizeBytes", bytes);
+            result.put("size", bytes + " B");
             result.put("status", "已校验");
+            // Verification results are local, never trust flags from an imported manifest.
+            result.remove("releaseIssue");
+            result.remove("releaseChecked");
+            if (checksRelease(manifest)) result.put("releaseChecked", true);
             for (String field : List.of("name", "drillStatus", "offsite", "mirror", "storageHost", "storageLabel"))
                 if (record.containsKey(field)) result.put(field, record.get(field));
             return result;
@@ -355,11 +402,15 @@ public class BackupService {
             Path metadata = temporary.resolve("database.json");
             if (!Files.isRegularFile(metadata)) return Optional.empty();
             Map<?, ?> snapshot = json.readValue(metadata.toFile(), Map.class);
-            if (!(snapshot.get("tables") instanceof List<?> tables))
-                throw new IllegalArgumentException("备份缺少数据库表清单");
-            return Optional.of(tables.stream().anyMatch(value -> value instanceof Map<?, ?> table
-                    && "xpack_plugin".equalsIgnoreCase(String.valueOf(table.get("name")))));
+            return Optional.of(hasPluginRegistry(snapshot));
         } finally { ArchiveSupport.deleteTree(temporary); }
+    }
+
+    private static boolean hasPluginRegistry(Map<?, ?> snapshot) {
+        if (!(snapshot.get("tables") instanceof List<?> tables))
+            throw new IllegalArgumentException("备份缺少数据库表清单");
+        return tables.stream().anyMatch(value -> value instanceof Map<?, ?> table
+                && "xpack_plugin".equalsIgnoreCase(String.valueOf(table.get("name"))));
     }
 
     private static String restoreProfile(Map<String, Object> profile) {
@@ -379,10 +430,14 @@ public class BackupService {
                             || !Objects.equals(manifest.get("arch"), target.get("arch"))
                             || !Objects.equals(manifest.get("dbType"), target.get("dbType"))))
                 throw new IllegalArgumentException("企业版备份与目标不匹配。备份为 " + restoreProfile(manifest)
-                        + "，目标为 " + restoreProfile(target) + "。普通还原需要相同版本、架构和数据库，版本回退请从原升级任务发起。");
+                        + "，目标为 " + restoreProfile(target) + "。普通还原要求版本、架构和数据库类型相同。"
+                        + (canRebuild(manifest) && rebuildIdentityIssue(manifest).isBlank()
+                                && "MySQL".equals(manifest.get("dbType"))
+                                ? "也可用与备份匹配的企业版离线包在另一台空机重建。" : ""));
             validateIdentity(manifest, target, credentials, record.containsKey("importedAt"));
             if (!"资源备份".equals(manifest.get("scope"))) {
-                database.readManifest(temporary);
+                // Derive this from the authenticated table list, never from an imported flag.
+                manifest.put("pluginRegistryPresent", hasPluginRegistry(database.readManifest(temporary)));
                 SharedEngineConfiguration.restoreRoute(manifest, target, credentials);
                 if (!text(target, "applicationService", "").isBlank()
                         && !Boolean.FALSE.equals(target.get("metadataDatabasePresent")))
@@ -481,8 +536,8 @@ public class BackupService {
                 new SharedEngineConfiguration(json, database).relocate(previousRoute, target, runtime);
             }
             if (!scope.equals("数据备份")) replaceResources(target, c, extracted, selected, log);
-            if (rebuildGateway) log.accept("已保留目标新建的网关配置。隔离启动时将初始化原厂网关路由。");
-            log.accept("已还原备份内容；保留目标运行端数据库连接及数据库卷，目标尚未开放业务访问");
+            if (rebuildGateway) log.accept("已保留目标新建的网关配置。启动时将初始化原厂网关路由。");
+            log.accept("已还原备份内容；保留目标运行端数据库连接及数据库卷，目标应用尚未启动");
         } finally {
             ArchiveSupport.deleteTree(temp);
         }
@@ -498,6 +553,15 @@ public class BackupService {
             result.next();
             return result.getString(1) + "/" + result.getString(2);
         }
+    }
+
+    public static String rebuildIdentityIssue(Map<String, Object> manifest) {
+        if (!ORIGINAL_ENTERPRISE.equals(manifest.get("restoreMode")) || !canRebuild(manifest)) return "";
+        if (!text(manifest, "gatewayBinding", "").matches("sha256:[0-9a-f]{64}/[0-9a-f]{64}"))
+            return "备份缺少可核验的网关状态。请选择包含网关状态的企业版整体备份。";
+        if (!(manifest.get("instanceSnapshot") instanceof Map<?, ?> snapshot) || text(snapshot, "hostIdentity", "").isBlank())
+            return "备份缺少源服务器标识，无法确认异机重建目标。请选择带有源服务器标识的整体备份。";
+        return "";
     }
 
     private void validateIdentity(
@@ -527,25 +591,32 @@ public class BackupService {
                 throw new IllegalArgumentException("企业版备份需要匹配的原厂企业版目标。");
             if (freshTarget) {
                 String targetHost = text(target, "hostIdentity", "");
-                String sourceMachine = text(snapshot, "machineIdentity", "");
                 String targetMachine = text(target, "machineIdentity", "");
-                if (!canRebuild(manifest) || !text(manifest, "gatewayBinding", "").matches("sha256:[0-9a-f]{64}/[0-9a-f]{64}")
-                        || originalHost.isBlank() || targetHost.isBlank() || targetMachine.isBlank()
-                        || originalHost.equals(targetHost)
-                        || sourceMachine.equals(targetMachine)
-                        || text(snapshot, "host", "").equalsIgnoreCase(text(target, "host", "")))
-                    throw new IllegalArgumentException("企业版重建需要暂停写入后创建的整体备份，以及独立的空服务器。");
+                if (!canRebuild(manifest))
+                    throw new IllegalArgumentException("该备份未暂停应用写入。请使用停止应用后创建的企业版整体备份。");
+                String issue = rebuildIdentityIssue(manifest);
+                if (!issue.isBlank()) throw new IllegalArgumentException(issue);
+                if (targetHost.isBlank() || targetMachine.isBlank())
+                    throw new IllegalArgumentException("无法核对重建目标的服务器标识。请在实例管理中重新验证目标连接。");
+                if (matchesSourceHost(snapshot, target))
+                    throw new IllegalArgumentException("目标与备份来源的服务器标识或地址相同。企业版重建请选择另一台空服务器。若原部署仍在，可选择还原到原部署。");
             } else {
                 if (!sameId && !imported && readoptedVendorBackup(manifest, target)
                         && store.find("instances", text(manifest, "instanceId", "")).isEmpty())
                     sameId = true;
                 if (!sameId || !belongsToDeployment(manifest, target))
                     throw new IllegalArgumentException("请选择原部署，或使用整体备份在空服务器重建。");
-                if ("整体备份".equals(manifest.get("scope"))
-                        && (!"pause".equals(manifest.get("consistent"))
-                                || !compose.gatewayBackupBinding(target, credentials, false)
-                                        .equals(manifest.get("gatewayBinding"))))
-                    throw new IllegalArgumentException("原部署的 etcd 镜像或网关配置已变化，不能覆盖。");
+                if ("整体备份".equals(manifest.get("scope"))) {
+                    if (!"pause".equals(manifest.get("consistent")))
+                        throw new IllegalArgumentException("请选择停服生成的企业版整体备份。");
+                    var current = compose.gatewayBackupBinding(target, credentials, false);
+                    String saved = text(manifest, "gatewayBinding", "");
+                    if (!current.matches(saved)) {
+                        if (!saved.startsWith(current.exact().split("/", 2)[0] + "/"))
+                            throw new IllegalArgumentException("etcd 镜像与备份时不一致，请先恢复原镜像。");
+                        throw new IllegalArgumentException("部署配置与备份不一致。请比对 .env、application.yml 和 APISIX 的 config.yaml，恢复原配置后重试。");
+                    }
+                }
             }
         } else if (!mode.isBlank() || ComposeManager.isManagedEnterprise(target)
                 || text(snapshot, "deploymentAdapter", "").startsWith("dataease-enterprise-")) {
@@ -958,30 +1029,54 @@ public class BackupService {
                         || file.startsWith(data.resolve("media")))
                 || Files.isSymbolicLink(file)
                 || !Files.isRegularFile(file) || !Files.isReadable(file))
-            throw new BackupCheckFailure("不可访问", "备份文件不可访问，请检查运维中心备份卷的挂载、文件和读取权限，再重新校验。");
+            throw new BackupCheckFailure("不可访问", "备份文件无法读取。");
         return file;
     }
 
     private Map<String, Object> unpack(Map<String, Object> record, Path destination)
             throws Exception {
-        if (Set.of("已损坏", "不可访问", "校验失败").contains(text(record, "status", "")))
-            throw new IllegalArgumentException("备份" + record.get("status") + "，请恢复原文件后在备份详情中重新校验。");
+        String previous = text(record, "status", "");
+        if (MIXED_RELEASE.equals(previous)) throw releaseMismatch(record);
+        if (Set.of("已损坏", "不可访问", "校验失败").contains(previous))
+            throw new BackupCheckFailure(previous, "备份上次校验未通过（" + previous + "）。");
         try {
             return readVerifiedArchive(record, destination);
         } catch (Exception failure) {
             String status = failure instanceof BackupCheckFailure check ? check.status
                     : failure instanceof NoSuchFileException || failure instanceof AccessDeniedException
                     ? "不可访问" : "校验失败";
-            store.recordBackupCheck(record, status);
+            String issue = failure instanceof BackupCheckFailure check && MIXED_RELEASE.equals(status)
+                    ? check.reason : "";
+            store.recordBackupCheck(record, status, false, issue);
+            if ("不可访问".equals(status) && !(failure instanceof BackupCheckFailure))
+                throw new BackupCheckFailure(status, "备份文件无法读取。", failure);
             throw failure;
         }
     }
 
-    private static final class BackupCheckFailure extends IllegalArgumentException {
-        final String status;
-        BackupCheckFailure(String status, String message) {
-            super(message);
+    public static final class BackupCheckFailure extends IllegalArgumentException {
+        private final String status;
+        private final String reason;
+        BackupCheckFailure(String status, String reason) {
+            this(status, reason, null);
+        }
+        BackupCheckFailure(String status, String reason, Throwable cause) {
+            super(reason + advice(status), cause);
             this.status = status;
+            this.reason = reason;
+        }
+        public OperationDiagnostic migrationDiagnostic(boolean source, String backupId) {
+            String side = source ? "V2 源端" : "V3 目标端";
+            return new OperationDiagnostic("复核" + side + "保护备份", side + reason, advice(status),
+                    "", true, "备份编号 " + backupId);
+        }
+        private static String advice(String status) {
+            return switch (status) {
+                case "不可访问" -> "检查备份卷是否已挂载、文件是否可读，再到备份详情重新校验。";
+                case "已损坏" -> "恢复原始备份文件，再到备份详情重新校验。";
+                case MIXED_RELEASE -> "无法还原，请改用升级前校验通过的整体备份。";
+                default -> "在备份详情重新校验，确认文件完整且可读。";
+            };
         }
     }
 
@@ -993,7 +1088,7 @@ public class BackupService {
                 && !MessageDigest.isEqual(
                         expected.getBytes(StandardCharsets.US_ASCII),
                         ArchiveSupport.sha256(file).getBytes(StandardCharsets.US_ASCII)))
-            throw new BackupCheckFailure("已损坏", "备份文件 SHA-256 不一致，请恢复原始备份文件后重新校验。");
+            throw new BackupCheckFailure("已损坏", "备份文件的 SHA-256 与记录不符。");
         Path zip = destination.resolve("payload.zip");
         decrypt(file, zip);
         ArchiveSupport.extract(zip, destination);
@@ -1011,16 +1106,80 @@ public class BackupService {
             if (!part.startsWith(destination)
                     || !Files.isRegularFile(part)
                     || !ArchiveSupport.sha256(part).equals(String.valueOf(entry.getValue())))
-                throw new BackupCheckFailure("已损坏", "备份内容缺失或摘要不匹配");
+                throw new BackupCheckFailure("已损坏", "备份内容缺失或摘要不匹配。");
         }
         String scope = String.valueOf(manifest.get("scope"));
         if (!Set.of("资源备份", "数据备份", "整体备份").contains(scope))
             throw new IllegalArgumentException("备份声明了不支持的还原范围");
-        if (!scope.equals("资源备份") && !Files.isRegularFile(destination.resolve("database.json"))
-                || !scope.equals("数据备份")
-                        && !Files.isRegularFile(destination.resolve("resources.tar.gz")))
-            throw new IllegalArgumentException("备份未包含所声明范围");
+        // The files must have passed the checksum loop, not just exist in the archive.
+        if (!scope.equals("资源备份") && !checksums.containsKey("database.json")
+                || !scope.equals("数据备份") && !checksums.containsKey("resources.tar.gz"))
+            throw new BackupCheckFailure("已损坏", "备份清单缺少所选范围的文件摘要。");
+        if (checksRelease(manifest)) checkReleaseHistory(destination, manifest, checksums);
         return manifest;
+    }
+
+    // A Compose switch and the database restore are not atomic. Read the archived
+    // migration scripts, not the current host, driver name or a row-count heuristic.
+    private void checkReleaseHistory(Path root, Map<String, Object> manifest, Map<?, ?> checksums) throws IOException {
+        var metadata = json.readTree(root.resolve("database.json").toFile());
+        if (!metadata.path("tables").isArray())
+            throw new BackupCheckFailure("已损坏", "备份缺少数据库表清单。");
+        for (var table : metadata.path("tables")) {
+            if (!"de_standalone_version".equalsIgnoreCase(table.path("name").asText())) continue;
+            String file = table.path("file").asText();
+            safeRelative(file);
+            if (!file.startsWith("tables/") || !checksums.containsKey(file))
+                throw new BackupCheckFailure("已损坏", "备份缺少数据库升级记录的校验信息。");
+            List<String> columns = new ArrayList<>();
+            table.path("columns").forEach(col -> columns.add(col.path("name").asText().toLowerCase(Locale.ROOT)));
+            int script = columns.indexOf("script"), success = columns.indexOf("success");
+            if (script < 0 || success < 0) throw new BackupCheckFailure("校验失败", "无法识别数据库升级记录。");
+            boolean oldSchema = false, newSchema = false, complete = false;
+            boolean binarySuccess = table.path("columns").get(success).path("binary").asBoolean();
+            long rows = 0;
+            try (var lines = Files.newBufferedReader(root.resolve(file), StandardCharsets.UTF_8)) {
+                for (String line; (line = lines.readLine()) != null; ) {
+                    rows++;
+                    var row = json.readTree(line);
+                    if (row == null || !row.isArray() || row.size() != columns.size())
+                        throw new BackupCheckFailure("已损坏", "备份中的数据库升级记录不完整。");
+                    String name = row.get(script).asText("");
+                    if (name.isBlank())
+                        throw new BackupCheckFailure("校验失败", "备份中的数据库升级记录缺少脚本名。");
+                    if (!upgradeSucceeded(row.get(success).asText(""), binarySuccess))
+                        throw new BackupCheckFailure(MIXED_RELEASE, "备份中的数据库有未执行成功的升级脚本。");
+                    oldSchema |= "V3.42__ddl.sql".equals(name);
+                    newSchema |= name.matches("V(3\\.4[3-8]|5\\.[12])__ddl\\.sql");
+                    complete |= "V5.2__ddl.sql".equals(name);
+                }
+            }
+            if (table.has("rows") && table.path("rows").asLong(-1) != rows)
+                throw new BackupCheckFailure("已损坏", "备份中的数据库升级记录行数与清单不符。");
+            // Flyway's script versions are independent of the DataEase release.
+            // A new, uninitialized target can legitimately have no history.
+            if ("v3.2.1".equals(manifest.get("version")) && newSchema)
+                throw new BackupCheckFailure(MIXED_RELEASE, "备份中的应用为 v3.2.1，数据库已升级到更高版本。");
+            if ("v3.3.1".equals(manifest.get("version")) && (oldSchema || newSchema) && !complete)
+                throw new BackupCheckFailure(MIXED_RELEASE, "备份中的应用为 v3.3.1，数据库尚未完成对应升级。");
+        }
+    }
+
+    // Earlier JDBC drivers archived TINYINT(1) as binary ASCII, and BIT as a packed byte.
+    private static boolean upgradeSucceeded(String value, boolean binary) {
+        if (binary) {
+            try {
+                byte[] bytes = Base64.getDecoder().decode(value);
+                if (bytes.length == 1 && (bytes[0] == 0 || bytes[0] == '0')) return false;
+                if (bytes.length == 1 && (bytes[0] == 1 || bytes[0] == '1')) return true;
+            } catch (IllegalArgumentException invalid) {
+                throw new BackupCheckFailure("校验失败", "无法读取数据库升级结果。", invalid);
+            }
+        } else {
+            if ("0".equals(value) || "false".equalsIgnoreCase(value)) return false;
+            if ("1".equals(value) || "true".equalsIgnoreCase(value)) return true;
+        }
+        throw new BackupCheckFailure("校验失败", "无法识别数据库升级结果。");
     }
 
     private void encrypt(Path source, Path output) throws Exception {

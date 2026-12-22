@@ -7,6 +7,9 @@ import java.time.Instant;
 import java.security.MessageDigest;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /** Reads the live native scheduler and changes only its enforced, per-definition allowlist. */
 final class AutomationManager {
@@ -14,6 +17,13 @@ final class AutomationManager {
     private final ComposeManager compose;
     private final ObjectMapper json;
     private final DatabaseArchive database;
+    // Only retain the identifiers from an actual read. Never cache a connection or its credentials.
+    private record PauseTarget(String snapshot, String guardSnapshot, String epoch, String container, int port) {}
+    private final Map<String, PauseTarget> pauseTargets = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, PauseTarget> eldest) {
+            return size() > 256;
+        }
+    });
 
     AutomationManager(HostCommands host, ComposeManager compose, ObjectMapper json, DatabaseArchive database) {
         this.host = host; this.compose = compose; this.json = json; this.database = database;
@@ -21,31 +31,87 @@ final class AutomationManager {
 
     Map<String, Object> inventory(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
         try (var channel = new ContainerApplicationHttp(host, compose, instance, credentials)) {
-            return decorate(read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null)), instance, credentials);
+            return catalog(channel, read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null)), instance, credentials);
         }
     }
 
+    private Map<String, Object> catalog(ContainerApplicationHttp channel, Map<String, Object> raw,
+            Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        String runtime = Objects.toString(raw.get("snapshot"), "");
+        String epoch = Objects.toString(raw.get("epoch"), "");
+        var result = decorate(raw, instance, credentials);
+        if (instance.get("id") instanceof String id && runtime.matches("[a-f0-9]{64}") && !epoch.isBlank()
+                && channel.containerId().matches("[a-f0-9]{64}"))
+            pauseTargets.put(id, new PauseTarget((String) result.get("snapshot"), runtime, epoch, channel.containerId(), channel.port()));
+        return result;
+    }
+
+    private PauseTarget pauseTarget(Map<String, Object> instance, String snapshot) {
+        PauseTarget target = pauseTargets.get(instance.get("id"));
+        if (target == null || !target.snapshot().equals(snapshot))
+            throw new IllegalArgumentException("自动任务清单已变化或失效。请刷新实际状态后再暂停。");
+        return target;
+    }
+
+    void checkPause(Map<String, Object> instance, String snapshot) {
+        pauseTarget(instance, snapshot);
+    }
+
+    Map<String, Object> pause(Map<String, Object> instance, Map<String, String> credentials, String snapshot,
+            Runnable beforeWrite, IntConsumer onSuspended) throws Exception {
+        PauseTarget target = pauseTarget(instance, snapshot);
+        compose.requireAutomationContainer(instance, credentials, target.container());
+        try (var channel = new ContainerApplicationHttp(host, instance, credentials, target.container(), target.port())) {
+            // The guard compares its live snapshot (including the application epoch) under the
+            // same lock that puts Quartz in standby. This path can never grant a job.
+            String command = json.writeValueAsString(Map.of("snapshot", target.guardSnapshot(), "selected", List.of()));
+            beforeWrite.run();
+            var receipt = read(channel.control(command));
+            requireSuspended(target, receipt);
+            onSuspended.accept(((Number) receipt.get("runningJobs")).intValue());
+            var actual = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
+            requireSuspended(target, actual);
+            return catalog(channel, actual, instance, credentials);
+        }
+    }
+
+    private void requireSuspended(PauseTarget target, Map<String, Object> state) {
+        if (!target.epoch().equals(state.get("epoch")) || !schedulingSuspended(state)
+                || !(state.get("runningJobs") instanceof Number running) || running.intValue() < 0
+                || jobs(state).stream().anyMatch(job -> !Boolean.FALSE.equals(job.get("enabled"))))
+            throw new IllegalStateException("未能确认全部自动任务已暂停。请刷新实际状态，核对正在运行的任务。");
+    }
+
     Map<String, Object> apply(Map<String, Object> instance, Map<String, String> credentials,
-            String snapshot, List<String> selected) throws Exception {
+            String snapshot, List<String> selected, Consumer<String> progress, Runnable beforeWrite) throws Exception {
+        if (selected.isEmpty()) throw new IllegalArgumentException("请选择需要恢复的任务。");
         try (var channel = new ContainerApplicationHttp(host, compose, instance, credentials)) {
             Map<String, Object> raw = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
             String guardSnapshot = String.valueOf(raw.get("snapshot"));
+            // Standby prevents the next trigger but lets an in-flight delivery finish. Only
+            // wait on an already suspended scheduler, before granting any permissions.
+            if (schedulingSuspended(raw) && raw.get("runningJobs") instanceof Number count && count.intValue() > 0)
+                raw = awaitIdle(channel, raw, progress);
             Map<String, Object> before = decorate(raw, instance, credentials);
             if (!snapshot.equals(before.get("snapshot"))) throw new IllegalArgumentException("自动任务已变化，请刷新后重新检查");
             List<Map<String, Object>> jobs = jobs(before);
             if (jobs.stream().filter(row -> selected.contains(row.get("id")) && Boolean.TRUE.equals(row.get("available"))).count() != selected.size())
                 throw new IllegalArgumentException("所选任务不存在、业务记录不可识别或不支持恢复");
-            Map<String, Object> result = read(channel.control(json.writeValueAsString(Map.of("snapshot", guardSnapshot, "selected", selected))));
+            // Keep the validated snapshot and the conditional write on the same container.
+            String change = json.writeValueAsString(Map.of("snapshot", guardSnapshot, "selected", selected));
+            beforeWrite.run();
+            Map<String, Object> result = read(channel.control(change));
             Map<String, Object> verified = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
             Map<String, Object> decorated;
-            try { decorated = decorate(verified, instance, credentials); }
+            try { decorated = catalog(channel, verified, instance, credentials); }
             catch (Exception unavailable) {
                 revoke(channel);
                 throw new IllegalStateException("业务配置回读未完成，已撤销全部恢复授权，请重新检查");
             }
             Set<String> actual = new HashSet<>();
             for (var row : jobs(verified)) if (Boolean.TRUE.equals(row.get("enabled"))) actual.add(String.valueOf(row.get("id")));
-            if (!actual.equals(new HashSet<>(selected)) || selected.isEmpty() && !schedulingSuspended(verified)
+            if (jobs(decorated).stream().anyMatch(row -> selected.contains(row.get("id")) && !Boolean.TRUE.equals(row.get("available")))
+                    || !actual.equals(new HashSet<>(selected))
                     || !Objects.equals(result.get("epoch"), verified.get("epoch"))
                     || !Objects.equals(before.get("businessSnapshot"), decorated.get("businessSnapshot"))) {
                 // Revoke every grant if the independent runtime read-back disagrees.
@@ -53,6 +119,36 @@ final class AutomationManager {
                 throw new IllegalStateException("实际调度状态与选择不一致，已撤销全部恢复授权，请重新检查");
             }
             return decorated;
+        }
+    }
+
+    private Map<String, Object> awaitIdle(ContainerApplicationHttp channel, Map<String, Object> initial,
+            Consumer<String> progress) throws Exception {
+        long started = System.nanoTime();
+        long nextLog = 0;
+        var current = initial;
+        int lastCount = -1;
+        while (true) {
+            if (!schedulingSuspended(current) || !Objects.equals(initial.get("snapshot"), current.get("snapshot"))
+                    || !Objects.equals(initial.get("epoch"), current.get("epoch")))
+                throw new IllegalStateException("等待期间调度状态已变化，未恢复任务。请刷新后重新选择。");
+            if (!(current.get("runningJobs") instanceof Number count) || count.intValue() < 0)
+                throw new IllegalStateException("无法确认执行中的任务数，未恢复任务。请刷新实际状态。");
+            int running = count.intValue();
+            if (running == 0) {
+                progress.accept("此前启动的任务已结束，正在复核所选任务。");
+                return current;
+            }
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (elapsed >= 120_000)
+                throw new IllegalStateException("仍有 " + running + " 个任务执行超过 2 分钟，后续调度保持暂停。请在 DataEase 查看执行日志，结束后再恢复。");
+            if (running != lastCount || elapsed >= nextLog) {
+                progress.accept("后续调度已暂停，等待 " + running + " 个已启动的任务结束，已等待 " + elapsed / 1000 + " 秒。");
+                nextLog = elapsed + 15_000;
+                lastCount = running;
+            }
+            Thread.sleep(Math.min(3000, 120_000 - elapsed));
+            current = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
         }
     }
 
@@ -76,11 +172,11 @@ final class AutomationManager {
                 var value = json.readTree(response.body());
                 throw new IllegalArgumentException(value.path("message").asText("自动任务状态已变化，请刷新后重新检查"));
             }
-            throw new IllegalArgumentException("自动任务保护组件未就绪；请通过平台重新启动并完成验收后重试");
+            throw new IllegalArgumentException("自动任务保护组件未就绪；请通过平台重新启动并通过核验后重试");
         }
         Map<String, Object> result = json.readValue(response.body(), new TypeReference<>() {});
         if (!Integer.valueOf(2).equals(result.get("guardVersion")) || !(result.get("jobs") instanceof List<?>))
-            throw new IllegalArgumentException("此应用调度保护组件不支持逐项恢复，请通过平台重新启动并完成验收");
+            throw new IllegalArgumentException("此应用调度保护组件不支持逐项恢复，请通过平台重新启动并通过核验");
         return result;
     }
 
@@ -134,6 +230,11 @@ final class AutomationManager {
                         if (table.equals("xpack_report_task")) definition.put("delivery", hash(definition(connection, "SELECT * FROM xpack_report_info WHERE task_id=? ORDER BY id", id)));
                         if (table.equals("core_datasource_task")) definition.put("datasource", hash(definition(connection,
                                 "SELECT id,name,type,configuration FROM core_datasource WHERE id=?", group)));
+                        if (enabled && table.equals("per_sync_task_info") && unresolvedSync(connection, id)) {
+                            definition.put("unresolvedRun", "true");
+                            row.put("available", false);
+                            row.put("reason", "存在结果未确认的同步记录（CONNECTION_LOST）。请先到 DataEase 同步管理核对执行日志和目标数据，再刷新。");
+                        }
                         signatures.add(hash(List.of(row.get("id"), definition)));
                         if (!enabled) {
                             row.put("available", false);
@@ -154,6 +255,16 @@ final class AutomationManager {
         return result;
     }
 
+    // V3 rejects reserveRun while an earlier run still has an unknown outcome.
+    static boolean unresolvedSync(Connection connection, String id) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT 1 FROM per_sync_task_log WHERE job_id=? AND status='CONNECTION_LOST' LIMIT 1")) {
+            query.setString(1, id);
+            query.setQueryTimeout(10);
+            try (var result = query.executeQuery()) { return result.next(); }
+        }
+    }
+
     private String hash(Object value) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(value)));
     }
@@ -169,12 +280,23 @@ final class AutomationManager {
                     var columns = rs.getMetaData();
                     for (int n = 1; n <= columns.getColumnCount(); n++) {
                         String key = columns.getColumnLabel(n).toLowerCase(Locale.ROOT);
+                        // A report may acquire or release its execution lease during the grant read-back.
+                        // Like the token and worker ID, the lease is runtime state, not a change to the schedule.
                         if (Set.of("last_exec_time", "last_exec_status", "last_execute_status", "trigger_last_time", "trigger_next_time",
                                 "increment_value", "qrtz_instance", "update_time", "status_time",
-                                "current_instance_id", "running_instance_id", "execution_token").contains(key)) continue;
+                                "current_instance_id", "running_instance_id", "execution_token", "execution_lease_until").contains(key)) continue;
                         // Only state flags are read as plain values, and none leave this method's caller.
                         if (Set.of("status", "_status", "task_status", "enable", "deleted").contains(key)) {
-                            fields.put(key, Objects.toString(rs.getString(n), "")); continue;
+                            // With transformedBitIsBoolean=false the driver renders BIT(1) as b'1' or b''.
+                            // Keep numeric and textual status codes intact, including non-boolean states.
+                            int type = columns.getColumnType(n);
+                            if (type == Types.BOOLEAN || (type == Types.BIT && columns.getPrecision(n) == 1)) {
+                                boolean flag = rs.getBoolean(n);
+                                fields.put(key, rs.wasNull() ? "" : flag ? "1" : "0");
+                            } else {
+                                fields.put(key, Objects.toString(rs.getString(n), ""));
+                            }
+                            continue;
                         }
                         var digest = MessageDigest.getInstance("SHA-256");
                         boolean binary = Set.of(Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB)

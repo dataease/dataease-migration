@@ -12,7 +12,7 @@ import java.util.Map;
 
 /** Only allowlisted observations leave the probe. Never retain a response body or a Docker log line. */
 record GuardProbe(boolean ready, String code, String reason, String advice) {
-    private static final String STARTUP_CHECK = "查看 DataEase 应用启动日志，核对数据库连接、内存和应用监听端口。";
+    private static final String STARTUP_CHECK = "查看 DataEase 启动日志，检查数据库连接和可用内存。";
     private static final String GUARD_CHECK = "核对应用的访问前缀和调度保护组件加载记录，确认使用运维中心生成的启动配置。";
     private static final GuardProbe NO_CONNECTION = new GuardProbe("连接失败", "无法连接容器内的应用端口。", STARTUP_CHECK);
 
@@ -71,7 +71,12 @@ record GuardProbe(boolean ready, String code, String reason, String advice) {
         if (!body.path("schedulersPaused").booleanValue()
                 || body.has("schedulingSuspended") && !body.path("schedulingSuspended").booleanValue())
             return new GuardProbe(code, "Quartz 未处于待机状态，无法确认业务任务已暂停。", GUARD_CHECK);
-        return new GuardProbe(true, code, "应用已就绪，自动任务已暂停。", "");
+        String note = switch (body.path("demoPool").asText()) {
+            case "registered" -> "已补建内置 Demo 数据源的应用连接池，并复核连接池已登记。";
+            case "unavailable" -> "未能确认内置 Demo 连接池。若示例看板提示连接无效，请在 DataEase 数据源中验证 Demo。";
+            default -> "";
+        };
+        return new GuardProbe(true, code, "应用已就绪，自动任务已暂停。", note);
     }
 
     static GuardProbe stopped(Map<?, ?> state) {
@@ -108,6 +113,15 @@ record GuardProbe(boolean ready, String code, String reason, String advice) {
         return new OperationDiagnostic("应用启动与调度核验", reason, advice, code, true, observation);
     }
 
+    GuardProbe timeout(int port) {
+        // A container may be running while its application is unreachable. A responding
+        // guard (e.g. HTTP 503) must keep its specific diagnosis instead of a port error.
+        String summary = equals(NO_CONNECTION)
+                ? "应用启动超时，无法连接容器内的 " + port + " 端口。"
+                : "启动检查超时。" + reason;
+        return new GuardProbe(code, summary, advice);
+    }
+
     OperationDiagnostic withStartupLogs(HostCommands host, Map<String, Object> instance, Map<String, String> credentials,
             String id, Map<?, ?> state, String observation) throws InterruptedException {
         if (id.isBlank() || "OOMKilled".equals(code)) return diagnostic(observation);
@@ -119,9 +133,9 @@ record GuardProbe(boolean ready, String code, String reason, String advice) {
             host.run(instance, credentials, "docker logs --since " + HostCommands.quote(started.toString())
                     + " --tail 200 " + HostCommands.quote(id) + " 2>&1", logs::inspect);
             if (logs.signal != null)
-                return new OperationDiagnostic("应用启动与调度核验", reason + "启动日志显示" + logs.signal.reason,
-                        logs.signal.advice, code + " · " + logs.signal.code, true, observation);
-            return diagnostic(observation + "本次启动最近 200 行容器日志中未识别到明确错误。");
+                return new OperationDiagnostic("应用启动与调度核验", "启动日志显示" + logs.signal.reason,
+                        logs.signal.advice, code + " · " + logs.signal.code, true, reason + observation);
+            return diagnostic(observation + "最近 200 行启动日志未发现明确错误。");
         } catch (InterruptedException interrupted) {
             throw interrupted;
         } catch (DateTimeParseException unknownStart) {
@@ -152,7 +166,7 @@ record GuardProbe(boolean ready, String code, String reason, String advice) {
             else if (value.contains("access denied for user"))
                 signal = new GuardProbe("MySQL 认证", "数据库拒绝登录。", "核对应用使用的 MySQL 账号、密码与授权来源。");
             else if (value.contains("communications link failure") || value.contains("cannot get jdbc connection"))
-                signal = new GuardProbe("JDBC 连接", "数据库连接失败。", "检查 MySQL 容器、应用数据库地址和隔离网络内的连接。");
+                signal = new GuardProbe("JDBC 连接", "数据库连接失败。", "检查 MySQL 容器、应用数据库地址和容器网络连接。");
             else if (value.contains("flywayvalidateexception") || value.contains("flywaymigrateexception")
                     || value.contains("migration checksum mismatch"))
                 signal = new GuardProbe("Flyway", "数据库升级脚本校验或执行失败。", "在应用日志中查找 Flyway 报错的脚本版本，核对目标库结构和历史升级记录。");

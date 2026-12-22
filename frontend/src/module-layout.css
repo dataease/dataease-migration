@@ -228,6 +228,25 @@ html {
 .package-library-table .table-title {
   overflow-wrap: anywhere;
 }
+/* Keep installation actions in view when only the package list scrolls horizontally. */
+.module-page .package-library-table tr > :last-child {
+  position: sticky;
+  right: 0;
+  box-shadow: -1px 0 #eef0f4;
+  background: #fff;
+  white-space: nowrap;
+}
+.module-page .package-library-table tbody tr:hover td:last-child {
+  background: #fafcff;
+}
+@media (max-width: 640px) {
+  .module-page .package-library-table tr > :last-child {
+    padding-inline: 10px;
+  }
+  .module-page .package-library-table .table-actions {
+    gap: 10px;
+  }
+}
 
 .module-page .software-page .plugin-table {
   min-width: 880px;

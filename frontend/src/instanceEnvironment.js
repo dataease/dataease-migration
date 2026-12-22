@@ -7,3 +7,9 @@ export function instanceEnvironment(instance) {
   if (INSTANCE_ENVIRONMENTS.includes(instance?.tag)) return instance.tag;
   return "未设置";
 }
+
+export function applicationServices(instance) {
+  return [VENDOR_ENTERPRISE_ADAPTER, "dataease-enterprise-compose-v1"].includes(instance?.deploymentAdapter)
+    ? "DataEase 应用及配套服务"
+    : "DataEase 应用";
+}

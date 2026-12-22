@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.boot.availability.ApplicationAvailability;
 import org.springframework.boot.availability.ReadinessState;
 import jakarta.servlet.Filter;
@@ -43,6 +44,10 @@ public final class ApplicationIsolationGuard
                 }
             }
             GuardState state = new GuardState(context);
+            context.addApplicationListener(event -> {
+                if (event instanceof ApplicationReadyEvent ready && ready.getApplicationContext() == context)
+                    state.checkDemoPool();
+            });
             factory.addBeanPostProcessor(new PausedSchedulers(state));
             StatusServlet status = new StatusServlet(state);
             Filter filter = (request, response, chain) -> status.service(request, response);
@@ -106,6 +111,7 @@ public final class ApplicationIsolationGuard
         volatile Set<String> allowed = Set.of();
         final Set<String> guardPaused = new HashSet<>();
         final Object enginePoolLock = new Object();
+        volatile String demoPool = "unchecked";
 
         GuardState(ConfigurableApplicationContext context) {
             this.context = context;
@@ -168,13 +174,91 @@ public final class ApplicationIsolationGuard
             throw new NoSuchMethodException(name);
         }
 
+        private boolean missingPool(Object provider, String alias) throws Exception {
+            ClassLoader loader = context.getClassLoader();
+            Class<?> calcite = Class.forName("org.apache.calcite.jdbc.CalciteConnection", true, loader);
+            Class<?> schemaPlus = Class.forName("org.apache.calcite.schema.SchemaPlus", true, loader);
+            var connection = (java.sql.Connection) call(provider, "take");
+            Object root = calcite.getMethod("getRootSchema").invoke(connection.unwrap(calcite));
+            return schemaPlus.getMethod("getSubSchema", String.class).invoke(root, alias) == null;
+        }
+
+        // Only the original simple MySQL Demo sharing the engine's exact connection is eligible.
+        // Never run a datasource check job or pass custom connection options to a driver.
+        static boolean sharedDemo(com.fasterxml.jackson.databind.JsonNode demo,
+                com.fasterxml.jackson.databind.JsonNode engine) {
+            if (demo == null || engine == null || !demo.isObject() || !engine.isObject()) return false;
+            for (var config : List.of(demo, engine)) {
+                if (config.path("useSSH").asBoolean()
+                        || !Set.of("", "hostname").contains(config.path("urlType").asText("").toLowerCase(Locale.ROOT)))
+                    return false;
+            }
+            for (String field : List.of("host", "port", "dataBase", "username", "password")) {
+                String value = engine.path(field).asText("");
+                if (value.isBlank() || !value.equals(demo.path(field).asText(""))) return false;
+            }
+            var fields = demo.fieldNames();
+            while (fields.hasNext()) {
+                String field = fields.next();
+                if (Set.of("host", "port", "dataBase", "username", "password").contains(field)) continue;
+                if ("type".equals(field) && "mysql".equals(demo.path(field).asText())) continue;
+                if (!"extraParams".equals(field)) return false;
+                // V3 copies the application JDBC options into both built-in connections.
+                // Never replay driver options from a customized Demo datasource.
+                var extra = demo.path(field);
+                if (extra.isNull() || extra.isTextual() && extra.asText().isBlank()) continue;
+                if (!extra.isTextual() || !extra.equals(engine.path(field))) return false;
+                for (String option : extra.asText().split("&", -1)) {
+                    if (!option.matches("(autoReconnect|useUnicode|useSSL|allowPublicKeyRetrieval)=(true|false)"
+                            + "|(characterEncoding|characterSetResults)=([Uu][Tt][Ff]-?8|utf8mb4)"
+                            + "|zeroDateTimeBehavior=(CONVERT_TO_NULL|convertToNull)")) return false;
+                }
+            }
+            return true;
+        }
+
+        void checkDemoPool() {
+            // DataEase initializes Calcite schemas asynchronously. A saved Success status does
+            // not establish that the schema is registered in this JVM after a cold start.
+            final Long id = 985188400292302848L;
+            final String alias = "s_a_" + id;
+            try {
+                Object provider = context.getBean("calciteProvider");
+                if (!missingPool(provider, alias)) { demoPool = "present"; return; }
+                ClassLoader loader = context.getClassLoader();
+                Object manager = context.getBean(Class.forName("io.dataease.datasource.manage.DataSourceManage", true, loader));
+                Object demo = call(manager, "getCoreDatasource", id);
+                if (demo == null || !"mysql".equals(call(demo, "getType")) || !"Demo".equals(call(demo, "getName"))) return;
+                Object engine = call(manager, "getCoreDatasource", -1L);
+                if (!"mysql".equals(call(engine, "getType"))) return;
+                String config = Objects.toString(call(demo, "getConfiguration"), "");
+                if (!sharedDemo(json.readTree(config), json.readTree(Objects.toString(call(engine, "getConfiguration"), ""))))
+                    return;
+                Class<?> schemaType = Class.forName("io.dataease.extensions.datasource.dto.DatasourceSchemaDTO", true, loader);
+                Object schema = schemaType.getConstructor().newInstance();
+                call(schema, "setId", id);
+                call(schema, "setSchemaAlias", alias);
+                call(schema, "setType", "mysql");
+                call(schema, "setConfiguration", config);
+                synchronized (enginePoolLock) {
+                    if (missingPool(provider, alias)) call(provider, "update", schema);
+                    demoPool = missingPool(provider, alias) ? "unavailable" : "registered";
+                }
+            } catch (Exception ignored) {
+                // Demo is optional. Never log reflective errors or serialized connection data.
+                demoPool = "unavailable";
+            }
+        }
+
         Map<String, Object> verifyExcelTables(Object requested, Object requestedRoute, boolean repairMissingPool)
                 throws Exception {
             if (!(requested instanceof List<?> tables) || tables.isEmpty() || tables.size() > 32)
                 throw new IllegalArgumentException("工作表清单无效");
             ClassLoader loader = context.getClassLoader();
-            Object engine = call(context.getBean(Class.forName("io.dataease.datasource.manage.EngineManage", true, loader)),
-                    "getDeEngine");
+            // The public datasource lookup resolves the engine configuration in both V2 and V3.
+            // The lower-level engine repository can return an encrypted value on V3.
+            Object manager = context.getBean(Class.forName("io.dataease.datasource.manage.DataSourceManage", true, loader));
+            Object engine = call(manager, "getCoreDatasource", -1L);
             if (!"mysql".equals(call(engine, "getType"))) throw new IllegalStateException("引擎类型不受支持");
             String configuration = Objects.toString(call(engine, "getConfiguration"), "");
             var engineConfig = json.readTree(configuration);
@@ -198,12 +282,7 @@ public final class ApplicationIsolationGuard
             if (repairMissingPool) {
                 synchronized (enginePoolLock) {
                     // Use the same pool initialization method as DataEase's engine settings.
-                    Class<?> calcite = Class.forName("org.apache.calcite.jdbc.CalciteConnection", true, loader);
-                    Class<?> schemaPlus = Class.forName("org.apache.calcite.schema.SchemaPlus", true, loader);
-                    var connection = (java.sql.Connection) call(provider, "take");
-                    Object root = calcite.getMethod("getRootSchema").invoke(connection.unwrap(calcite));
-                    if (schemaPlus.getMethod("getSubSchema", String.class).invoke(root, alias) == null)
-                        call(provider, "update", schema);
+                    if (missingPool(provider, alias)) call(provider, "update", schema);
                 }
             }
             List<Boolean> nonempty = new ArrayList<>();
@@ -336,11 +415,26 @@ public final class ApplicationIsolationGuard
                 }
             }
             jobs.sort(Comparator.comparing(row -> String.valueOf(row.get("id"))));
-            return Map.of("guardVersion", 2, "epoch", epoch,
+            return Map.of("guardVersion", 2, "epoch", epoch, "adminCacheInvalidation", true, "demoPool", demoPool,
                     "schedulersPaused", schedulingSuspended && runningJobs == 0,
                     "schedulingSuspended", schedulingSuspended, "runningJobs", runningJobs,
                     "snapshot", digest(List.of(epoch, jobs.stream().map(row -> List.of(row.get("id"), row.get("definition"), row.get("available"), row.get("enabled"))).toList())), "jobs", jobs);
         }
+        // A restored database can have an unknown admin password. Invalidate only
+        // the built-in local administrator, using the same cache as DataEase.
+        void invalidateAdminCache() throws ReflectiveOperationException {
+            ClassLoader loader = context.getClassLoader();
+            Class<?> keys = Class.forName("io.dataease.constant.CacheConstant$UserCacheConstant", false, loader);
+            String name;
+            try {
+                name = (String) keys.getField("BASE_USER_CACHE").get(null);
+            } catch (NoSuchFieldException v2) {
+                name = (String) keys.getField("LOGIN_USER_CACHE").get(null);
+            }
+            Class.forName("io.dataease.utils.CacheUtils", false, loader)
+                    .getMethod("keyRemove", String.class, String.class).invoke(null, name, "1");
+        }
+
         synchronized Map<String, Object> apply(Map<String, Object> input) throws Exception {
             if (Boolean.TRUE.equals(input.get("revoke"))) {
                 if (!(input.get("selected") instanceof List<?> selected) || !selected.isEmpty())
@@ -426,6 +520,15 @@ public final class ApplicationIsolationGuard
                 if (bytes.length > 128 * 1024) throw new IllegalArgumentException("任务清单超过限制");
                 @SuppressWarnings("unchecked")
                 Map<String, Object> command = state.json.readValue(bytes, Map.class);
+                if (command.equals(Map.of("operation", "invalidateAdminCache"))) {
+                    try {
+                        state.invalidateAdminCache();
+                        respond(response, 200, Map.of("invalidated", true));
+                    } catch (ReflectiveOperationException | LinkageError unavailable) {
+                        respond(response, 409, Map.of("invalidated", false));
+                    }
+                    return;
+                }
                 if ("verifyExcel".equals(command.get("operation"))) {
                     try { respond(response, 200, state.verifyExcelTables(command.get("tables"), command.get("route"),
                             Boolean.TRUE.equals(command.get("repairMissingPool")))); }

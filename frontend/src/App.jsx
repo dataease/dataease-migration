@@ -9,10 +9,10 @@ import {
   Check,
   Notice,
   ErrorNotice,
-  OpenPlatformLogs,
+  OpenPlatformLogs, OpenTaskList,
   Modal,
   OperationFooter,
-  Facts,
+  Facts, OperationLimits,
   CheckResults,
   tone,
   backupLocation,
@@ -20,6 +20,9 @@ import {
   SubmissionProgress,
   taskActivity,
   taskInProgress,
+  taskResult,
+  taskResultLabel,
+  statusLabel,
 } from "./components";
 import {
   PageHeading,
@@ -39,14 +42,15 @@ import {
   AutomationDialog,
 } from "./Dialogs";
 import Workflow from "./Workflow";
-import { OnlinePackageDialog, DownloadRows, DownloadDetailDialog, downloadFilters, isDownloadActive } from "./PackageDownloads";
+import { OnlinePackageDialog, DownloadRows, DownloadSettingsDialog, DownloadDetailDialog, downloadFilters, isDownloadActive } from "./PackageDownloads";
+import { CenterBar, usePackageStorage, PackageSummary, CleanupDialog } from "./CenterResources";
 import MigrationOverview from "./MigrationOverview";
 import InstanceTaskProgress from "./InstanceTaskProgress";
 import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
-import { backupInstanceId, backupProtection, canRebuildFromBackup, date } from "./backupProtection";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
+import { backupInstanceId, backupProtection, backupStatusLabel, canRebuildFromBackup, date, matchesEnterpriseSource, restoreOptions } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
 function InstanceProtection({ instance, backups }) {
   const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
@@ -77,15 +81,7 @@ function healthExport(item) {
 }
 
 const wholeRecoveryPoint = (backup, instance) => canRebuildFromBackup(backup) && backup.arch === instance.arch
-  && (backup.restoreMode !== "original-enterprise"
-    || instance.host !== backup.instanceSnapshot?.host);
-const canRestoreBackup = (backup, instances) => backup.status === "已校验" && (
-  !backup.restoreMode || canRebuildFromBackup(backup) || (backup.restoreMode === "original-enterprise" &&
-    backup.currentInstanceDeployment === true && instances.some((instance) =>
-      instance.id === backupInstanceId(backup) && instance.status !== "未安装" &&
-      instance.version === backup.version && instance.arch === backup.arch &&
-      instance.dbType === backup.dbType))
-);
+  && !matchesEnterpriseSource(backup, instance);
 const menus = [
   ["overview", "运维概览", "overview"],
   ["instances", "实例管理", "server"],
@@ -116,40 +112,33 @@ const operationName = (kind) =>
     check: "健康检查",
     plugin: "安装插件",
     service: "服务操作",
-    automation: "自动任务恢复",
-    release: "开放业务访问",
+    automation: "管理自动任务",
     uninstall: "卸载 DataEase",
   })[kind] || kind;
 
-function InstanceStatus({ instance, currentTask, lastResult, onTask, onRelease }) {
+function InstanceStatus({ instance, currentTask, lastResult, onTask }) {
   const task = currentTask || lastResult;
   const finished = Boolean(task && !currentTask);
-  const status = instance.archivedByMigrationTo ? "已迁移" : instance.requiresLocalAdoption ? "待接入" : instance.status || "未知";
+  const status = instance.archivedByMigrationTo ? "已迁移" : instance.requiresLocalAdoption ? "待接入" : statusLabel(instance.status) || "未知";
   const running = currentTask && taskInProgress(currentTask);
   const service = task?.kind === "service"
     ? { "启动应用": "启动实例", "停止应用": "停止实例" }[task.stages?.[0]?.title]
     : null;
-  const operation = task && (service || operationName(task.kind));
-  const caption = task && `${operation} · ${running ? taskActivity(task).title : task.status}`;
+  const operation = task && (service || task.operationLabel || operationName(task.kind));
+  const caption = task && `${operation} · ${running ? taskActivity(task).title : taskResultLabel(task)}`;
   return <>
     <Badge tone={tone(instance.archivedByMigrationTo ? "已停止" : status)}>{status}</Badge>
     <small className={`instance-status-note${task ? " has-task" : ""}`}>
       <span className="instance-status-fallback" aria-hidden={task ? true : undefined}>
-        {onRelease ? (
-          <button type="button" className="link" disabled={Boolean(task)} onClick={onRelease}>开放业务访问</button>
-        ) : instance.needsHostConnection ? "待连接宿主机" : instance.connection === "local" ? "本机管理" : "SSH 管理"}
+        {instance.needsHostConnection ? "待连接宿主机" : instance.connection === "local" ? "本机管理" : "SSH 管理"}
       </span>
       {task && (
         <span className="instance-task-actions">
           <button type="button" className="link instance-task-link" title={caption} onClick={() => onTask(task)}>
             {running && <span className="task-spinner" aria-hidden="true" />}
             <span className="instance-task-caption">{finished ? operation : caption}</span>
-            {finished && <span className={`instance-task-outcome ${tone(task.status)}`}> · {task.status}</span>}
+            {finished && <span className={`instance-task-outcome ${tone(taskResult(task))}`}> · {taskResultLabel(task)}</span>}
           </button>
-          {finished && onRelease && (
-            <button type="button" className="link instance-task-release"
-              aria-label="开放业务访问" title="开放业务访问" onClick={onRelease}>开放访问</button>
-          )}
         </span>
       )}
     </small>
@@ -176,6 +165,9 @@ export default function App() {
     [toast, setToast] = useState(""),
     [refreshing, setRefreshing] = useState(false),
     [accountOpen, setAccountOpen] = useState(false);
+  const [resourceVersion, setResourceVersion] = useState(0);
+  const storage = usePackageStorage(session?.authenticated && page === "packages", state, resourceVersion);
+  const usage = useMemo(() => new Map((storage.data?.items || []).map(item => [item.id, item])), [storage.data]);
   const notify = (message) => {
     setToast(message);
     setTimeout(() => setToast(""), 4500);
@@ -215,7 +207,7 @@ export default function App() {
     window.addEventListener("session-expired", expire);
     return () => window.removeEventListener("session-expired", expire);
   }, []);
-  const activeWork = state.tasks.some(taskInProgress) ||
+  const activeWork = Boolean(flow?.protectionTaskId) || state.tasks.some(taskInProgress) ||
     state.downloads.some(isDownloadActive);
   useEffect(() => {
     if (!session?.authenticated) return;
@@ -287,6 +279,13 @@ export default function App() {
     setQuery("");
     setFilter("全部");
   };
+  const refreshPage = async () => {
+    setRefreshing(true);
+    setResourceVersion(value => value + 1);
+    try { await refresh(); setError(""); }
+    catch (failure) { setError(failure); }
+    finally { setRefreshing(false); }
+  };
   const invoke = async (action) => {
     try {
       setError("");
@@ -307,6 +306,11 @@ export default function App() {
     protectionTaskId,
     options = {},
   ) => {
+    if (!instance && ["backup", "check", "upgrade", "migrate", "plugin"].includes(kind)
+        && !deployedInstances.some((item) => kind !== "migrate" || /^v?2\./.test(item.version))) {
+      setDialog({ type: "missing-source", kind });
+      return;
+    }
     setDialog(null);
     setFlow({
       kind,
@@ -319,6 +323,7 @@ export default function App() {
       key: Date.now(),
     });
   };
+  const installPlugin = (item) => start("plugin", undefined, undefined, undefined, item.id);
   const complete = (task, message, { returnInstanceId, askToViewTask } = {}) => {
     setFlow(null);
     const showInInstance = returnInstanceId && (!task || taskForInstance(task, returnInstanceId));
@@ -331,7 +336,7 @@ export default function App() {
       if (askToViewTask) {
         setDialog({ type: "task-submitted", task });
       } else if (!showInInstance) {
-        if (["install", "uninstall", "release", "migrate"].includes(task.kind)) go("tasks");
+    if (["install", "uninstall", "migrate"].includes(task.kind)) go("tasks");
         setDialog({ type: "task", id: task.id, task });
       }
     }
@@ -383,6 +388,26 @@ export default function App() {
   const download = (id) => {
     setDialog({ type: "export-backup", id });
   };
+  const recheckBackup = async () => {
+    if (dialog.verifying) return;
+    const pending = { ...dialog, verifying: true, verified: false, verifyError: null };
+    setDialog(pending);
+    let verifyError;
+    try {
+      await post(`/backups/${pending.id}/verify`);
+    } catch (failure) {
+      verifyError = failure;
+    }
+    // A failed check can also change the stored status and disable restoration.
+    try {
+      await refresh();
+    } catch (failure) {
+      verifyError ??= failure;
+    }
+    setDialog(current => current === pending
+      ? { ...pending, verifying: false, verified: !verifyError, verifyError }
+      : current);
+  };
   const matches = (item) =>
     [
       item.name,
@@ -390,18 +415,21 @@ export default function App() {
       item.id,
       item.host,
       item.instanceName,
+      item.instanceSnapshot?.name,
+      item.targetName,
       item.fileName,
       item.version,
     ]
       .filter(Boolean)
       .join(" ")
       .toLowerCase()
-      .includes(query.toLowerCase()) &&
+      .includes(query.trim().toLowerCase()) &&
     (filter === "全部" ||
-      [item.status, item.health, item.scope].includes(filter) ||
+      (page === "health" && filter === "未检查" && !item.health) ||
+      [page === "tasks" ? taskResult(item) : statusLabel(item.status), item.health, item.scope].includes(filter) ||
       (filter === "执行中" && taskInProgress(item)));
-  const toolbar = (label, options = ["全部"]) => (
-    <div className="toolbar inner">
+  const toolbar = (label, options = ["全部"], optionLabel = (option) => option, actions = null) => (
+    <div className={actions ? "toolbar inner pd-toolbar" : "toolbar inner"}>
       <div className="search">
         <Icon name="search" />
         <input
@@ -417,10 +445,11 @@ export default function App() {
         onChange={(event) => setFilter(event.target.value)}
       >
         {options.map((option) => (
-          <option key={option}>{option}</option>
+          <option key={option} value={option}>{optionLabel(option)}</option>
         ))}
       </Select>
       <span className="toolbar-spacer" />
+      {actions}
     </div>
   );
   const deploymentByTarget = new Map(state.tasks
@@ -479,8 +508,7 @@ export default function App() {
                     lastResult={lastResultByInstance.get(instance.id)}
                     onTask={(task) => taskInProgress(task) ? showInstance(instance.id, task.id)
                       : setDialog({ type: "task", id: task.id, task })}
-                    onRelease={page === "instances" && instance.canOpenAccess
-                      ? () => setDialog({ type: "release", item: instance, askToViewTask: true }) : undefined} />
+                  />
                 </td>
                 <InstanceProtection instance={instance} backups={state.backups} />
                 <td>
@@ -575,13 +603,13 @@ export default function App() {
                     <small>
                       {task.targetName && task.targetName !== task.instanceName
                         ? `目标：${task.targetName}`
-                        : operationName(task.kind)}
+                        : task.operationLabel || operationName(task.kind)}
                     </small>
                   </td>
                   <td>
-                    <Badge tone={tone(task.status)}>
+                    <Badge tone={tone(taskResult(task))}>
                       {taskInProgress(task) && <span className="task-spinner" aria-hidden="true" />}
-                      {task.status}
+                      {taskResultLabel(task)}
                     </Badge>
                   </td>
                   <td>{date(task.createdAt || task.startedAt)}</td>
@@ -633,8 +661,9 @@ export default function App() {
   const current = menus.find((item) => item[0] === page) || menus[0];
   const currentInstances = state.instances.filter((item) => !item.archivedByMigrationTo);
   const deployedInstances = currentInstances.filter((item) => !uninstalled(item));
-  const runningCount = deployedInstances.filter((item) => ["运行中", "隔离运行"].includes(item.status)).length;
-  const isolatedCount = deployedInstances.filter((item) => item.status === "隔离运行").length;
+  const runningCount = deployedInstances.filter((item) => item.status === "运行中").length;
+  const protectedCount = page === "overview"
+    ? deployedInstances.filter(item => backupProtection(item, state.backups).protected).length : 0;
   const serverCount = state.serverCount ?? currentInstances.length;
   const instances = page === "instances"
     ? state.instances.filter((item) => filter === "已迁移"
@@ -658,6 +687,9 @@ export default function App() {
     dialog?.type === "backup"
       ? state.backups.find((item) => item.id === dialog.id)
       : null;
+  const selectedOptions = selectedBackup && restoreOptions(selectedBackup, state.instances, state.packages);
+  const selectedDownload = dialog?.type === "download-detail"
+    ? state.downloads.find((item) => item.id === dialog.id) : null;
   const selectedMedia =
     dialog?.type === "media"
       ? [...state.packages, ...state.plugins].find(
@@ -665,6 +697,7 @@ export default function App() {
         )
       : null;
   return (
+    <OpenTaskList.Provider value={() => { setFlow(null); setDialog(null); go("tasks"); refresh(); }}>
     <OpenPlatformLogs.Provider value={setLogReference}>
       <header className="topbar">
         <div className="brand">
@@ -774,11 +807,7 @@ export default function App() {
               className="icon-button"
               aria-label="刷新记录"
               disabled={refreshing}
-              onClick={async () => {
-                setRefreshing(true);
-                await invoke(refresh);
-                setRefreshing(false);
-              }}
+              onClick={refreshPage}
             >
               <Icon name="refresh" />
             </button>
@@ -793,7 +822,7 @@ export default function App() {
                   <Button
                     icon="refresh"
                     disabled={refreshing}
-                    onClick={() => invoke(refresh)}
+                    onClick={refreshPage}
                   >
                     刷新概览
                   </Button>
@@ -804,7 +833,7 @@ export default function App() {
                   [
                     "纳管服务器",
                     serverCount,
-                    `当前 ${deployedInstances.length} 个实例 · ${runningCount} 个运行中${isolatedCount ? `（含隔离 ${isolatedCount}）` : ""}`,
+                      `当前 ${deployedInstances.length} 个实例 · ${runningCount} 个运行中`,
                   ],
                   [
                     "需要关注",
@@ -814,17 +843,17 @@ export default function App() {
                   ],
                   [
                     "整体备份覆盖",
-                    deployedInstances.filter(
-                      (item) => backupProtection(item, state.backups).protected,
-                    ).length,
-                    "当前版本 · 已校验的一致整体备份",
+                    protectedCount,
+                    deployedInstances.length > protectedCount
+                      ? `${deployedInstances.length - protectedCount} 个实例缺少有效整体备份`
+                      : deployedInstances.length ? "当前版本均有已校验备份" : "暂无已部署实例",
                   ],
                   [
                     "进行中的任务",
                     state.tasks.filter((item) =>
                       ["执行中", "待验收", "排队中"].includes(item.status),
                     ).length,
-                    "执行中及等待验收",
+                    "执行中、排队及待处理",
                   ],
                 ].map(([label, value, detail]) => (
                   <div className="metric" key={label}>
@@ -836,22 +865,9 @@ export default function App() {
                   </div>
                 ))}
               </div>
-              <div className="global-attention">
-                <Icon name="info" />
-                <span>
-                  {deployedInstances.length
-                    ? deployedInstances.some(
-                        (item) =>
-                          !backupProtection(item, state.backups).protected,
-                      )
-                      ? `${deployedInstances.filter((item) => !backupProtection(item, state.backups).protected).length} 个实例缺少当前版本的一致整体备份，分项或在线备份不计入完整保护。`
-                      : "所有实例均有当前版本的已校验一致整体备份，请定期核对恢复点并进行恢复演练。"
-                    : "暂无已部署的 DataEase 实例。"}
-                </span>
-                <button className="link" onClick={() => go("instances")}>
-                  实例管理
-                </button>
-              </div>
+              <CenterBar version={resourceVersion}
+                onStorage={() => { setMediaTab("package"); go("packages"); }}
+                onLogs={errors => setLogReference(errors ? { level: "ERROR" } : "")} />
               <div className="overview-panels">
                 <section className="panel">
                   <div className="panel-heading">
@@ -915,7 +931,7 @@ export default function App() {
                 items={[
                   { label: "纳管服务器", value: serverCount },
                   {
-                    label: isolatedCount ? `运行中（含隔离 ${isolatedCount}）` : "运行中",
+                  label: "运行中",
                     value: runningCount,
                     tone: "green",
                   },
@@ -924,7 +940,7 @@ export default function App() {
                     value: currentInstances.filter((item) => uninstalled(item) && !item.requiresLocalAdoption).length,
                   },
                   {
-                    label: "待验收",
+                    label: "待处理",
                     value: currentInstances.filter(
                       (item) => item.status === "待验收",
                     ).length,
@@ -940,8 +956,7 @@ export default function App() {
                   "已停止",
                   "未安装",
                   ...(currentInstances.some((item) => item.requiresLocalAdoption) ? ["待接入"] : []),
-                  "待验收",
-                  "隔离运行",
+                  "待处理",
                   "未知",
                   "已迁移",
                 ])}
@@ -1018,22 +1033,26 @@ export default function App() {
                       "数据备份",
                       "资源备份",
                       "已校验",
-                      "校验失败",
-                    ])}
+                      ...["待复核", "版本不一致", "不可访问", "已损坏", "校验失败"].filter(
+                        status => filter === status || state.backups.some(backup => backup.status === status)
+                      ),
+                    ], backupStatusLabel)}
                     <TableRegion label="备份记录">
-                      <table>
+                      <table className="backup-records">
                         <thead>
                           <tr>
                             <th>备份名称</th>
                             <th>来源实例</th>
                             <th>范围 / 版本</th>
-                            <th>校验与副本</th>
+                            <th>校验 / 存放位置</th>
                             <th>备份时间</th>
                             <th>操作</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {backups.map((backup) => (
+                          {backups.map((backup) => {
+                            const options = restoreOptions(backup, state.instances, state.packages);
+                            return (
                             <tr key={backup.id}>
                               <td>
                                 {backup.name}
@@ -1041,16 +1060,19 @@ export default function App() {
                               </td>
                               <td>
                                 {backup.instanceName}
-                                <small>{backup.dbType}{backup.beforeMigration ? " · 迁移前"
+                                <small>{backup.dbType}{backup.restoreResourceCopy ? " · 恢复前副本"
+                                  : backup.restoredProtection ? " · 已用于回退"
+                                  : backup.beforeRestore ? " · 还原前"
+                                  : backup.beforeMigration ? " · 迁移前"
                                   : backup.currentInstanceDeployment === false && !backup.importedAt ? " · 历史部署" : ""}</small>
                               </td>
                               <td>
                                 {backup.scope}
-                                <small>{backup.version}{backup.restoreMode === "manual" ? " · 可导出归档" : backup.restoreMode === "original-enterprise" ? canRebuildFromBackup(backup) ? " · 可异机重建" : " · 仅限原部署还原" : ""}</small>
+                                <small>{backup.version} · {options.label}</small>
                               </td>
                               <td>
                                 <Badge tone={tone(backup.status)}>
-                                  {backup.status}
+                                  {backupStatusLabel(backup.status)}
                                 </Badge>
                                 <small>
                                   {backup.offsite === true
@@ -1062,6 +1084,10 @@ export default function App() {
                               </td>
                               <td>
                                 {date(backup.recoveryPoint || backup.createdAt)}
+                                {(backup.lastRestoredAt || backup.lastDrillAt) && (
+                                  <small>{[backup.lastRestoredAt && (backup.lastRestoreKind === "rollback" ? "已用于回退" : "已还原"),
+                                    backup.lastDrillAt && "演练通过"].filter(Boolean).join(" · ")}</small>
+                                )}
                               </td>
                               <td>
                                 <div className="table-actions">
@@ -1076,7 +1102,7 @@ export default function App() {
                                   >
                                     详情
                                   </button>
-                                  {canRestoreBackup(backup, state.instances) && <button
+                                  {options.available && <button
                                     className="link"
                                     onClick={() =>
                                       start("restore", null, backup)
@@ -1087,7 +1113,8 @@ export default function App() {
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                       {!backups.length && <Empty text="暂无备份记录" />}
@@ -1099,7 +1126,7 @@ export default function App() {
                     {toolbar("搜索还原任务", [
                       "全部",
                       "执行中",
-                      "待验收",
+                      "待处理",
                       "成功",
                       "失败",
                     ])}
@@ -1146,7 +1173,9 @@ export default function App() {
                                       (plan.instanceId || plan.sourceId),
                                   )?.name}
                               </td>
-                              <td>{plan.scope || plan.kind}</td>
+                              <td>{plan.scope === "整体备份" && plan.consistent === "online" &&
+                                state.instances.find((item) => item.id === (plan.instanceId || plan.sourceId))?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
+                                ? "在线归档（仅供导出）" : plan.scope || plan.kind}</td>
                               <td>{planFrequency(plan)} {plan.time}</td>
                               <td>
                                 <Badge tone={plan.enabled ? "green" : "gray"}>
@@ -1259,7 +1288,7 @@ export default function App() {
               <section className="panel">
                 <ListHeading
                   title="实例检查记录"
-                  count={deployedInstances.length}
+                  count={instances.length}
                 />
                 {toolbar("搜索检查实例", [
                   "全部",
@@ -1288,7 +1317,7 @@ export default function App() {
                           </td>
                           <td>
                             <Badge tone={tone(instance.status)}>
-                              {instance.status}
+                              {statusLabel(instance.status)}
                             </Badge>
                           </td>
                           <td>
@@ -1340,26 +1369,7 @@ export default function App() {
                   </>
                 }
               />
-              <ModuleSummary
-                items={[
-                  { label: "离线包", value: state.packages.length },
-                  {
-                    label: "已校验离线包",
-                    value: state.packages.filter(
-                      (item) => item.status === "已校验",
-                    ).length,
-                    tone: "green",
-                  },
-                  { label: "插件包", value: state.plugins.length },
-                  {
-                    label: "待处理介质",
-                    value: [...state.packages, ...state.plugins].filter(
-                      (item) => item.status !== "已校验",
-                    ).length,
-                    tone: "amber",
-                  },
-                ]}
-              />
+              <PackageSummary sample={storage} state={state} />
               <section className="panel">
                 <div className="tabs">
                   {[
@@ -1381,7 +1391,8 @@ export default function App() {
                   ))}
                 </div>
                 {mediaTab === "downloads" ? <>
-                  {toolbar("搜索文件名或来源", downloadFilters)}
+                  {toolbar("搜索文件名或来源", downloadFilters, undefined,
+                    <Button icon="settings" title="下载设置" aria-label="下载设置" onClick={() => setDialog({ type: "download-settings" })}><span>下载设置</span></Button>)}
                   <DownloadRows items={state.downloads} query={query} filter={filter} onOpen={(item) => setDialog({ type: "download-detail", id: item.id })} />
                 </> : <>
                 {toolbar("搜索包名称、版本或编号", [
@@ -1390,13 +1401,14 @@ export default function App() {
                   "待校验",
                   "待补充清单",
                   "校验失败",
-                ])}
+                ], undefined, <Button icon="trash" title="清理空间" aria-label="清理空间"
+                  onClick={() => setDialog({ type: "cleanup" })}><span>清理空间</span></Button>)}
                 <TableRegion label={mediaTab === "plugin" ? "插件包" : "安装和升级包"}>
                   <table className="package-library-table">
                     <thead>
                       <tr>
                         <th>软件包</th>
-                        <th>版本 / 架构</th>
+                        <th>{mediaTab === "plugin" ? "包内版本" : "版本 / 架构"}</th>
                         <th>适用范围</th>
                         <th>状态</th>
                         <th>上传时间</th>
@@ -1417,10 +1429,12 @@ export default function App() {
                           </td>
                           <td>
                             {item.version || "待解析"}
-                            <small>{item.arch || item.major || "—"}</small>
+                            {mediaTab === "plugin"
+                              ? item.marketVersion && <small>市场标注 {item.marketVersion}</small>
+                              : <small>{item.arch || "—"}</small>}
                           </td>
                           <td>
-                            {(item.purposes || [])
+                            {mediaTab === "plugin" ? (item.major || "—") : (item.purposes || [])
                               .map(
                                 (value) =>
                                   ({
@@ -1430,53 +1444,35 @@ export default function App() {
                                   })[value] || value,
                               )
                               .join(" / ")}
-                            <small>{(item.dbTypes || []).join("、")}</small>
+                            <small>{mediaTab === "plugin"
+                              ? item.requireVersion && `最低 DataEase ${item.requireVersion}`
+                              : (item.dbTypes || []).join("、")}</small>
                           </td>
                           <td>
-                            <Badge tone={tone(item.status)}>
+                            <Badge tone={item.status === "待补充清单" ? "amber" : tone(item.status)}>
                               {item.status}
                             </Badge>
                           </td>
                           <td>{date(item.uploadedAt)}</td>
                           <td>
                             <div className="table-actions">
+                              {mediaTab === "plugin" && canInstallPlugin(item) && (
+                                <button className="link" onClick={() => installPlugin(item)}>安装到实例</button>
+                              )}
                               <button
                                 className="link"
                                 onClick={() =>
                                   setDialog({ type: "media", id: item.id })
                                 }
                               >
-                                详情
+                                {mediaTab !== "plugin" || canInstallPlugin(item) ? "详情"
+                                  : item.status === "待校验" ? "去校验" : "查看安装条件"}
                               </button>
-                              {mediaTab === "plugin" && (
-                                <button
-                                  className="link"
-                                  disabled={item.installSupported === false}
-                                  title={
-                                    item.installSupported === false
-                                      ? "缺少受支持的原生插件描述或兼容声明"
-                                      : undefined
-                                  }
-                                  onClick={() =>
-                                    start(
-                                      "plugin",
-                                      undefined,
-                                      undefined,
-                                      undefined,
-                                      item.id,
-                                    )
-                                  }
-                                >
-                                  安装
-                                </button>
-                              )}
                               <button
                                 className="link"
-                                onClick={() =>
-                                  setDialog({ type: "delete-media", item })
-                                }
+                                onClick={() => setDialog({ type: "delete-media", item, reason: usage.get(item.id)?.reason })}
                               >
-                                移除
+                                {usage.get(item.id)?.reason ? "查看占用" : "移除"}
                               </button>
                             </div>
                           </td>
@@ -1487,7 +1483,7 @@ export default function App() {
                   {!media.length && <Empty text="暂无软件包" />}
                 </TableRegion>
                 <ListFooter count={media.length}>
-                  上传一次，按版本与环境复用
+                  {storage.data?.incomplete ? "部分文件无法读取，容量仅统计可读文件" : "占用空间包含原包和解压文件"}
                 </ListFooter>
                 </>}
               </section>
@@ -1505,7 +1501,7 @@ export default function App() {
                     tone: "green",
                   },
                   {
-                    label: "待验收",
+                    label: "待处理",
                     value: state.tasks.filter(
                       (item) => item.status === "待验收",
                     ).length,
@@ -1520,12 +1516,13 @@ export default function App() {
                 ]}
               />
               <section className="panel">
-                <ListHeading title="任务记录" count={state.tasks.length} />
+                <ListHeading title="任务记录" count={tasks.length} />
                 {toolbar("搜索任务、编号或实例", [
                   "全部",
                   "执行中",
-                  "待验收",
+                  "待处理",
                   "成功",
+                  "关注",
                   "失败",
                   "已中断",
                   "状态待确认",
@@ -1557,7 +1554,10 @@ export default function App() {
           }}
           onComplete={(task, message) => complete(task, message, flow)}
           onRefresh={refresh}
-          onOpenTask={(id) => setDialog({ type: "task", id })}
+          onOpenTask={(id) => {
+            if (flow.protectionTaskId) setFlow(null);
+            setDialog({ type: "task", id });
+          }}
           onManageEnvironment={(instance) =>
             setDialog({ type: "environment", item: instance })
           }
@@ -1565,6 +1565,20 @@ export default function App() {
             setDialog({ type: "connection", id: instance.id })
           }
         />
+      )}
+      {dialog?.type === "missing-source" && (
+        <Modal title={operationName(dialog.kind)} wide={false} onClose={() => setDialog(null)}
+          actions={<>
+            <Button onClick={() => setDialog(null)}>关闭</Button>
+            <Button primary onClick={() => { setDialog(null); go("instances"); }}>前往实例管理</Button>
+          </>}>
+          <Notice>
+            {dialog.kind === "migrate" ? (state.instances.some(item => item.archivedByMigrationTo)
+              ? "已迁移的 V2 不能重复选择。可在实例管理中筛选「已迁移」查看原实例。"
+              : "暂无可迁移的 V2。请先接入使用 MySQL 的 V2 实例（v2.10.26 及以上）。")
+              : "暂无可选的 DataEase 实例。请先接入已有实例，或在空服务器上安装 DataEase。"}
+          </Notice>
+        </Modal>
       )}
       {dialog?.type === "password" && (
         <PasswordDialog
@@ -1596,8 +1610,14 @@ export default function App() {
           onSaved={connectionSaved}
         />
       )}
-      {dialog?.type === "online-package" && <OnlinePackageDialog defaultKind={dialog.kind} onClose={() => setDialog(null)} onCreated={async (task) => { await refresh(); setMediaTab("downloads"); setQuery(""); setFilter("全部"); setDialog({ type: "download-detail", id: task.id }); }} />}
-      {dialog?.type === "download-detail" && state.downloads.find((item) => item.id === dialog.id) && <DownloadDetailDialog item={state.downloads.find((item) => item.id === dialog.id)} onClose={() => setDialog(null)} onRefresh={refresh} onMedia={(id) => { if ([...state.packages, ...state.plugins].some((item) => item.id === id)) setDialog({ type: "media", id }); else notify("该软件包已从库中移除，可重新获取。"); }} />}
+      {dialog?.type === "online-package" && <OnlinePackageDialog defaultKind={dialog.kind} onClose={() => setDialog(null)}
+        onUpload={(kind) => setDialog({ type: "upload", kind })}
+        onCreated={async (task) => { await refresh(); setMediaTab("downloads"); setQuery(""); setFilter("全部"); setDialog({ type: "download-detail", id: task.id }); }} />}
+      {dialog?.type === "download-settings" && <DownloadSettingsDialog onClose={() => setDialog(null)}
+        onSaved={() => { setDialog(null); notify("下载设置已生效"); }} />}
+      {selectedDownload && <DownloadDetailDialog item={selectedDownload} items={state.downloads}
+        media={[...state.packages, ...state.plugins].find((item) => item.id === selectedDownload.mediaId)}
+        onClose={() => setDialog(null)} onRefresh={refresh} onMedia={(id) => setDialog({ type: "media", id })} />}
       {dialog?.type === "upload" && (
         <UploadDialog
           kind={dialog.kind}
@@ -1623,6 +1643,9 @@ export default function App() {
           task={selectedTask}
           initialStage={dialog.stageIndex}
           state={state}
+          activeTargetTask={taskByInstance.get(selectedTask.targetId)}
+          onInspect={(type, id) => setDialog({ type, id, fromTask: dialog })}
+          onOpenTask={(id) => setDialog({ type: "task", id, originInstanceId: dialog.originInstanceId })}
           onClose={() => dialog.originInstanceId
             ? showInstance(dialog.originInstanceId, selectedTask.id) : setDialog(null)}
           onRefresh={refresh}
@@ -1670,6 +1693,7 @@ export default function App() {
         const item = selectedInstance;
         const { id } = item;
         const vacant = uninstalled(item);
+        const serviceAction = item.status === "已停止" ? "start" : item.status === "运行中" ? "stop" : null;
         const migratedSource = state.instances.find((source) => source.archivedByMigrationTo === id);
         const locked = active(item);
         const executing = instanceTask && taskInProgress(instanceTask);
@@ -1677,7 +1701,6 @@ export default function App() {
         const close = () => setDialog(null);
         const edit = (type, extra = {}) => setDialog({ type, id, item, ...options, ...extra });
         const engine = { shared: "与元数据库共库", external: "独立数据引擎" };
-        const access = { isolated: "隔离访问", open: item.port ? `业务入口 · 端口 ${item.port}` : "业务入口" };
         const rows = vacant ? [
           ["环境标识", instanceEnvironment(item)],
           ["服务器", item.connection === "local" ? "运维中心所在服务器" : item.host],
@@ -1691,7 +1714,7 @@ export default function App() {
           ].filter(Boolean).join(" / ")].filter(Boolean).join(" · ")],
           ["数据引擎", engine[item.environmentConfig?.engineMode] || "待核对"],
           ["资源与配置", item.path ? `${item.path}/data` : null],
-          ["访问策略", access[item.accessMode] || (item.status === "运行中" ? "运行中，业务入口尚未核实" : "待核对")],
+          ["业务端口", item.port || "未识别"],
           ["保护边界", "不包含外部业务数据库的原始数据"],
         ];
         return (
@@ -1702,7 +1725,7 @@ export default function App() {
                 onClick={() => edit("delete-instance")}>{removeLabel(item)}</Button>
             }><Button onClick={close}>关闭</Button></OperationFooter>}>
             <div className="instance-connection-actions">
-              <Badge tone={tone(item.status)}>{item.requiresLocalAdoption ? "待接入" : item.status}</Badge>
+              <Badge tone={tone(item.status)}>{item.requiresLocalAdoption ? "待接入" : statusLabel(item.status)}</Badge>
               <div className="instance-detail-shortcuts">
                 {!(item.localBuiltin && vacant) && <Button small primary={item.needsHostConnection} disabled={locked} onClick={() => edit("connection")}>
                   {item.needsHostConnection ? "连接宿主机" : "连接设置"}
@@ -1711,12 +1734,15 @@ export default function App() {
                 {item.canResetDataEaseAdmin && <Button small onClick={() => edit("reset-admin")}>重置管理员密码</Button>}
               </div>
             </div>
+            {item.needsComposeRestart && !locked && (
+              <Notice tone="amber">旧版部署尚未应用原端口配置。请先限制网络访问，再{!serviceAction ? "重新检测实例状态" : serviceAction === "start" ? "启动实例" : "停止并启动实例"}。</Notice>
+            )}
             {item.archivedByMigrationTo && (
-              <Notice>同机迁移已验收，原 V2 已停止，原数据保留。</Notice>
+              <Notice>同机迁移已完成，原 V2 已停止，原数据保留。</Notice>
             )}
             {migratedSource && (
               <Notice>
-                同机迁移已验收，原 V2 已停止，原数据保留。
+                同机迁移已完成，原 V2 已停止，原数据保留。
                 <button className="link" onClick={() => showInstance(migratedSource.id)}>查看原 V2</button>
               </Notice>
             )}
@@ -1726,6 +1752,7 @@ export default function App() {
                 <Button small disabled={locked} onClick={() => edit("environment")}>{vacant ? "编辑服务器信息" : "维护环境组成"}</Button>
               </div>
               <Facts className="instance-detail-facts" rows={rows} />
+              {!vacant && <OperationLimits instance={item} />}
             </section>
             {item.needsHostConnection ? (
               <Notice>本机已登记。安装或从备份还原前，请先通过 SSH 连接宿主机。</Notice>
@@ -1744,17 +1771,20 @@ export default function App() {
                     <Button small icon="database" disabled={locked}
                       onClick={() => start("backup", item, undefined, undefined, undefined, undefined, options)}>创建备份</Button>
                     <Button small icon="shield" disabled={locked}
-                      onClick={() => start("check", item, undefined, undefined, undefined, undefined, options)}>健康检查</Button>
+                      onClick={() => start("check", item, undefined, undefined, undefined, undefined, options)}>
+                      {serviceAction ? "健康检查" : "重新检测"}
+                    </Button>
                     {item.canManageAutomation && (
                       <Button small icon="clock" disabled={locked} onClick={() => edit("automation")}>管理自动任务</Button>
-                    )}
-                    {item.canOpenAccess && (
-                      <Button small icon="unlock" disabled={locked} onClick={() => edit("release")}>开放业务访问</Button>
                     )}
                   </div>
                   <div className="instance-action-row instance-maintenance-actions" role="group" aria-label="版本与服务">
                     <Button small icon="upgrade" disabled={locked}
                       onClick={() => start("upgrade", item, undefined, undefined, undefined, undefined, options)}>离线升级</Button>
+                    {!item.archivedByMigrationTo && (
+                      <Button small icon="add" disabled={locked}
+                        onClick={() => start("plugin", item, undefined, undefined, undefined, undefined, options)}>安装插件</Button>
+                    )}
                     {item.archivedByMigrationTo ? (
                       state.instances.some((instance) => instance.id === item.archivedByMigrationTo) &&
                       <Button small icon="arrow" onClick={() => showInstance(item.archivedByMigrationTo)}>查看迁入的 V3</Button>
@@ -1762,10 +1792,11 @@ export default function App() {
                       <Button small icon="migrate" disabled={locked}
                         onClick={() => start("migrate", item, undefined, undefined, undefined, undefined, options)}>迁移到 V3</Button>
                     )}
-                    <Button small icon="power" disabled={locked}
-                      onClick={() => edit("service", { action: item.status === "已停止" ? "start" : "stop" })}>
-                      {item.status === "已停止" ? "启动实例" : "停止实例"}
-                    </Button>
+                    {serviceAction && (
+                      <Button small icon="power" disabled={locked} onClick={() => edit("service", { action: serviceAction })}>
+                        {serviceAction === "start" ? "启动实例" : "停止实例"}
+                      </Button>
+                    )}
                     {[VENDOR_ENTERPRISE_ADAPTER, "dataease-compose-v1"].includes(item.deploymentAdapter) && !item.nativeInstallation && (
                       <Button className="button small instance-uninstall-action" icon="trash"
                         disabled={state.tasks.some((task) => task.kind === "uninstall"
@@ -1815,36 +1846,36 @@ export default function App() {
       {selectedBackup && (
         <Modal
           title={selectedBackup.name}
-          onClose={() => setDialog(null)}
-          actions={
-            <>
-              <Button disabled={selectedBackup.status !== "已校验"} onClick={() => download(selectedBackup.id)}>
+          onClose={() => setDialog(dialog.fromTask || null)}
+          busy={dialog.verifying}
+          footer={
+            <OperationFooter
+              busyLabel={dialog.verifying && "正在校验备份"}
+              information={dialog.verified && selectedBackup.status === "已校验" && <span role="status">备份校验通过</span>}
+            >
+              <Button disabled={dialog.verifying || selectedBackup.status !== "已校验"} onClick={() => download(selectedBackup.id)}>
                 导出备份
               </Button>
-              <Button
-                onClick={() =>
-                  invoke(async () => {
-                    try {
-                      await post(`/backups/${selectedBackup.id}/verify`);
-                    } catch (failure) {
-                      await refresh();
-                      throw failure;
-                    }
-                    notify("备份校验已完成");
-                  })
-                }
-              >
+              <Button disabled={dialog.verifying} onClick={recheckBackup}>
                 重新校验
               </Button>
-              {canRestoreBackup(selectedBackup, state.instances) && <Button
+              {selectedOptions.available && <Button
                 primary
+                disabled={dialog.verifying}
                 onClick={() => start("restore", null, selectedBackup)}
               >
                 还原备份
               </Button>}
-            </>
+            </OperationFooter>
           }
         >
+          <ErrorNotice error={dialog.verifyError} />
+          {!dialog.verifyError && selectedBackup.status === "版本不一致" && (
+            <Notice tone="red">{selectedBackup.releaseIssue || "备份中的应用版本与数据库升级记录不符。请改用升级前校验通过的整体备份。"}</Notice>
+          )}
+          {!dialog.verifyError && selectedBackup.status === "待复核" && (
+            <Notice>这是还原前保存的历史副本。请点击「重新校验」，核对应用版本与数据库升级记录。</Notice>
+          )}
           <Facts
             rows={[
               ["来源实例", selectedBackup.instanceName],
@@ -1853,7 +1884,12 @@ export default function App() {
                 "版本 / 数据库",
                 `${selectedBackup.version} / ${selectedBackup.dbType}`,
               ],
-              ["校验状态", selectedBackup.status],
+              ["校验结果", selectedBackup.status === "版本不一致"
+                ? "文件完整，备份内版本冲突" : selectedBackup.status],
+              ...(selectedOptions.existing ? [
+                [selectedBackup.restoreMode === "original-enterprise" ? "原部署还原" : "已有实例还原", selectedOptions.existing],
+                ["空机重建", selectedOptions.rebuild],
+              ] : []),
               [
                 selectedBackup.restoreMode === "manual" ? "归档时间" : "恢复点",
                 date(selectedBackup.recoveryPoint || selectedBackup.createdAt),
@@ -1868,17 +1904,27 @@ export default function App() {
                     ? "运维中心与来源实例在同一主机"
                     : "主机身份信息不足，请核对备份库与来源实例的位置",
               ],
-              ["恢复演练", selectedBackup.lastDrillAt ? `已通过 · ${date(selectedBackup.lastDrillAt)}` : "未演练"],
+              ["实际还原", selectedBackup.lastRestoredAt
+                ? `${selectedBackup.lastRestoreKind === "rollback" ? "自动回退" : "已还原"} · ${date(selectedBackup.lastRestoredAt)}`
+                : "无成功记录"],
+              ["恢复演练", selectedBackup.lastDrillAt ? `已通过 · ${date(selectedBackup.lastDrillAt)}` : "无通过记录"],
             ]}
           />
           {selectedBackup.restoreMode === "manual" && (
-            <Notice>此备份可校验和导出。要恢复原厂企业版部署，请暂停应用写入后创建新的整体备份。</Notice>
+            <Notice>此备份不支持自动还原，校验通过后可导出。
+              {selectedBackup.scope === "整体备份" && selectedBackup.consistent === "online"
+                ? "如需可还原的恢复点，请在原厂企业版实例上创建整体备份，选择「停止应用后备份」。"
+                : "请先核对原部署及网关配置，确认支持自动还原后再创建整体备份。"}
+            </Notice>
           )}
-          {selectedBackup.restoreMode === "original-enterprise" && !canRestoreBackup(selectedBackup, state.instances) && (
-            <Notice>仅可还原到创建此备份的原部署。当前列表中没有匹配的恢复目标。</Notice>
+          {selectedOptions.existing && !selectedOptions.available && (
+            <Notice>{selectedBackup.restoreMode === "original-enterprise"
+              ? "请接入创建此备份的原部署，或改用支持异机重建的整体备份。"
+              : "请接入版本、架构和数据库类型匹配的实例，或改用整体备份。"}</Notice>
           )}
           <h3>备份覆盖清单</h3>
           <CheckResults
+            statusLabels={{ passed: "已包含", blocked: "缺失", warning: "未包含" }}
             checks={(selectedBackup.coverage || []).map((item) => ({
               ...item,
               title: item.name || item.title,
@@ -1906,7 +1952,8 @@ export default function App() {
       {selectedMedia && (
         <MediaDetail
           item={selectedMedia}
-          onClose={() => setDialog(null)}
+          onInstall={() => installPlugin(selectedMedia)}
+          onClose={() => setDialog(dialog.fromTask || null)}
           onSaved={saved}
         />
       )}
@@ -2029,37 +2076,17 @@ export default function App() {
             rows={[
               ["实例", dialog.item.name],
               ["服务器", dialog.item.host],
-              ["应用服务", dialog.item.appService || "按 Compose 识别"],
+              ["应用服务", dialog.item.applicationService || "按 Compose 识别"],
             ]}
           />
           <Notice tone="amber">
             {dialog.action === "stop"
-              ? "停止 DataEase 应用，MySQL 保持运行。"
-              : "平台按已保存的访问策略启动；隔离实例继续保持隔离。"}
-          </Notice>
-        </ConfirmDialog>
-      )}
-      {dialog?.type === "release" && (
-        <ConfirmDialog
-          title="开放业务访问"
-          confirmName={dialog.item.name}
-          confirmLabel="确认开放"
-          onClose={() => dialog.askToViewTask ? setDialog(null) : showInstance(dialog.item.id)}
-          action={async (confirmation) => {
-            const task = await post(`/instances/${dialog.item.id}/open-access`, {
-              confirmTargetName: confirmation,
-              instanceRevision: dialog.item.revision,
-            });
-            complete(task, undefined, dialog);
-          }}
-        >
-          <Facts rows={[
-            ["实例", dialog.item.name],
-            ["服务器", dialog.item.host],
-            ["业务端口", dialog.item.port],
-          ]} />
-          <Notice tone="amber">
-            平台会先复核运行条件，通过后按部署配置开放业务入口。切换期间会重建相关容器，自动任务保持暂停。
+              ? `停止 ${applicationServices(dialog.item)}，不改变数据库的运行状态。`
+                : dialog.item.needsComposeRestart
+                  ? "将按原 Compose 配置恢复网络和端口。请先在网络侧限制访问，自动任务保持暂停。"
+                  : dialog.item.migrationDatabaseStopped
+                    ? "先启动原实例的内置 MySQL，再启动应用及配套服务。"
+                    : `按现有容器配置启动 ${applicationServices(dialog.item)}。`}
           </Notice>
         </ConfirmDialog>
       )}
@@ -2067,7 +2094,7 @@ export default function App() {
         <ConfirmDialog
           title="确认现场核查结果"
           confirmName={dialog.item.targetName}
-          confirmCheckLabel="已在服务器现场核对并终止本任务遗留的进程及数据库语句"
+          confirmCheckLabel="已确认本任务没有遗留的进程或 SQL 在执行"
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/reconcile`, {
@@ -2079,13 +2106,18 @@ export default function App() {
           }}
         >
           <Notice tone="amber">
-            请先在服务器核对本次任务，再提交确认。平台核验相关应用均已停止后解除实例锁。
+            「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
+            请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
+            的后台进程和数据库会话，确认应用已停止。
+            {dialog.item.kind === "upgrade" && "保留 MySQL 运行。"}
+            核查通过后解除任务锁，{dialog.item.targetBackupId && dialog.item.dataChanged
+              ? "仍需从任务详情还原保护备份。" : "不会自动续跑。"}
           </Notice>
         </ConfirmDialog>
       )}
       {dialog?.type === "abort" && (
         <ConfirmDialog
-          title={dialog.item.v2ComponentUpgrade ? "回退升级" : "终止验收并停止目标"}
+          title={dialog.item.v2ComponentUpgrade || dialog.item.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
           confirmName={dialog.item.targetName}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
@@ -2097,13 +2129,26 @@ export default function App() {
           }}
         >
           <Notice tone="amber">
-            {dialog.item.v2ComponentUpgrade
-              ? "结束本次验收，恢复旧版 DataEase、内置 MySQL 和升级前的整体备份。回退完成后保持隔离运行。"
-              : `停止目标 ${dialog.item.targetName}，结束本次验收并保留保护备份。随后可使用目标保护备份还原。`}
+            {dialog.item.apisixUpgrade
+              ? "恢复升级前的 DataEase、APISIX 和整体备份，自动任务保持暂停。"
+              : dialog.item.v2ComponentUpgrade
+                ? "恢复旧版 DataEase、内置 MySQL 和升级前的整体备份，自动任务保持暂停。"
+              : `停止目标 ${dialog.item.targetName}，结束任务并保留保护备份。随后可使用目标保护备份还原。`}
           </Notice>
         </ConfirmDialog>
       )}
-      {dialog?.type === "delete-media" && (
+      {dialog?.type === "cleanup" && <CleanupDialog onClose={() => setDialog(null)}
+        onRefresh={() => refresh().catch(setError)}
+        onDone={count => {
+          setDialog(null);
+          notify(`已清理 ${count} 个软件包`);
+          refresh().catch(setError);
+        }} />}
+      {dialog?.type === "delete-media" && dialog.reason && <Modal title="软件包占用情况"
+        wide={false} onClose={() => setDialog(null)}>
+        <Facts rows={[["软件包", dialog.item.fileName], ["保留原因", dialog.reason]]} />
+      </Modal>}
+      {dialog?.type === "delete-media" && !dialog.reason && (
         <ConfirmDialog
           title="移除库中介质"
           onClose={() => setDialog(null)}
@@ -2114,7 +2159,7 @@ export default function App() {
         >
           <Notice tone="amber">
             移除 {dialog.item.name || dialog.item.fileName}
-            。不会卸载已安装实例；活动任务引用的介质不能移除。
+            。将删除原包和解压文件，保留已安装的实例和备份。
           </Notice>
         </ConfirmDialog>
       )}
@@ -2151,9 +2196,16 @@ export default function App() {
           <Notice tone="amber">删除定时计划，保留已有备份与任务记录。</Notice>
         </ConfirmDialog>
       )}
-      {logReference !== null && <PlatformLogDialog key={logReference}
-        reference={logReference} onClose={() => setLogReference(null)} />}
+      {logReference !== null && <PlatformLogDialog key={`platform-logs-${logReference}`}
+        tasks={state.tasks}
+        onOpenTask={!flow && (!dialog || selectedTask) ? id => {
+          setLogReference(null);
+          if (id !== selectedTask?.id) setDialog({ type: "task", id });
+        } : undefined}
+        reference={typeof logReference === "string" ? logReference : ""} initialLevel={logReference?.level}
+        onClose={() => setLogReference(null)} />}
     </OpenPlatformLogs.Provider>
+    </OpenTaskList.Provider>
   );
 }
 function ConfirmDialog({
@@ -2187,6 +2239,7 @@ function ConfirmDialog({
             primary
             disabled={
               busy ||
+              progress?.state === "uncertain" ||
               (!!confirmName && confirmation !== confirmName) ||
               (!!confirmCheckLabel && !checked)
             }
@@ -2215,6 +2268,7 @@ function ConfirmDialog({
         <Field
           label={`输入“${confirmName}”确认目标`}
           value={confirmation}
+          hint={confirmation && !confirmName.startsWith(confirmation) ? "名称不一致，请核对输入。" : ""}
           onChange={(event) => setConfirmation(event.target.value)}
         />
       )}{" "}
@@ -2314,9 +2368,9 @@ function EnvironmentDialog({ instance, onClose, onSaved }) {
           />
         </>
       )}
-      <Notice>
-        外部引擎未纳入一致性保护时，自动整体备份、迁移和环境重建会阻断。
-      </Notice>
+      {value.engineMode === "external" && (
+        <Notice>独立引擎需单独备份。可在这里备份资源，暂不支持整体备份、迁移和环境重建。</Notice>
+      )}
       </>}
       <ErrorNotice error={error} />
     </Modal>
@@ -2333,7 +2387,7 @@ function PlanRun({ plan, tasks, onTask }) {
   return <>
     <span>{typeof plan.lastScheduledFor === "string" ? plan.lastScheduledFor.replace("T", " ") : date(plan.lastRunAt)}</span>
     {plan.lastError ? <details className="check-technical"><summary>查看未提交原因</summary><p>{plan.lastError}</p></details>
-      : task && <small><button className="link" onClick={() => onTask(task.id)}>{task.status} · 查看任务</button></small>}
+      : task && <small><button className="link" onClick={() => onTask(task.id)}>{taskResultLabel(task)} · 查看任务</button></small>}
   </>;
 }
 
@@ -2402,7 +2456,30 @@ function PlanDialog({ plan, onClose, onSaved }) {
     </Modal>
   );
 }
-function MediaDetail({ item, onClose, onSaved }) {
+function parseMediaManifest(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    // Never echo the parser's input excerpt; it may contain configuration values.
+    const location = error.message.match(/line (\d+) column (\d+)/i);
+    const position = error.message.match(/position (\d+)/i);
+    const lines = position && text.slice(0, Number(position[1])).split("\n");
+    const at = location ? `第 ${location[1]} 行第 ${location[2]} 列附近`
+      : lines ? `第 ${lines.length} 行第 ${lines.at(-1).length + 1} 列附近` : "";
+    throw new Error(`清单${at}的 JSON 格式有误，请检查双引号、逗号和括号。`);
+  }
+  if (!value || Array.isArray(value) || typeof value !== "object")
+    throw new Error("清单须为 JSON 对象，请用一对大括号包住清单内容。");
+  return value;
+}
+
+function canInstallPlugin(item) {
+  return item.kind === "plugin" && item.status === "已校验" && item.installSupported !== false;
+}
+
+function MediaDetail({ item, onClose, onSaved, onInstall }) {
+  const canAttachManifest = item.status !== "已校验" && item.status !== "待校验";
   const [manifest, setManifest] = useState(""),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
@@ -2415,6 +2492,7 @@ function MediaDetail({ item, onClose, onSaved }) {
       actions={
         <>
           <Button disabled={busy} onClick={onClose}>关闭</Button>
+          {canInstallPlugin(item) && <Button primary onClick={onInstall}>安装到实例</Button>}
           {item.status === "待校验" && (
             <Button disabled={busy} onClick={async () => {
               setBusy(true);
@@ -2429,16 +2507,16 @@ function MediaDetail({ item, onClose, onSaved }) {
               }
             }}>校验软件包</Button>
           )}
-          {item.status !== "已校验" && (
+          {canAttachManifest && (
             <Button
               primary
-              disabled={busy || !manifest}
+              disabled={busy || !manifest.trim()}
               onClick={async () => {
                 setBusy(true);
                 try {
                   await put(
                     `/packages/${item.id}/manifest`,
-                    JSON.parse(manifest),
+                    parseMediaManifest(manifest),
                   );
                   await onSaved();
                 } catch (error) {
@@ -2458,9 +2536,11 @@ function MediaDetail({ item, onClose, onSaved }) {
         rows={[
           ...(item.name && item.name !== item.fileName ? [["软件包名称", item.name]] : []),
           ["文件名", item.fileName],
-          ["版本", item.version],
-          ["CPU 架构", item.arch],
-          ["适用数据库", (item.dbTypes || []).join("、")],
+          ...(item.marketVersion ? [["市场标注版本", item.marketVersion]] : []),
+          [item.kind === "plugin" ? "包内版本" : "版本", item.version],
+          ...(item.requireVersion ? [["最低 DataEase 版本", item.requireVersion]] : []),
+          ...(item.arch ? [["CPU 架构", item.arch]] : []),
+          ...(item.dbTypes?.length ? [["适用数据库", item.dbTypes.join("、")]] : []),
           ...(item.minimumUpgradeSource ? [["最低升级来源", item.minimumUpgradeSource]] : []),
           ["SHA-256", item.sha256],
           ["状态", item.status],
@@ -2471,13 +2551,14 @@ function MediaDetail({ item, onClose, onSaved }) {
           {item.validationMessage}
         </Notice>
       )}
-      {item.status !== "已校验" && (
-        <Field label="介质能力清单（JSON）">
+      {canAttachManifest && (
+        <Field label={item.kind === "plugin" ? "插件清单（JSON）" : "离线包清单（JSON）"}>
           <textarea
             rows="12"
             value={manifest}
-            onChange={(event) => setManifest(event.target.value)}
-            placeholder="由介质提供方声明版本、架构、用途、离线入口和逐文件 SHA-256。"
+            onChange={(event) => { setManifest(event.target.value); setError(""); }}
+            placeholder={item.kind === "plugin" ? "请粘贴插件提供方出具的清单，包含插件版本和兼容的 DataEase 版本。"
+              : "请粘贴软件包提供方出具的清单，包含版本、架构、执行入口和文件摘要。"}
           />
         </Field>
       )}

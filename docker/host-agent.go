@@ -262,6 +262,19 @@ func networkOf(id, owner string) bool {
 	return objectID.MatchString(id) && inspect("networks/"+id, &n) && n.owner() == owner
 }
 
+func communityExternalDB(dir string) bool {
+	file := dir + "/.env"
+	if !bound(dir, file) {
+		return false
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return false
+	}
+	raw, err := os.ReadFile(file)
+	return err == nil && strings.Contains("\n"+string(raw)+"\n", "\nDE_EXTERNAL_DB=true\n")
+}
+
 // Network creation precedes the first container and cleanup follows the last.
 // Use the installed project marker or the generated community JSON in that gap.
 // Native installs have neither; require a matching container on the engine.
@@ -287,7 +300,8 @@ func managedProject(name string) bool {
 				Services map[string]deployment
 			}
 			if raw, err := os.ReadFile(file); err == nil && json.Unmarshal(raw, &cfg) == nil && cfg.Name == name &&
-				repository(cfg.Services["dataease"].Image) == "dataease" && repository(cfg.Services["mysql"].Image) == "mysql" {
+				repository(cfg.Services["dataease"].Image) == "dataease" &&
+				(repository(cfg.Services["mysql"].Image) == "mysql" || len(cfg.Services) == 1 && communityExternalDB(dir)) {
 				return true
 			}
 		}
@@ -415,7 +429,8 @@ func authorize(r *http.Request, path string) string {
 func allowedCommand(role string, args []string) bool {
 	switch args[0] {
 	case "cat":
-		return role == "mysql" && len(args) == 2 && args[1] == "/var/lib/mysql/auto.cnf"
+		return len(args) == 2 && ((role == "mysql" && args[1] == "/var/lib/mysql/auto.cnf") ||
+			((role == "mysql" || role == "etcd") && args[1] == "/proc/1/comm"))
 	case "java":
 		return role == "dataease" && len(args) == 6 && args[1] == "-cp" && helper.MatchString(args[2]) && filepath.Base(args[2]) == "bridge.jar" &&
 			args[3] == "com.dataease.migration.operations.exec.ContainerHttpBridge" && args[4] == filepath.Dir(args[2])+"/request.sealed"
@@ -430,7 +445,8 @@ func allowedCommand(role string, args []string) bool {
 			return false
 		}
 		switch args[8] {
-		case "http://127.0.0.1:3000/health", "http://sync-task-actuator:9001/", "http://apisix:9180/apisix/admin/routes", "http://apisix:9080/":
+		case "http://127.0.0.1:3000/health", "http://sync-task-actuator:9001/", "http://apisix-etcd:2379/version",
+			"http://apisix:9180/apisix/admin/routes", "http://apisix:9080/":
 			return true
 		}
 	}

@@ -27,18 +27,17 @@ compose() {
         engine=(docker-compose)
     fi
     if [[ "$community" == true ]]; then
-        "${engine[@]}" -p "$project" -f docker-compose.yml "$@"
+        args=(-p "$project" -f docker-compose.yml)
+        if [[ -f .ops-compose-guard.yml ]]; then args+=(-f .ops-compose-guard.yml); fi
+        "${engine[@]}" "${args[@]}" "$@"
         return
     fi
-    args=(-p "$project" -f docker-compose.yml -f docker-compose-mysql.yml
-          -f docker-compose-apisix.yml -f docker-compose-task.yml -f docker-compose-playwright.yml)
+    args=(-p "$project" -f docker-compose.yml)
+    if ! grep -Eq "^DE_EXTERNAL_(MYSQL|DB)='true'$" .env; then args+=(-f docker-compose-mysql.yml); fi
+    args+=(-f docker-compose-apisix.yml -f docker-compose-task.yml -f docker-compose-playwright.yml)
     if [[ -f .ops-compose-instance.yml ]]; then args+=(-f .ops-compose-instance.yml); fi
     if [[ -f .ops-compose-release.yml ]]; then args+=(-f .ops-compose-release.yml); fi
     if [[ -f .ops-compose-guard.yml ]]; then args+=(-f .ops-compose-guard.yml); fi
-    if [[ "${1:-}" == down && -f .ops-compose-isolated.yml ]]; then
-        # Only include the isolation file when its external network is still present.
-        if docker network inspect "$network" >/dev/null 2>&1; then args+=(-f .ops-compose-isolated.yml); fi
-    fi
     "${engine[@]}" "${args[@]}" "$@"
 }
 
@@ -109,8 +108,11 @@ uninstall() {
     [[ "$confirmation" == "$project" ]] || return 1
     [[ ! -L .ops-install-claim && ! -L .ops-runtime && ! -L .ops-runtime/compose-project ]]
     if [[ "$community" == true ]]; then
-        [[ "$(compose config --services | sort)" == $'dataease\nmysql' ]]
-        if [[ -n "${4:-}" ]]; then
+        if grep -qx 'DE_EXTERNAL_DB=true' .env; then
+            [[ "$(compose config --services)" == dataease && "$(project_containers | wc -l)" -eq 1 ]]
+        elif [[ "$(compose config --services | sort)" != $'dataease\nmysql' ]]; then
+            return 1
+        elif [[ -n "${4:-}" ]]; then
             # A new installation can be interrupted after MySQL starts but before
             # the app is created. Only accept the exact container recorded then.
             [[ "$4" =~ ^[a-f0-9]{64}$ && "$(project_containers)" == "$4" ]]
@@ -186,11 +188,16 @@ case "$action" in
         compose config --images dataease | sed -n 's|^.*/dataease:\(v[23]\.[0-9]*\.[0-9]*\)$|\1|p'
         ;;
     start|stop|restart|reload)
-        if [[ ! -f .ops-runtime/cli-open ]]; then
-            printf '实例尚未开放访问。请在运维中心完成验收或停止实例。\n' >&2
-            exit 1
-        fi
         verify_project
+        if [[ "$action" != stop ]]; then
+            for file in .ops-compose-guard.yml .ops-runtime/guard.jar; do
+                if [[ ! -f "$file" || ! -s "$file" || -L "$file" ]]; then
+                    printf '自动任务保护文件缺失或无效，未启动服务。请在运维中心检查部署。\n' >&2
+                    exit 1
+                fi
+            done
+            compose config --quiet
+        fi
         case "$action" in
             stop) compose stop ;;
             restart) compose stop; compose up -d --pull never ;;

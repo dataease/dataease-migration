@@ -40,6 +40,7 @@ final class PluginInstaller {
         prefix(prefix);
         if (registered(i, c, text(verified, "module", "")) != null)
             throw new IllegalArgumentException("此模块已在目标登记；请使用DataEase自身的插件更新流程");
+        checkPluginStorage(i, c, media.getPath(plugin));
         try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
             String session = session(transport, prefix, operationCredentials);
             requireLicense(transport, prefix, session);
@@ -60,8 +61,6 @@ final class PluginInstaller {
             throws Exception {
         Map<String, Object> verified = compatible(plugin, i);
         Path jar = media.getPath(plugin);
-        if (Files.size(jar) > 500L * 1024 * 1024)
-            throw new IllegalArgumentException("插件超过DataEase接口500MB限制");
         String module = text(verified, "module", ""), version = text(verified, "version", "");
         String filename = module + "-" + version.replaceAll("[^A-Za-z0-9._-]", "_") + ".jar";
         if (registered(i, c, module) != null) throw new IllegalArgumentException("插件模块已存在，已阻止覆盖安装");
@@ -83,6 +82,8 @@ final class PluginInstaller {
                     Thread.sleep(1000);
                 }
             }
+            // Storage can change during the protection backup and restart.
+            checkPluginStorage(i, c, jar);
             beforeWrite.run();
             submitted = true;
             request(transport, prefix, "/plugin/install", session, jar, filename);
@@ -128,6 +129,28 @@ final class PluginInstaller {
                 verified.get("sha256"),
                 "registrationVerified",
                 true);
+    }
+
+    private void checkPluginStorage(Map<String, Object> instance, Map<String, String> credentials, Path jar)
+            throws Exception {
+        long bytes = Files.size(jar);
+        if (bytes > 500L * 1024 * 1024)
+            throw new IllegalArgumentException("插件超过 DataEase 接口的 500 MiB 限制。");
+        String data = path(text(instance, "path", "")) + "/data";
+        String free = host.capture(instance, credentials,
+                "dir=" + quote(data) + "; if [ -L \"$dir/plugin\" ]; then printf link; exit 0; fi; "
+                        + "if [ -d \"$dir/plugin\" ]; then dir=\"$dir/plugin\"; fi; "
+                        + "if command -v lsattr >/dev/null && lsattr -d -- \"$dir\" 2>/dev/null | awk 'NR==1 && $1 ~ /i/ {found=1} END {exit !found}'; "
+                        + "then printf immutable; exit 0; fi; "
+                        + "df -Pk -- \"$dir\" | awk 'NR == 2 {print $4}'").trim();
+        if ("link".equals(free)) throw new IllegalArgumentException("data/plugin 是符号链接，请核对插件目录挂载。");
+        if ("immutable".equals(free))
+            throw new IllegalArgumentException("插件目录 data/plugin 已设为不可修改。请核对目录的只读属性后重试。");
+        if (!free.matches("[0-9]{1,18}")) throw new IllegalArgumentException("无法读取目标插件目录可用空间，请检查目录和磁盘挂载。");
+        long requiredKiB = (bytes + 1023) / 1024;
+        if (Long.parseLong(free) < requiredKiB)
+            throw new IllegalArgumentException("目标插件目录空间不足。插件至少需要 " + requiredKiB
+                    + " KiB，当前可用 " + free + " KiB。请清理空间或调整目录配额后重试。");
     }
 
     private String session(ContainerApplicationHttp transport, String prefix,
@@ -182,9 +205,18 @@ final class PluginInstaller {
                 transport.request(prefix(prefix) + route, token, upload, filename);
         if (upload == null && Set.of(502, 503).contains(response.status()))
             throw new ApiUnavailable();
-        if (response.status() < 200 || response.status() >= 300)
-            throw new IllegalArgumentException(
-                    "DataEase插件接口拒绝请求（HTTP " + response.status() + "），请核对管理员令牌、插件管理权限及企业授权");
+        if (response.status() < 200 || response.status() >= 300) {
+            String advice = switch (response.status()) {
+                case 401, 403 -> "请核对管理员登录状态、插件管理权限和企业授权。";
+                case 404 -> "请核对 API 前缀和目标版本的插件接口。";
+                case 413 -> "请求超过上传大小限制，请检查插件包大小及网关限制。";
+                case 502, 503, 504 -> "请检查 DataEase 服务及网关是否就绪。";
+                default -> upload == null ? "请检查目标应用日志中的插件查询错误。"
+                        : "请检查插件包兼容性、目标插件目录的空间和写入权限，并核对 DataEase 应用日志。";
+            };
+            throw new IllegalArgumentException((upload == null ? "DataEase 插件查询" : "DataEase 插件安装")
+                    + "失败（HTTP " + response.status() + "）。" + advice);
+        }
         if (response.body().length == 0 && upload != null) return json.nullNode();
         JsonNode result;
         try {
@@ -195,7 +227,8 @@ final class PluginInstaller {
         if (result == null) throw new IllegalArgumentException("DataEase插件接口返回空内容");
         if (result.isObject() && result.has("code")) {
             if (!result.path("code").isIntegralNumber() || result.path("code").intValue() != 0)
-                throw new IllegalArgumentException("DataEase未确认插件请求成功，请检查令牌、授权及目标应用日志");
+                throw new IllegalArgumentException(upload == null ? "DataEase 插件查询失败，请核对授权及目标应用日志。"
+                        : "DataEase 未确认插件安装成功，请核对插件兼容性、目录写入权限和应用日志。");
             return result.path("data");
         }
         return result;
@@ -214,7 +247,7 @@ final class PluginInstaller {
             throw new IllegalArgumentException("DataEase 授权检查未返回有效状态。");
         if (body.has("code")) {
             if (!Set.of(0, 200).contains(body.path("code").asInt(-1)))
-                throw new IllegalArgumentException("DataEase 未授权读取企业授权状态，请核对管理员会话令牌。");
+                throw new IllegalArgumentException("无法读取企业授权状态，请核对目标 DataEase 的 admin 登录权限。");
             body = body.path("data");
         }
         if (!"valid".equals(body.path("status").asText()))

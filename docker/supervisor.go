@@ -5,12 +5,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,6 +60,20 @@ func main() {
 	}
 }
 
+// In host networking mode HOSTNAME can name the server, not the container.
+// Docker bind-mounts its generated hostname file even with a custom hostname.
+func setupContainer() string {
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err == nil {
+		pattern := regexp.MustCompile(`(?m)^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]*/containers/([0-9a-f]{64})/hostname /etc/hostname `)
+		if match := pattern.FindSubmatch(mounts); match != nil {
+			return string(match[1][:12])
+		}
+	}
+	// Non-standard mount layouts use the image label for discovery instead.
+	return "docker"
+}
+
 func run(localHost bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("Container startup requires the default image user to drop privileges")
@@ -76,8 +92,10 @@ func run(localHost bool) error {
 	os.Setenv("HOME", "/home/migration")
 	os.Setenv("USER", "migration")
 	os.Setenv("LOGNAME", "migration")
+	os.Setenv("DEOPS_SETUP_CONTAINER", setupContainer())
 	os.Unsetenv("DOCKER_CONTEXT")
 	os.Unsetenv("DOCKER_HOST")
+	os.Unsetenv("DEOPS_SUPERVISOR_PIPE")
 	id := strconv.Itoa(appID)
 	argv := []string{"/bin/setpriv", "--no-new-privs", "--reuid", id, "--regid", id,
 		"--clear-groups", "/deployments/run-java.sh"}
@@ -115,11 +133,26 @@ func run(localHost bool) error {
 	defer server.Close()
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(ln) }()
+	// In local mode Java has no interactive stdin. Mirror the supervisor's
+	// own log lines over a one-way pipe, never the Docker socket or child I/O.
+	input, output, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+	fd := int(output.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		input.Close()
+		return err
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, logPipe(fd)))
+	defer log.SetOutput(os.Stderr)
 	log.Print("Local executor ready")
 	java, err := os.StartProcess(argv[0], argv, &os.ProcAttr{
-		Env: os.Environ(), Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Env: append(os.Environ(), "DEOPS_SUPERVISOR_PIPE=true"), Files: []*os.File{input, os.Stdout, os.Stderr},
 		Sys: &syscall.SysProcAttr{Setpgid: true},
 	})
+	input.Close()
 	if err != nil {
 		return err
 	}
@@ -158,6 +191,13 @@ func run(localHost bool) error {
 	}
 	syscall.Kill(-java.Pid, syscall.SIGKILL)
 	return errors.New("Timed out stopping Java service")
+}
+
+// A full or closed log pipe must never block a host operation.
+type logPipe int
+
+func (fd logPipe) Write(p []byte) (int, error) {
+	return syscall.Write(int(fd), p)
 }
 
 // PID 1 also adopts orphaned commands in other sessions. Never steal the

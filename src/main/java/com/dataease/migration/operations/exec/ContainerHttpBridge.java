@@ -39,6 +39,15 @@ public final class ContainerHttpBridge {
             }
             int port = Integer.parseInt(p.getProperty("port"));
             String path = p.getProperty("path"), token = p.getProperty("token", "");
+            // The host account's permissions do not describe the container mount.
+            if (path.endsWith("/plugin/query") && p.containsKey("pluginGeneration")) {
+                Path plugins = Path.of("2".equals(p.getProperty("pluginGeneration"))
+                        ? "/opt/dataease2.0/data/plugin" : "/opt/dataease3.0/data/plugin");
+                if (!Files.isDirectory(plugins) || !Files.isWritable(plugins) || !Files.isExecutable(plugins)) {
+                    System.out.println(RESPONSE_PREFIX + "0:PLUGIN_READ_ONLY");
+                    return;
+                }
+            }
             if (port < 1
                     || port > 65535
                     || !path.matches("/[A-Za-z0-9_/-]*")
@@ -61,6 +70,7 @@ public final class ContainerHttpBridge {
             } else if (p.getProperty("jsonPost") != null) {
                 String body = p.getProperty("jsonPost");
                 if (!path.matches("(?:/[A-Za-z0-9_-]+)*/de2api/login/localLogin")
+                        && !("/de2api/user/modifyPwd".equals(path) && !token.isBlank())
                         && !(path.matches("(?:/[A-Za-z0-9_-]+)*/de2api/license/validate")
                                 && "{}".equals(body) && !token.isBlank())) throw new IOException();
                 request.header("Content-Type", "application/json")

@@ -8,6 +8,7 @@ import "./lifecycle.css";
 import "./instance-connection.css";
 import "./interaction-layout.css";
 import "./live.css";
+import "./center-resources.css";
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>
     <App />

@@ -71,10 +71,8 @@ final class UpgradeCapacity {
     static String requireSpace(HostCommands host, Map<String, Object> instance, Map<String, String> credentials,
             Path repository, long repositoryBytes,
             List<Demand> backup, List<Demand> images, List<Demand> rollback) throws Exception {
-        var mounts = new HashMap<String, Mount>();
         var labels = new LinkedHashMap<String, Set<String>>();
         var free = new HashMap<String, Long>();
-        var peak = new LinkedHashMap<String, Long>();
         // A loopback connection or an SSH connection back into the same host can share
         // a filesystem with the operations container's backup volume.
         boolean sameHost = com.dataease.migration.service.MigrationService.isLocalServer(host.server(instance, credentials));
@@ -88,9 +86,23 @@ final class UpgradeCapacity {
                 : "repository";
         labels.put(repositoryDevice, new LinkedHashSet<>(Set.of(repositoryLabel)));
         free.put(repositoryDevice, Files.getFileStore(repository).getUsableSpace());
-        for (var phase : List.of(backup, images, rollback)) {
-            var totals = new LinkedHashMap<String, Long>();
-            totals.put(repositoryDevice, repositoryBytes);
+        return checkPhases(host, instance, credentials, labels, free, Map.of(repositoryDevice, repositoryBytes),
+                List.of(backup, images, rollback));
+    }
+
+    static String requireInstallSpace(HostCommands host, Map<String, Object> instance, Map<String, String> credentials,
+            List<Demand> importing, List<Demand> deploying) throws Exception {
+        return checkPhases(host, instance, credentials, new LinkedHashMap<>(), new HashMap<>(), Map.of(),
+                List.of(importing, deploying));
+    }
+
+    private static String checkPhases(HostCommands host, Map<String, Object> instance, Map<String, String> credentials,
+            Map<String, Set<String>> labels, Map<String, Long> free, Map<String, Long> baseline,
+            List<List<Demand>> phases) throws Exception {
+        var mounts = new HashMap<String, Mount>();
+        var peak = new LinkedHashMap<String, Long>();
+        for (var phase : phases) {
+            var totals = new LinkedHashMap<>(baseline);
             for (var demand : phase) {
                 if (demand.bytes() <= 0) continue;
                 Mount measured = mounts.get(demand.directory());
@@ -119,7 +131,7 @@ final class UpgradeCapacity {
     static String require(String label, long available, long required) {
         String result = label + "需 " + mib(required, true) + " MiB，可用 " + mib(available, false) + " MiB";
         if (available < required)
-            throw new IllegalArgumentException(result + "，还差 " + mib(required - available, true)
+            throw new IllegalArgumentException(result + "，还差 " + (mib(required, true) - mib(available, false))
                     + " MiB。释放空间后重新检查。");
         return result;
     }

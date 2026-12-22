@@ -140,7 +140,7 @@ func deploymentAccess(dir string, resources bool) error {
 	defer root.Close()
 	paths := []string{".env", "install.conf", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
 		"docker-compose-apisix.yml", "docker-compose-mysql.yml", "docker-compose-task.yml", "docker-compose-playwright.yml",
-		".ops-compose-guard.yml", ".ops-compose-instance.yml", ".ops-compose-release.yml", ".ops-compose-isolated.yml",
+		".ops-compose-guard.yml", ".ops-compose-instance.yml", ".ops-compose-release.yml",
 		".ops-runtime", ".ops-install-claim", "conf", "config", "apisix", "bin", "data", "data/driver", "data/plugin", "logs"}
 	if resources {
 		// Only traverse known application resources, never a live database.
