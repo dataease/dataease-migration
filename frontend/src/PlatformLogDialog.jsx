@@ -138,7 +138,7 @@ export default function PlatformLogDialog({ onClose, reference = "", initialLeve
 
   const entries = ready ? page.entries : [];
   return (
-    <Modal title="平台运行日志" className="platform-logs-dialog" onClose={onClose}
+    <Modal title="平台运行日志" helpTopic="tasks" className="platform-logs-dialog" onClose={onClose}
       footer={<OperationFooter information={<>
         <span>平台输出级别</span>
         <Select aria-label="平台输出级别" title="仅影响后续平台输出，重启后恢复配置" disabled={!output || saving} value={output}

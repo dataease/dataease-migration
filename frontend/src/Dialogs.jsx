@@ -1,5 +1,5 @@
 import React, { useContext, useEffect, useId, useRef, useState } from "react";
-import { Badge } from "./ui";
+import { Badge, ManualLink } from "./ui";
 import { currentProtection } from "./backupProtection";
 import { blockedAcceptance, failureSummary, migrationImpact, recoveryGuide } from "./taskLog";
 import {
@@ -182,6 +182,7 @@ export function Login({ session, onLogin }) {
             {busy ? "正在处理…" : session.setupRequired ? "设置并登录" : "登录"}
           </Button>
         </form>
+        <ManualLink topic={session.setupRequired ? "installation" : "faq"} label={session.setupRequired ? "部署与初始化帮助" : "登录帮助"} />
       </section>
     </main>
   );
@@ -213,6 +214,7 @@ export function PasswordDialog({ onClose, onSaved }) {
   return (
     <Modal
       title="修改密码"
+      helpTopic="faq"
       onClose={onClose}
       busy={busy}
       wide={false}
@@ -398,6 +400,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
   return (
     <Modal
       title={instance ? `连接设置 · ${instance.name}` : registerHost ? "添加服务器" : "接入已有实例"}
+      helpTopic="instances"
       onClose={onClose}
       busy={busy}
       busyLabel={instance || registerHost ? "正在验证连接" : probe ? "正在接入实例" : "正在识别部署并核对数据库"}
@@ -623,6 +626,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
   };
   return (
     <Modal
+      helpTopic={kind === "backup" ? "backups" : kind === "plugin" ? "plugins" : "packages"}
       title={
         kind === "backup"
           ? "导入备份"
@@ -722,6 +726,7 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
   return (
     <Modal
       title="导出备份"
+      helpTopic="backups"
       wide={false}
       busy={busy}
       busyLabel="正在校验并打包备份"
@@ -831,6 +836,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
     onChange={(event) => setPassword(event.target.value)} />;
   return (
     <Modal title={uninstall ? "卸载 DataEase" : reset ? "重置 DataEase 管理员密码" : "查看 DataEase 管理员密码"} wide={false}
+      helpTopic={uninstall ? "instances" : "faq"}
       onClose={onClose} busy={busy}
       busyLabel={uninstall ? "正在处理" : reset ? "正在重置密码并验证登录" : "正在核对实例并验证登录"}
       actions={
@@ -1062,6 +1068,7 @@ export function TaskDialog({
         onClose={onClose}
         busy={busy}
         className="task-dialog"
+        helpTopic={task.state === "failed" ? "troubleshooting" : "tasks"}
         footer={
           <OperationFooter contextActions={contextActions} busyLabel={busy ? "正在提交核验" : null}>
             <Button disabled={busy} onClick={onClose}>
@@ -1206,7 +1213,7 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
     finally { setBusy(false); }
   };
   return (
-    <Modal title="管理自动任务" busy={busy} busyLabel={progress ? null : "读取实际调度状态"} onClose={onClose} actions={<>
+    <Modal title="管理自动任务" helpTopic="automation" busy={busy} busyLabel={progress ? null : "读取实际调度状态"} onClose={onClose} actions={<>
       <Button disabled={busy} onClick={onClose}>取消</Button>
       <Button disabled={busy} onClick={load}>刷新实际状态</Button>
       <Button primary disabled={busy || progress?.state === "uncertain" || !catalog || unchanged || confirmName !== instance.name} onClick={confirm}>

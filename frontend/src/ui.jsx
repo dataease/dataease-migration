@@ -31,6 +31,7 @@ import {
   LockOpen,
   Power,
   Trash,
+  BookOpenText,
 } from "@phosphor-icons/react";
 const icons = {
   overview: SquaresFour,
@@ -58,7 +59,18 @@ const icons = {
   unlock: LockOpen,
   power: Power,
   trash: Trash,
+  manual: BookOpenText,
 };
+export function ManualLink({ topic = "index", label = "离线帮助" }) {
+  return (
+    <a className="manual-link" href={`/help.html#${topic}`} target="_blank"
+      rel="noopener noreferrer" aria-label={`${label}（新标签页）`} title={label}>
+      <Icon name="manual" size={18} />
+      <span>{label}</span>
+    </a>
+  );
+}
+
 export function Icon({ name = "info", size = 18, ...props }) {
   const Component = icons[name] || Info;
   return (
@@ -154,7 +166,7 @@ export function useDialogFocus({
       const target =
         initial && visibleFocusable(initial)
           ? initial
-          : focusable()[0] || dialog;
+          : focusable().find(el => !el.classList.contains("manual-link")) || dialog;
       target.focus({ preventScroll: true });
     };
     const entry = { dialog, focusFirst };

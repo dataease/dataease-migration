@@ -13,6 +13,7 @@ WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --no-audit --no-fund
 COPY frontend/ ./
+COPY docs/ /build/docs/
 RUN npm run build
 
 FROM --platform=$BUILDPLATFORM ${JAVA_BASE_IMAGE} AS application-build

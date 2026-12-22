@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Icon, Button, Select, useDialogFocus } from "./ui";
+import { Icon, Button, Select, ManualLink, useDialogFocus } from "./ui";
 import { readPrivateKey } from "./api";
 import TaskStageList from "./TaskStageList";
 export { Icon, Button, Select, TimeSelect } from "./ui";
@@ -305,6 +305,7 @@ function revealFocusedControl({ currentTarget: pane, target: control }) {
 
 export function Modal({
   title,
+  helpTopic,
   children,
   onClose,
   actions,
@@ -334,6 +335,7 @@ export function Modal({
       >
         <header className="ap-dialog-head">
           <h2 id={titleId}>{title}</h2>
+          {helpTopic && <ManualLink topic={helpTopic} />}
           <button
             className="icon-button"
             aria-label="关闭弹窗"
@@ -358,6 +360,7 @@ export function Modal({
 }
 export function WizardFrame({
   title,
+  helpTopic,
   identity,
   steps,
   step,
@@ -397,6 +400,7 @@ export function WizardFrame({
       >
         <header className="wf-header">
           <h2 id={titleId}>{title}</h2>
+          <ManualLink topic={helpTopic} />
           <button
             className="wf-close"
             aria-label="关闭操作向导"

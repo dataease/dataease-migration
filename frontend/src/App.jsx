@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Badge, Empty } from "./ui";
+import { Badge, Empty, ManualLink } from "./ui";
 import {
   Button,
   Icon,
@@ -41,7 +41,7 @@ import {
   InstanceAdminDialog,
   AutomationDialog,
 } from "./Dialogs";
-import Workflow from "./Workflow";
+import Workflow, { workflowHelp } from "./Workflow";
 import { OnlinePackageDialog, DownloadRows, DownloadSettingsDialog, DownloadDetailDialog, downloadFilters, isDownloadActive } from "./PackageDownloads";
 import { CenterBar, usePackageStorage, PackageSummary, CleanupDialog } from "./CenterResources";
 import MigrationOverview from "./MigrationOverview";
@@ -706,6 +706,7 @@ export default function App() {
           <strong>运维中心</strong>
         </div>
         <div className="top-right">
+          <ManualLink topic={page === "overview" ? "index" : page} />
           <div className="account-control">
             <button
               className="account-trigger"
@@ -1567,7 +1568,7 @@ export default function App() {
         />
       )}
       {dialog?.type === "missing-source" && (
-        <Modal title={operationName(dialog.kind)} wide={false} onClose={() => setDialog(null)}
+        <Modal title={operationName(dialog.kind)} helpTopic={workflowHelp[dialog.kind]} wide={false} onClose={() => setDialog(null)}
           actions={<>
             <Button onClick={() => setDialog(null)}>关闭</Button>
             <Button primary onClick={() => { setDialog(null); go("instances"); }}>前往实例管理</Button>
@@ -1718,7 +1719,7 @@ export default function App() {
           ["保护边界", "不包含外部业务数据库的原始数据"],
         ];
         return (
-          <Modal title={item.name} className="instance-detail-dialog" onClose={close}
+          <Modal title={item.name} helpTopic="instances" className="instance-detail-dialog" onClose={close}
             footer={<OperationFooter contextActions={!(item.localBuiltin && vacant) &&
               <Button className="button instance-remove" icon="trash" disabled={locked}
                 title={locked ? "先处理该实例的未完成任务" : undefined}
@@ -1822,7 +1823,7 @@ export default function App() {
         const eligible = state.backups.filter((backup) => wholeRecoveryPoint(backup, host));
         const backup = eligible.find((item) => item.id === dialog.backupId);
         return (
-          <Modal title={`从备份还原 · ${host.name}`}
+          <Modal title={`从备份还原 · ${host.name}`} helpTopic="restore"
             onClose={() => setDialog({ type: "instance", id: host.id })}
             actions={<>
               <Button onClick={() => setDialog({ type: "instance", id: host.id })}>返回</Button>
@@ -1846,6 +1847,7 @@ export default function App() {
       {selectedBackup && (
         <Modal
           title={selectedBackup.name}
+          helpTopic="backups"
           onClose={() => setDialog(dialog.fromTask || null)}
           busy={dialog.verifying}
           footer={
@@ -1960,6 +1962,7 @@ export default function App() {
       {dialog?.type === "health" && (
         <Modal
           title={`检查结果 · ${dialog.item.name}`}
+          helpTopic="health"
           onClose={() => setDialog(null)}
           actions={
             <>
@@ -1992,6 +1995,7 @@ export default function App() {
       {dialog?.type === "health-plans" && (
         <Modal
           title="定时巡检计划"
+          helpTopic="health"
           onClose={() => setDialog(null)}
           actions={
             <>
@@ -2294,6 +2298,7 @@ function EnvironmentDialog({ instance, onClose, onSaved }) {
   return (
     <Modal
       title={vacant ? "编辑服务器信息" : `环境组成 · ${instance.name}`}
+      helpTopic="instances"
       onClose={onClose}
       actions={
         <>
@@ -2398,6 +2403,7 @@ function PlanDialog({ plan, onClose, onSaved }) {
   return (
     <Modal
       title={plan.kind === "check" ? "修改巡检计划" : "修改备份计划"}
+      helpTopic={plan.kind === "check" ? "health" : "backups"}
       onClose={onClose}
       busy={busy}
       wide={false}
@@ -2486,6 +2492,7 @@ function MediaDetail({ item, onClose, onSaved, onInstall }) {
   return (
     <Modal
       title="软件包详情"
+      helpTopic={item.kind === "plugin" ? "plugins" : "packages"}
       onClose={onClose}
       busy={busy}
       busyLabel="正在校验软件包"

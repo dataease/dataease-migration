@@ -1,6 +1,10 @@
 **
 !Dockerfile
 !pom.xml
+!docs/
+!docs/*.md
+!docs/images/
+!docs/images/*.png
 !docker/
 !docker/maven-settings.xml
 !docker/*.go
@@ -15,6 +19,8 @@ frontend/*
 !frontend/package-lock.json
 !frontend/vite.config.js
 !frontend/index.html
+!frontend/help.html
+!frontend/manual.js
 !frontend/src/
 !frontend/src/**
 !frontend/public/

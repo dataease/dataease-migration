@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>运维中心使用手册</title>
+    <link rel="icon" href="/assets/logo.svg">
+    <link rel="stylesheet" href="./src/help.css">
+  </head>
+  <body>
+    <header>
+      <a href="#index"><img src="/assets/logo.svg" alt="DataEase">运维中心使用手册</a>
+      <button type="button" aria-controls="contents" aria-expanded="false">目录</button>
+    </header>
+    <aside id="contents">
+      <input type="search" aria-label="搜索手册" placeholder="搜索手册" autocomplete="off">
+      <nav aria-label="手册目录"><!--chapters--></nav>
+      <p role="status" hidden>没有匹配的章节</p>
+    </aside>
+    <main tabindex="-1"><!--articles--></main>
+    <script type="module" src="./src/help.js"></script>
+  </body>
+</html>

@@ -1022,3 +1022,30 @@ body .table-wrap .instance-name-link {
 .business-comparison table { width: 100%; min-width: 0; table-layout: fixed; }
 .business-comparison :is(th, td) { height: auto; padding: 5px 8px; white-space: normal; overflow-wrap: anywhere; text-align: right; }
 .business-comparison :is(th, td):first-child { width: 38%; text-align: left; }
+
+/* Open local documentation without dismissing a dialog or resetting its form. */
+.manual-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: #355db0;
+  min-height: 32px;
+  font-size: 14px;
+  line-height: 1.4;
+  text-decoration: none;
+  white-space: nowrap;
+  border-radius: 5px;
+}
+.manual-link:hover { text-decoration: underline; }
+.topbar .manual-link { color: #e4edff; padding: 0 6px; }
+.topbar .manual-link:hover { background: #ffffff17; text-decoration: none; }
+.ap-dialog-head .manual-link { margin-left: auto; }
+.login-card .manual-link { margin: 12px auto -8px; display: flex; width: fit-content; }
+@media (max-width: 620px) {
+  .manual-link:not(.login-card .manual-link) {
+    width: 32px;
+    justify-content: center;
+  }
+  .manual-link:not(.login-card .manual-link) span { display: none; }
+}

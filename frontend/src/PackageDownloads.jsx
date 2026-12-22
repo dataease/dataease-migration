@@ -82,7 +82,7 @@ export function DownloadSettingsDialog({ onClose, onSaved }) {
       onSaved();
     } catch (failure) { setError(failure); setSaving(false); }
   };
-  return <Modal title="下载设置" wide={false} className="pd-settings" onClose={onClose} busy={saving} busyLabel="正在保存"
+  return <Modal title="下载设置" helpTopic="packages" wide={false} className="pd-settings" onClose={onClose} busy={saving} busyLabel="正在保存"
     actions={<><Button disabled={saving} onClick={onClose}>取消</Button>
       <Button primary disabled={saving || !settings} onClick={save}>保存</Button></>}>
     {!settings && !error && <span role="status">正在读取设置…</span>}
@@ -123,7 +123,7 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated, onUpload 
     catch (failure) { setError(failure); }
     finally { setSubmitting(false); }
   };
-  return <Modal title="在线获取软件包" busy={submitting} onClose={onClose} actions={<><Button disabled={submitting} onClick={onClose}>取消</Button><Button primary disabled={submitting || (source === "market" ? !version : !url.trim())} onClick={submit}>{submitting ? "创建中…" : "加入下载任务"}</Button></>}>
+  return <Modal title="在线获取软件包" helpTopic="packages" busy={submitting} onClose={onClose} actions={<><Button disabled={submitting} onClick={onClose}>取消</Button><Button primary disabled={submitting || (source === "market" ? !version : !url.trim())} onClick={submit}>{submitting ? "创建中…" : "加入下载任务"}</Button></>}>
     <div className="tabs pd-source-tabs">{[["url", "下载地址"], ["market", "应用市场插件"]].map(([value, label]) => <button key={value} className={source === value ? "selected" : ""} onClick={() => { setSource(value); setError(""); }}>{label}</button>)}</div>
     <ErrorNotice error={error} action={error?.diagnostic?.code === "DOWNLOAD_ORIGIN" && onUpload &&
       <button type="button" className="link" onClick={() => onUpload(source === "market" ? "plugin" : kind)}>
@@ -168,7 +168,7 @@ export function DownloadDetailDialog({ item, items, media, onClose, onRefresh, o
     restart: !active && item.state !== "completed" && ["重新下载将清除当前断点，从头获取文件。", "确认重新下载"],
     remove: !active && ["移除下载记录及断点文件？已入库的软件包会保留。", "确认移除"],
   }[confirm];
-  return <Modal title="下载任务详情" busy={waiting} onClose={onClose} actions={confirmation ? <><Button disabled={waiting} onClick={() => setConfirm("")}>返回</Button><Button primary disabled={waiting} onClick={() => action(confirm)}>{confirmation[1]}</Button></> : <>
+  return <Modal title="下载任务详情" helpTopic="packages" busy={waiting} onClose={onClose} actions={confirmation ? <><Button disabled={waiting} onClick={() => setConfirm("")}>返回</Button><Button primary disabled={waiting} onClick={() => action(confirm)}>{confirmation[1]}</Button></> : <>
     <Button disabled={waiting} onClick={onClose}>关闭</Button>
     {stoppable && <><Button disabled={waiting} onClick={() => action("pause")}>{awaitingVerification ? "暂停入库" : "暂停下载"}</Button><Button disabled={waiting} onClick={() => setConfirm("cancel")}>{awaitingVerification ? "取消入库" : "取消下载"}</Button></>}
     {resumable && <><Button disabled={waiting} onClick={() => setUpdating(!updating)}>更新下载地址</Button>{!item.restartRequired && !(updating && item.downloadComplete) && <Button primary disabled={waiting || (updating && !url.trim())} onClick={() => action("resume")}>{item.downloadComplete ? (item.state === "paused" ? "继续校验入库" : "重试校验入库") : "继续下载"}</Button>}</>}
