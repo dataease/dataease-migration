@@ -107,24 +107,29 @@ export default function Workflow({
   const { kind, instance, backup } = flow;
   const emptyHost = (item) => item?.status === "未安装";
   const fixedTarget = state.instances.find((item) => item.id === flow.targetId);
+  const additionalInstall = kind === "install" && !!flow.additionalInstall;
+  const installPort = (port) => additionalInstall && Number(port) === Number(fixedTarget?.port)
+    ? (Number(port) === 19080 ? 19081 : 19080) : port;
   const originalEnterprise = backup?.restoreMode === "original-enterprise";
   const allowsEmptyRestore = canRebuildFromBackup(backup);
-  const emptyHostMismatch = (item) => item.requiresLocalAdoption ? "本机已有 DataEase，请先接入已有实例"
+  const emptyHostMismatch = (item, mode = flow.purpose || "disaster") => item.requiresLocalAdoption ? "本机已有 DataEase，请先接入已有实例"
     : item.needsHostConnection ? "请先在实例管理中连接宿主机"
     : backup?.arch !== item.arch ? "服务器架构与备份不匹配"
-    : matchesEnterpriseSource(backup, item)
-      ? "这是备份来源服务器，企业版重建请选择另一台空服务器" : "";
+    : mode === "rehearsal" && matchesEnterpriseSource(backup, item)
+      ? "恢复演练请使用另一台服务器" : "";
   const vendorWholeBackup = (item, selectedScope) =>
     item?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER && selectedScope === "整体备份";
   const vacantHosts = state.instances.filter(emptyHost);
   const hasVacantRestoreTarget = vacantHosts.some((item) => !emptyHostMismatch(item));
+  const migrationEdition = (item) => item?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER ? "enterprise" : "community";
+  const migrationEditionName = (item) => migrationEdition(item) === "enterprise" ? "企业版" : "社区版";
   const migrationPackages = (source) => {
     if (kind !== "migrate" || flow.targetId || flow.targetMode || flow.protectionTaskId
         || !source || source.operationLimits?.sameHost || !isV2(source.version) || !versionParts(source.version)
         || compareVersions(source.version, "v2.10.26") < 0 || source.dbType !== "MySQL"
-        || source.deploymentAdapter !== VENDOR_ENTERPRISE_ADAPTER || source.dbMode === "external"
+        || source.dbMode === "external"
         || state.instances.some((item) => !emptyHost(item) && isV3Target(item.version))) return [];
-    return state.packages.filter((item) => isV3Target(item.version) && item.edition === "enterprise"
+    return state.packages.filter((item) => isV3Target(item.version) && item.edition === migrationEdition(source)
       && item.adapter === builtinAdapter && item.status === "已校验" && item.installSupported !== false
       && item.arch === source.arch && (!item.purposes || item.purposes.includes("install")));
   };
@@ -159,6 +164,7 @@ export default function Workflow({
     [packageId, setPackageId] = useState(protectionPackageId || flow.packageId || (initialMigrationPackages.length === 1 ? initialMigrationPackages[0].id : "") || (usableRestorePackages.length === 1 ? usableRestorePackages[0].id : "")),
     [scope, setScope] = useState("整体备份"),
     [copySyncTaskLogs, setCopyLogs] = useState(false),
+    [takeOverPort, setTakeOverPort] = useState(false),
     [purpose, setPurpose] = useState(flow.purpose || "disaster"),
     [consistent, setConsistent] = useState("pause"),
     [scheduled, setScheduled] = useState(!!flow.scheduled),
@@ -177,7 +183,7 @@ export default function Workflow({
     host: "",
     connection: "ssh",
     path: kind === "restore" ? installDefaults(backup).path : defaults.path,
-    port: kind === "install" ? defaults.port : originalEnterprise ? 9080 : 8100,
+    port: kind === "install" ? installPort(defaults.port) : originalEnterprise ? 9080 : 8100,
     ...(kind === "migrate" && migrationDefaults(instance, targetMode)),
     version: "",
     arch: backup?.arch || initialPackage?.arch || "x86_64",
@@ -224,10 +230,13 @@ export default function Workflow({
   const target = state.instances.find((item) => item.id === targetId);
   const sameHostMigration = kind === "migrate" && targetMode === "same-host";
   const limits = source?.operationLimits || {};
-  const limitation = kind === "backup" && scope !== "资源备份" ? limits.backup
+  const metadataOnly = kind === "backup" && scope === "数据备份" && source?.dbType === "MySQL" && !!limits.backup;
+  const limitation = metadataOnly
+    ? "在线导出元数据库，不停止应用。独立引擎需另行备份，导出文件不能用于自动还原。"
+    : kind === "backup" && scope !== "资源备份" ? limits.backup
     : kind === "upgrade" ? limits.upgrade || limits.deployment || limits.backup
     : kind === "plugin" && source ? pluginTargetIssue(source)
-    : kind === "migrate" ? (sameHostMigration && limits.sameHost) || limits.backup
+    : kind === "migrate" ? limits.migration || (sameHostMigration && limits.sameHost) || limits.deployment || limits.backup
       || (existingMigration && (target?.operationLimits?.deployment || target?.operationLimits?.backup))
     : "";
   const reuseSameHostTarget = kind === "migrate" && existingMigration
@@ -243,7 +252,7 @@ export default function Workflow({
   const environment = instanceEnvironment(operationTarget);
   const rehearsal = purpose === "rehearsal" || operationTarget?.environmentPurpose === "rehearsal" || operationTarget?.tag === "演练";
   const vacantIntent = kind === "install" || kind === "restore" && targetMode === "vacant";
-  const reuseVacant = vacantIntent && emptyHost(target);
+  const reuseHost = vacantIntent && (additionalInstall ? target?.canInstallAlongside && !target.archivedByMigrationTo : emptyHost(target));
   const freshRestore = kind === "restore" && targetMode !== "managed";
   const fixedRestore = kind === "restore" && targetMode === "managed"
     && (Boolean(flow.protectionTaskId) || (originalEnterprise && !allowsEmptyRestore));
@@ -255,9 +264,9 @@ export default function Workflow({
   const protectionBusy = flow.protectionTaskId && !busy && taskByInstance.get(targetId);
   let targetError = "";
   if (targetId && vacantIntent) {
-    if (!reuseVacant) targetError = "目标服务器已安装 DataEase 或已被移除，请重新选择未安装 DataEase 的服务器。";
+    if (!reuseHost) targetError = additionalInstall ? "原实例状态已变化，请重新选择服务器。" : "目标服务器已安装 DataEase 或已被移除，请重新选择未安装 DataEase 的服务器。";
     else if (target.needsHostConnection) targetError = "请先在实例管理中连接宿主机。";
-    else if (kind === "restore") targetError = emptyHostMismatch(target);
+    else if (kind === "restore") targetError = emptyHostMismatch(target, purpose);
   } else if (targetId && kind === "restore" && targetMode === "managed" && (step > 0 || flow.targetId || fixedRestore)) {
     targetError = !target || emptyHost(target) ? "目标实例已卸载或已被移除，请重新选择恢复目标。"
       : protectionBusy ? "目标实例已有未结束的任务，暂不能重复还原。"
@@ -363,7 +372,7 @@ export default function Workflow({
       path: !old.path || old.path === previous.path ? next.path : old.path,
       dbName: old.dbMode === "external" && item?.adapter === builtinAdapter
         ? old.dbName : !old.dbName || old.dbName === previous.dbName ? next.dbName : old.dbName,
-      port: old.port === "" || old.port === previous.port ? next.port : old.port,
+      port: old.port === "" || old.port === installPort(previous.port) ? installPort(next.port) : old.port,
       arch: item?.arch || old.arch,
       dbType: item?.adapter === builtinAdapter || isV2(item?.version) ? "MySQL" :
         item?.dbTypes?.includes(old.dbType) ? old.dbType : item?.dbTypes?.[0] || "MySQL",
@@ -381,13 +390,14 @@ export default function Workflow({
     kind === "migrate" || kind === "restore"
       ? target?.name || config.name
       : kind === "install"
-        ? target?.name || config.name
+        ? additionalInstall ? config.name.trim() : target?.name || config.name
         : source?.name;
   const command = () => ({
     kind,
     sourceId: sourceId || undefined,
     targetId: vacantIntent ? undefined : targetId || undefined,
-    vacantTargetId: vacantIntent ? targetId || undefined : undefined,
+    vacantTargetId: vacantIntent && !additionalInstall ? targetId || undefined : undefined,
+    installHostId: additionalInstall ? targetId : undefined,
     ...(kind === "install" && { instanceRevision: target?.revision }),
     ...(kind === "migrate" && {
       sourceRevision: source?.revision ?? 0,
@@ -403,9 +413,12 @@ export default function Workflow({
     scope,
     includeImages: false,
     copySyncTaskLogs,
+    takeOverPort: sameHostMigration && takeOverPort,
+    restoreToExisting: kind === "restore" && originalEnterprise && !freshRestore
+      && !flow.protectionTaskId && Boolean(target && target.id !== backupInstanceId(backup)),
     restorePurpose: purpose,
     purpose,
-    consistent,
+    consistent: metadataOnly ? "online" : consistent,
     targetMode,
     targetInstanceId: targetId,
     config: {
@@ -471,7 +484,13 @@ export default function Workflow({
         if (reason) return setError(reason);
         if (rollbackIssue) return setError(rollbackIssue);
       }
-      if (kind === "install" && !reuseVacant)
+      if (additionalInstall && reuseHost) {
+        if (!targetName || targetName === target.name) return setError("请为新实例填写不同的名称。");
+        if (!installationPath.startsWith("/") || installationPath === target.path)
+          return setError("请选择独立的安装目录，不能与已有实例共用。");
+        if (Number(config.port) === Number(target.port)) return setError("该端口已由原实例使用，请选择其他端口。");
+      }
+      if (kind === "install" && !reuseHost)
         return setError("请刷新列表，选择未安装 DataEase 的服务器。");
     }
     if (step === 1 || (step === 0 && (fixedRestore || kind === "install"))) {
@@ -483,10 +502,10 @@ export default function Workflow({
       }
       if (kind === "install" && (!media || mediaUnavailable(media)))
         return setError(media ? mediaUnavailable(media) : "请选择离线安装包。");
-      if (kind === "restore" && targetMode === "vacant" && (!reuseVacant || !allowsEmptyRestore))
+      if (kind === "restore" && targetMode === "vacant" && (!reuseHost || !allowsEmptyRestore))
         return setError("请选择与整体备份架构匹配的空服务器。");
       if (sameHostMigration && (!media || mediaUnavailable(media)))
-        return setError(media ? mediaUnavailable(media) : "请选择与源服务器架构匹配的 V3 企业版离线安装包。");
+        return setError(media ? mediaUnavailable(media) : `请选择与源服务器架构匹配的 V3 ${migrationEditionName(source)}离线安装包。`);
       const manualTarget = targetMode === "manual" && (kind === "migrate" || freshRestore);
       if ((sameHostMigration || manualTarget) && !config.name.trim())
         return setError(kind === "migrate" ? "请填写 V3 实例名称。" : "请填写目标实例名称。");
@@ -594,12 +613,14 @@ export default function Workflow({
   const mediaUnavailable = (item) => {
     if (item.status === "待校验") return "请在软件包详情点击「校验软件包」";
     if (item.status !== "已校验") return item.status || "未通过校验";
+    if (additionalInstall && item.adapter !== builtinAdapter) return "同机另装需要原厂离线包";
+    if (item.purposes?.includes("archive")) return "该版本仅可入库，自动部署尚未验证";
     if (item.installSupported === false) return kind === "plugin" ? "请上传含受支持插件描述的原始 JAR" : "不支持自动部署";
     if ((kind === "install" || sameHostMigration) && item.purposes?.length && !item.purposes.includes("install"))
       return "此包不支持新安装";
-    if (sameHostMigration && (!isV3Target(item.version) || item.edition !== "enterprise" ||
+    if (sameHostMigration && (!isV3Target(item.version) || item.edition !== migrationEdition(source) ||
         item.adapter !== builtinAdapter))
-      return "需要 V3 企业版完整安装包";
+      return "需要 V3 " + migrationEditionName(source) + "完整安装包";
     if (sameHostMigration && source?.arch && item.arch !== source.arch)
       return "架构不匹配";
     if (
@@ -617,7 +638,7 @@ export default function Workflow({
       return originalEnterprise ? "需要企业版离线包" : "需要社区版离线包";
     if (freshRestore && !packageSupportsRestore(backup, item))
       return "不支持还原部署";
-    if (reuseVacant && target.arch !== item.arch) return `目标服务器需要 ${target.arch} 架构`;
+    if (reuseHost && target.arch !== item.arch) return `目标服务器需要 ${target.arch} 架构`;
     if (
       kind === "upgrade" &&
       source &&
@@ -646,7 +667,7 @@ export default function Workflow({
     : mediaUnavailable(media) ? "原回退包不可用，请在软件包管理中重新校验。" : "";
   const packageSelect = () => {
     const packages = kind === "plugin" ? state.plugins
-      : sameHostMigration ? state.packages.filter((item) => isV3Target(item.version) && item.edition === "enterprise")
+      : sameHostMigration ? state.packages.filter((item) => isV3Target(item.version) && item.edition === migrationEdition(source))
       : freshRestore ? restorePackages : state.packages;
     return (
       <>
@@ -679,7 +700,7 @@ export default function Workflow({
             {packages.some((item) => !mediaUnavailable(item))
               ? "仅可选择兼容且已校验的软件包。"
               : freshRestore ? `请上传 ${backup.version} · ${backup.arch} · ${originalEnterprise ? "企业版" : "社区版"}的完整离线包。`
-                : sameHostMigration ? `请上传与源服务器架构（${source?.arch || "待识别"}）匹配的 V3 企业版完整离线包。`
+                : sameHostMigration ? `请上传与源服务器架构（${source?.arch || "待识别"}）匹配的 V3 ${migrationEditionName(source)}完整离线包。`
                 : kind === "upgrade" && source ? `请选择高于 ${source.version} 的同一大版本升级包（${source.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER ? "企业版" : "社区版"} · ${source.arch}）。`
                 : kind === "plugin" && source ? `请上传支持 DataEase ${source.version} 的插件包。`
                 : "请上传与目标服务器架构匹配的完整离线包。"}
@@ -723,7 +744,7 @@ export default function Workflow({
   const targetFields = () => (
     <>
       <div className="form-grid">
-        {kind !== "install" && !reuseVacant && (
+        {kind !== "install" && !reuseHost && (
           <>
             <Field
               label="目标实例名称"
@@ -801,7 +822,7 @@ export default function Workflow({
                 update({ ...config, port: event.target.value })
               }
             />
-            {reuseVacant ? <Field label="服务器架构" value={target.arch} readOnly /> : <Field label="服务器架构">
+            {reuseHost ? <Field label="服务器架构" value={target.arch} readOnly /> : <Field label="服务器架构">
               <Select
                 aria-label="服务器架构"
                 value={config.arch}
@@ -816,7 +837,8 @@ export default function Workflow({
           </>
         )}
       </div>
-      {kind === "install" && media?.adapter === builtinAdapter && (
+      {additionalInstall && media?.adapter === builtinAdapter && <Field label="数据库部署" value="独立的内置 MySQL" readOnly />}
+      {kind === "install" && !additionalInstall && media?.adapter === builtinAdapter && (
         <Field label="数据库部署">
           <Select aria-label="数据库部署" value={config.dbMode}
             onChange={({ target: { value } }) => update({ ...config, dbMode: value, dbType: "MySQL",
@@ -830,7 +852,7 @@ export default function Workflow({
           {externalInstall && <Notice>请准备独立的 MySQL 8 空库（utf8mb4），确保运维中心和目标服务器都能连接。卸载时保留外部库。</Notice>}
       {freshRestore && !media ? null : builtinInstall || builtinRestore ? (
         <Facts rows={[["数据库名称", config.dbName], ["数据库密码", "由平台生成并保存"],
-          ["数据库访问", (reuseVacant ? target?.connection : config.connection) === "local" ? "本机容器网络，不发布 3306" : "通过 SSH 访问，宿主机不发布 3306"]]} />
+          ["数据库访问", (reuseHost ? target?.connection : config.connection) === "local" ? "本机容器网络，不发布 3306" : "通过 SSH 访问，宿主机不发布 3306"]]} />
       ) : <DatabaseFields
         fixedType={externalInstall || kind === "install" && isV2(media?.version)}
         supportedTypes={["MySQL"]}
@@ -844,7 +866,7 @@ export default function Workflow({
             : [backup?.dbType || "MySQL"]
         }
       />}
-      {kind !== "install" && !reuseVacant && (
+      {kind !== "install" && !reuseHost && (
         <CredentialFields
           value={credentials}
           onChange={(value) => change(setCredentials, value)}
@@ -877,7 +899,7 @@ export default function Workflow({
       || (action.type === "media" && kind === "plugin");
     setStep(firstPage ? 0 : lastSettingsStep);
     if (action.type === "port") requestAnimationFrame(() => {
-      const input = document.querySelector('.wf-content input[aria-label="服务端口"], .wf-content input[aria-label="V3 业务端口"]');
+      const input = document.querySelector('.wf-content input[aria-label="服务端口"], .wf-content input[aria-label="V3 业务端口"], .wf-content input[aria-label="V3 临时端口"]');
       input?.focus();
       input?.scrollIntoView({ block: "nearest" });
     });
@@ -941,7 +963,7 @@ export default function Workflow({
   return (
     <>
       <WizardFrame
-        title={names[kind]}
+        title={additionalInstall ? "同机另装 DataEase" : names[kind]}
         helpTopic={workflowHelp[kind]}
         identity={
           kind === "restore"
@@ -949,7 +971,7 @@ export default function Workflow({
             : kind === "migrate"
               ? `${source?.name || "选择 V2 源实例"} → ${target?.name || (sameHostMigration ? config.name || "同机新建 V3" : targetMode === "manual" ? config.name || "未接入的 V3" : "选择 V3 目标实例")}`
               : kind === "install" && target
-                ? [target.name, target.connection === "local" ? "本机" : target.host, media?.version].filter(Boolean).join(" · ")
+                ? [additionalInstall ? targetName || "新实例" : target.name, target.connection === "local" ? "本机" : target.host, media?.version].filter(Boolean).join(" · ")
                 : source
                   ? `${source.name} · ${source.host} · ${source.version}`
                   : kind === "plugin" ? media?.name || media?.fileName || "选择目标实例"
@@ -993,6 +1015,7 @@ export default function Workflow({
                 sourceId,
                 (id) => {
                   setSourceId(id);
+                  setTakeOverPort(false);
                   setRollbackId("");
                   if (kind === "migrate" && !sourceId && existingMigration && !targetId) {
                     const selected = state.instances.find((item) => item.id === id);
@@ -1023,6 +1046,7 @@ export default function Workflow({
                     onChange={(event) => {
                       const mode = event.target.value;
                       change(setTargetMode, mode);
+                      setTakeOverPort(false);
                       setTargetId("");
                       setPackageId("");
                       setConfig((current) => ({
@@ -1040,9 +1064,9 @@ export default function Workflow({
                 </Field>
                 {targetMode === "managed" ? (
                   v3Targets.length ? instanceSelect(targetId, setTargetId, "V3 目标实例", v3Targets)
-                    : <Notice>尚未接入 V3。已有 V3 请选「已安装但未接入的 V3」。使用内置 MySQL 的企业版 V2 也可选择「在 V2 服务器上新建 V3」。</Notice>
+                    : <Notice>尚未接入 V3。已有 V3 请选「已安装但未接入的 V3」。使用内置 MySQL 的单机 V2 也可选择「在 V2 服务器上新建 V3」。</Notice>
                 ) : sameHostMigration ? (
-                  !limits.sameHost && <Notice>沿用源实例连接，在同一台服务器安装独立的 V3 企业版。需要 V3 离线包和空闲业务端口。</Notice>
+                  !limits.sameHost && <Notice>沿用源实例连接，在同一台服务器安装独立的 V3 {migrationEditionName(source)}。需要 V3 离线包和空闲业务端口。</Notice>
                 ) : (
                   <Notice>
                     此目标必须已经安装
@@ -1074,36 +1098,40 @@ export default function Workflow({
                     onChange={(event) => change(setScope, event.target.value)}
                   >
                     <option value="整体备份">整体备份（数据库与资源）</option>
-                    <option value="数据备份">数据备份（元数据库与共库引擎）</option>
+                    <option value="数据备份">{source?.dbType === "MySQL" && limits.backup ? "元数据库（仅导出）" : "数据备份（元数据库与共库引擎）"}</option>
                     <option value="资源备份">资源备份（上传文件、字体、插件等）</option>
                   </Select>
                 </Field>
-                <Notice>
+                {!metadataOnly && <Notice>
                   {scope === "整体备份"
                     ? source?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
                       ? consistent === "online"
                         ? "在线归档仅供导出。需要还原或异机重建时，请选择停止应用后备份。"
-                        : "暂停应用写入后备份数据库、资源和网关状态。支持原部署还原和异机重建。"
+                        : "停服后备份数据库、资源和网关状态。还原到其他部署时保留目标网关。"
                       : "归档元数据库、共库引擎、资源、插件和部署配置。外部数据源及容器镜像需单独保留。"
                     : scope === "数据备份"
-                      ? "备份 DataEase 数据库；不包含外部业务数据库的原始数据。"
+                      ? "备份 DataEase 数据库，不包含外部业务数据库的原始数据。"
                     : "保存资源与插件文件。适合数据库或引擎需要单独备份的实例。"}
-                </Notice>
+                </Notice>}
               </>
             )}
             {["upgrade", "plugin"].includes(kind) && !(kind === "upgrade" && limits.upgrade) && packageSelect()}
             {limitation && (
               <Notice tone="amber">
                 {limitation}
-                {kind === "backup" && <Button small onClick={() => change(setScope, "资源备份")}>改为资源备份</Button>}
-                {sameHostMigration && limits.sameHost && v3Targets.length > 0 && (
+                {kind === "backup" && scope !== "数据备份" && <Button small onClick={() => change(setScope, "资源备份")}>改为资源备份</Button>}
+                {sameHostMigration && !limits.migration && limits.sameHost && v3Targets.length > 0 && (
                   <Button small onClick={() => { change(setTargetMode, "managed"); setTargetId(""); setPackageId(""); }}>选择已有 V3</Button>
                 )}
               </Notice>
             )}
-            {kind === "install" && (reuseVacant ? (
+            {kind === "install" && (reuseHost ? (
               <>
-                <Endpoint instance={target} label="安装目标" onManage={onManageConnection} />
+                <Endpoint instance={target} label={additionalInstall ? "沿用服务器" : "安装目标"} onManage={onManageConnection} />
+                {additionalInstall && <>
+                  <Notice>沿用原实例连接，新实例使用独立的目录、端口和内置 MySQL。原实例和全局 dectl 保持不变。</Notice>
+                  <Field label="新实例名称" value={config.name} onChange={(event) => update({ ...config, name: event.target.value })} />
+                </>}
                 {packageSelect()}
                 {media && targetFields()}
               </>
@@ -1160,10 +1188,14 @@ export default function Workflow({
                       </Field>
                       <Field label="V3 安装目录" value={installationPath} readOnly={mountedTarget}
                         onChange={(event) => update({ ...config, path: event.target.value })} />
-                      <Field label="V3 业务端口" type="number" min={1} max={65535} value={config.port}
-                        hint={source?.port ? `V2 使用 ${source.port}，请为 V3 指定不同的端口。` : undefined}
+                      <Field label={takeOverPort ? "V3 临时端口" : "V3 业务端口"} type="number" min={1} max={65535} value={config.port}
+                        hint={source?.port ? `V2 使用 ${source.port}，请为 V3 指定不同的空闲端口。` : undefined}
                         onChange={(event) => update({ ...config, port: event.target.value })} />
                     </div>
+                    {source?.port && !source.businessProxy && (source.businessPorts?.length ?? 1) <= 1 &&
+                      <Check checked={takeOverPort} onChange={(value) => change(setTakeOverPort, value)}>
+                        数据迁移完成后，V3 接管 V2 端口 {source.port}
+                      </Check>}
                     {packageSelect()}
                   </>
                 ) : (
@@ -1204,6 +1236,7 @@ export default function Workflow({
                   placeholder={source ? `${source.name} · ${scope}` : "选择操作实例后自动命名"}
                   hint="保存到运维中心备份库，可在备份详情中导出。"
                 />
+                {!metadataOnly && <>
                 <Field label="一致性方式">
                   <Select
                     aria-label="备份一致性"
@@ -1228,6 +1261,7 @@ export default function Workflow({
                       : scope === "资源备份" ? "不改变应用状态。归档期间资源文件可能变化。"
                         : "只备份元数据库，不改变应用状态。"}
                 </Notice>
+                </>}
               </>
             )}
             {kind === "backup" && scheduleFields()}
@@ -1274,13 +1308,11 @@ export default function Workflow({
                       >
                         {allowsEmptyRestore ? "新服务器（需匹配的离线包）" : "新服务器（需支持异机恢复的整体备份）"}
                       </option>
-                      <option value="managed" disabled={originalEnterprise && (!originalTarget || purpose === "rehearsal")}>
-                        {!originalEnterprise ? "已安装的兼容实例"
-                          : purpose === "rehearsal" ? "原部署（演练不能覆盖源实例）"
-                          : originalTarget ? "还原到原部署" : `原部署（${originalIssue}）`}
+                      <option value="managed" disabled={!hasRestoreTarget}>
+                        已安装的兼容实例{!hasRestoreTarget ? "（暂无匹配实例）" : ""}
                       </option>
                       <option value="vacant" disabled={!allowsEmptyRestore || !hasVacantRestoreTarget}>
-                        已添加的空服务器{!allowsEmptyRestore ? "（需支持异机恢复的整体备份）" : !hasVacantRestoreTarget ? "（暂无匹配的服务器）" : ""}
+                        已添加的空服务器（含原机重建）{!allowsEmptyRestore ? "（需支持异机恢复的整体备份）" : !hasVacantRestoreTarget ? "（暂无匹配的服务器）" : ""}
                       </option>
                     </Select>
                   </Field>
@@ -1292,7 +1324,7 @@ export default function Workflow({
                     onManage={onManageConnection}
                   />
                 ) : targetMode === "vacant" ? (
-                  instanceSelect(targetId, setTargetId, "恢复目标服务器", vacantHosts, emptyHostMismatch)
+                  instanceSelect(targetId, setTargetId, "恢复目标服务器", vacantHosts, (item) => emptyHostMismatch(item, purpose))
                 ) : targetMode === "managed" ? (
                   instanceSelect(
                     targetId,
@@ -1302,7 +1334,7 @@ export default function Workflow({
                     managedRestoreMismatch,
                   )
                 ) : null}
-                {freshRestore && (targetMode === "manual" || reuseVacant) && (
+                {freshRestore && (targetMode === "manual" || reuseHost) && (
                   <>
                     {packageSelect()}
                     {targetFields()}
@@ -1334,7 +1366,9 @@ export default function Workflow({
                     : backup?.scope === "资源备份"
                       ? "覆盖目标资源与插件文件，保留现有数据库。"
                       : originalEnterprise
-                        ? "覆盖原部署的数据库、资源与网关状态，保留端口、连接与 Compose 配置。"
+                        ? target?.id !== backupInstanceId(backup)
+                          ? "先保护目标，再覆盖数据库、账号和资源。保留目标网关、端口与连接，按备份恢复管理员密码。"
+                          : "覆盖原部署的数据库、资源与网关状态，保留端口、连接与 Compose 配置。"
                         : "覆盖目标数据库、资源与部署配置。"}
                   {!originalEnterprise && backup?.scope !== "整体备份" &&
                     "此备份不能重建完整环境，须选择已有兼容实例。"}
@@ -1362,7 +1396,7 @@ export default function Workflow({
                   targetName,
                 ],
                 ["目标服务器", targetServer?.connection === "local" ? "运维中心所在服务器" : targetServer?.host],
-                ...(kind === "migrate" ? [["V3 环境", migrationTarget?.port
+                ...(kind === "migrate" ? [["V3 环境", sameHostMigration && takeOverPort ? "临时端口 " + config.port + " → 业务端口 " + source?.port : migrationTarget?.port
                   ? `${environment} · 业务端口 ${migrationTarget.port}` : `${environment} · 业务端口由目标配置识别`]] : []),
                 ...(kind === "upgrade" ? [["当前版本", source?.version]] : []),
                 ...(changesGateway
@@ -1379,6 +1413,7 @@ export default function Workflow({
                       : target?.version || config.version || source?.version,
                 ],
                 ...(kind === "install" ? [
+                  ...(additionalInstall ? [["安装目录", installationPath]] : []),
                   ["数据库", externalInstall
                     ? `外部 MySQL · ${config.dbHost.trim()}:${config.dbPort} / ${config.dbName.trim()}`
                     : builtinInstall ? `内置 MySQL · ${config.dbName}` : config.dbType],
@@ -1394,13 +1429,16 @@ export default function Workflow({
                   : "两端停服并校验保护备份后，重建 V3 数据库并替换目标资源。若写入后失败，可在任务详情还原目标保护备份。"}
                 {reuseSameHostTarget && <div>迁移完成时停止原 V2 的 MySQL，保留 V2 数据，主机上的 dectl 指向 V3。</div>}
                 <div>
-                  {(sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "请备好 V3 企业授权文件。迁移后若授权失效，普通用户将无法登录。"}
-                    V3 启动时沿用目标端口。请提前限制业务流量，自动任务保持暂停。
+                  {(sameHostMigration ? migrationEdition(source) === "enterprise" : target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "请备好 V3 企业授权文件。迁移后若授权失效，普通用户将无法登录。"}
+                    {sameHostMigration && takeOverPort
+                      ? "数据迁移完成后切换端口。若启动核验失败，将尝试恢复原端口和 V2 服务。"
+                      : "V3 启动时沿用目标端口。"}请提前限制业务流量，自动任务保持暂停。
                 </div>
               </div>
             )}
-            {kind === "install" && media?.adapter === builtinAdapter && !(state.containerized && target?.localBuiltin) && (
-              <Notice>目标已有可用 Docker 与 Compose 时直接复用。预检查确认可离线部署时，将使用包内组件安装缺失的环境。</Notice>
+            {additionalInstall && <Notice>只新增部署，保留原实例。现有全局 dectl 不会切换。</Notice>}
+            {kind === "install" && !additionalInstall && media?.adapter === builtinAdapter && (
+              <Notice>使用原厂安装脚本。已有的 Docker 和 Compose 会直接复用，缺少时从离线包安装。首次启动前会暂停自动任务。</Notice>
             )}
             {["upgrade", "restore", "plugin"].includes(kind) && (
               <Notice tone="amber">
@@ -1414,7 +1452,9 @@ export default function Workflow({
                       : "先检查升级条件与磁盘空间，通过后停服并创建整体保护备份。"
                   : kind === "plugin" ? "安装插件前会停服并创建整体备份。"
                   : flow.protectionTaskId ? "先保存当前资源副本，再用原任务的整体备份覆盖目标。"
-                  : "还原会覆盖目标中所选范围的数据。"}
+                  : originalEnterprise && !freshRestore && target?.id !== backupInstanceId(backup)
+                    ? "先创建并校验目标保护备份，再覆盖数据库、账号与业务资源，保留目标网关和连接。"
+                    : "还原会覆盖目标中所选范围的数据。"}
                 {rehearsal ? "请提前限制演练环境的网络访问。" : "启动时沿用目标网络和端口。"}自动任务保持暂停。
               </Notice>
             )}

@@ -35,7 +35,7 @@ STOPSIGNAL SIGTERM
 
 WORKDIR /opt/apps
 
-RUN apk add --no-cache bash tar docker-cli docker-cli-compose curl iproute2 coreutils findutils util-linux procps acl && \
+RUN apk add --no-cache bash tar sed docker-cli docker-cli-compose curl iproute2 coreutils findutils util-linux procps acl && \
     addgroup -g 61537 migration && adduser -D -u 61537 -G migration -s /sbin/nologin migration && \
     install -d -o root -g root -m 0700 /run/de-private && \
     install -d -o migration -g migration -m 0700 /home/migration/sqlite && \

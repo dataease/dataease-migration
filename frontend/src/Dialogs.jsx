@@ -291,6 +291,8 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
       dbPassword: "",
     }),
     [probe, setProbe] = useState(null),
+    [entrances, setEntrances] = useState(instance?.businessPorts),
+    [entryPort, setEntryPort] = useState(String(instance?.port || "")),
     [advanced, setAdvanced] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -306,6 +308,10 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
   }, [probe]);
   const change = (setter, value) => {
     epoch.current += 1;
+    if (setter === setConfig && ["connection", "host", "path"].some(key => value[key] !== config[key])) {
+      setEntrances(undefined);
+      setEntryPort("");
+    }
     setter(value);
     setProbe(null);
     setError("");
@@ -342,6 +348,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
         if (!hostOnly) Object.assign(authentication, { dbUser, dbPassword });
         const updated = await put(`/instances/${instance.id}/connection`, {
           instanceRevision: instance.revision ?? 0,
+          ...(entrances && entryPort ? { businessPort: entryPort } : {}),
           ...(pairing ? { connection: "ssh", host: config.host.trim() } : {}),
           credentials: authentication,
         });
@@ -353,6 +360,10 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
         host: config.connection === "local" ? "127.0.0.1" : config.host.trim(),
       };
       if (!hostOnly) target.path = directory;
+      if (!hostOnly && entrances && entryPort) {
+        target.port = entryPort;
+        target.businessProxy = entrances.length === 0;
+      }
       if (!hostOnly && advanced) {
         Object.assign(target, {
           dbType: config.dbType, dbName: config.dbName,
@@ -369,6 +380,11 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
       if (registerHost) await register(result);
       else {
         setConfig((previous) => ({ ...previous, path: result.instance.path }));
+        setEntrances(result.instance.businessPorts);
+        if (result.instance.entryRequired) {
+          setError(result.instance.businessPorts.length ? "请选择业务端口后重新识别。" : "未发现网关端口，请填写目标服务器上的 HTTP 代理端口。");
+          return;
+        }
         setProbe(result);
       }
     } catch (error) {
@@ -574,9 +590,18 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
           )}
         </>
       ))}
+      {!hostOnly && entrances && entrances.length !== 1 && (entrances.length ?
+        <div className="field"><span>APISIX 业务端口</span>
+          <Select aria-label="APISIX 业务端口" value={entryPort} onChange={e => change(setEntryPort, e.target.value)}>
+            <option value="">请选择业务端口</option>
+            {entrances.map(port => <option key={port} value={port}>{port}</option>)}
+          </Select>
+        </div> :
+        <Field label="目标服务器的 HTTP 代理端口" value={entryPort} placeholder="例如 8080，须能从该机回环地址访问"
+          onChange={e => change(setEntryPort, e.target.value)} />)}
       {detected && (
         <section className="discovery-result" ref={resultPanel} role="status">
-          <strong>实例识别成功</strong>
+          <strong>{detected.readOnlyReason ? "已识别部署，可只读接入" : "实例识别成功"}</strong>
           <Facts
             rows={[
               ["版本", detected.version],
@@ -856,7 +881,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
           卸载将归档安装目录，移除实例容器、专用网络和独占镜像。保留历史与共享镜像、服务器连接、Docker 和 Compose。
           {instance.dbMode === "external" && <strong>外部 MySQL 和库中数据均会保留。</strong>}
           {instance.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
-            && <strong className="operation-error-reason">如需原机还原，请保留当前部署。企业版卸载后无法用原备份在本机直接重建。</strong>}
+            && <strong className="operation-error-reason">原机重建需保留暂停写入的整体备份及对应版本的离线包。</strong>}
         </Notice>
       )}
       {reset && !initialAdmin && <Notice tone="amber">此操作会替换目标实例的 DataEase admin 密码。登录和业务接口验证通过后可查看新密码。</Notice>}

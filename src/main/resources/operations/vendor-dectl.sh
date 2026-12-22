@@ -4,17 +4,29 @@ set -euo pipefail
 script=$(readlink -f -- "$0")
 root=$(cd -- "$(dirname -- "$script")/.." && pwd -P)
 cd -- "$root"
-[[ -d .ops-install-claim && ! -L .ops-install-claim ]]
+native=false
+if [[ "$script" == "$root/.ops-runtime/dectl" && -f .ops-runtime/native-project && ! -L .ops-runtime/native-project ]]; then
+    native=true
+    [[ "${1:-}" != uninstall ]] || { echo "原厂安装请使用原厂卸载流程。" >&2; exit 1; }
+else
+    [[ -d .ops-install-claim && ! -L .ops-install-claim ]]
+fi
 community=false
 if [[ "${1:-}" == uninstall && "${2:-}" == --community ]]; then
     [[ "$(dirname -- "$script")" == "$root/.ops-install-claim" && ! -L .env && ! -L docker-compose.yml ]]
     grep -qx 'DE_INSTALL_MODE=community' .env
     project=${3:-}
-    [[ "$project" =~ ^deops-[a-f0-9]{8}-[a-f0-9]{3}$ ]]
+    [[ "$project" =~ ^deops-([a-f0-9]{8}-[a-f0-9]{3}|(extra|v3)-[a-f0-9]{12})$ ]]
     community=true
+elif [[ "$native" == true ]]; then
+    project=$(cat .ops-runtime/native-project)
 else
     [[ -f .ops-runtime/compose-project ]]
     project=$(cat .ops-runtime/compose-project)
+    if grep -qx 'DE_INSTALL_MODE=community' .env; then
+        [[ "$project" =~ ^deops-(v3-[a-f0-9]{12}|[a-f0-9]{8}-[a-f0-9]{3})$ && "${1:-}" != uninstall ]] || exit 1
+        community=true
+    fi
 fi
 [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
 network="deops_$project"
@@ -28,12 +40,18 @@ compose() {
     fi
     if [[ "$community" == true ]]; then
         args=(-p "$project" -f docker-compose.yml)
+        if grep -qx 'DE_OPS_VENDOR_COMMUNITY=true' .env && ! grep -Eq '^DE_EXTERNAL_(MYSQL|DB)=true$' .env; then
+            args+=(-f docker-compose-mysql.yml)
+        fi
+        if [[ -f .ops-compose-release.yml ]] && grep -qx 'DE_OPS_VENDOR_COMMUNITY=true' .env; then
+            args+=(-f .ops-compose-release.yml)
+        fi
         if [[ -f .ops-compose-guard.yml ]]; then args+=(-f .ops-compose-guard.yml); fi
         "${engine[@]}" "${args[@]}" "$@"
         return
     fi
     args=(-p "$project" -f docker-compose.yml)
-    if ! grep -Eq "^DE_EXTERNAL_(MYSQL|DB)='true'$" .env; then args+=(-f docker-compose-mysql.yml); fi
+    if ! grep -Eq "^DE_EXTERNAL_(MYSQL|DB)=('true'|true)$" .env; then args+=(-f docker-compose-mysql.yml); fi
     args+=(-f docker-compose-apisix.yml -f docker-compose-task.yml -f docker-compose-playwright.yml)
     if [[ -f .ops-compose-instance.yml ]]; then args+=(-f .ops-compose-instance.yml); fi
     if [[ -f .ops-compose-release.yml ]]; then args+=(-f .ops-compose-release.yml); fi
@@ -108,15 +126,17 @@ uninstall() {
     [[ "$confirmation" == "$project" ]] || return 1
     [[ ! -L .ops-install-claim && ! -L .ops-runtime && ! -L .ops-runtime/compose-project ]]
     if [[ "$community" == true ]]; then
-        if grep -qx 'DE_EXTERNAL_DB=true' .env; then
+        local database=mysql
+        if grep -qx 'DE_OPS_VENDOR_COMMUNITY=true' .env; then database=mysql-de; fi
+        if grep -Eq '^DE_EXTERNAL_(MYSQL|DB)=true$' .env; then
             [[ "$(compose config --services)" == dataease && "$(project_containers | wc -l)" -eq 1 ]]
-        elif [[ "$(compose config --services | sort)" != $'dataease\nmysql' ]]; then
+        elif [[ "$(compose config --services | sort)" != $'dataease\n'"$database" ]]; then
             return 1
         elif [[ -n "${4:-}" ]]; then
             # A new installation can be interrupted after MySQL starts but before
             # the app is created. Only accept the exact container recorded then.
             [[ "$4" =~ ^[a-f0-9]{64}$ && "$(project_containers)" == "$4" ]]
-            [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$4")" == mysql ]]
+            [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$4")" == "$database" ]]
         else
             [[ "$(project_containers | wc -l)" -eq 2 ]]
         fi
@@ -170,6 +190,7 @@ uninstall() {
         mv -- "$root" "$archive/"
     fi
     link=/usr/local/bin/dectl
+    if [[ "$community" == true ]]; then script="$root/bin/dectl"; fi
     if [[ -L "$link" && "$(readlink -- "$link")" == "$script" ]]; then rm -- "$link"; fi
     printf 'DataEase 已卸载，Docker 与 Compose 保持可用。\n'
     printf '归档目录: %s\n' "$archive"
@@ -178,7 +199,9 @@ uninstall() {
 action=${1:-help}
 case "$action" in
     help|-h|--help)
-        printf 'dectl status | version | start | stop | restart | reload | uninstall\n'
+        printf 'dectl status | version | start | stop | restart | reload'
+        if [[ "$native" == false && "$community" == false ]]; then printf ' | uninstall'; fi
+        printf '\n'
         ;;
     status)
         verify_project

@@ -243,6 +243,7 @@ public final class MediaService {
         var result = new LinkedHashMap<>(verifiedPackage(record));
         if (!DataEaseOfflinePackage.ADAPTER.equals(result.get("adapter")))
             throw bad("此介质需要由提供方通过完整执行清单声明升级兼容性。");
+        if (DataEaseOfflinePackage.archiveOnly(result)) throw bad("此版本仅支持入库，不能手动声明自动升级能力。");
         if (Boolean.TRUE.equals(result.get("builtinUpgradeCompatibility")))
             throw bad("平台已识别此离线包的升级来源版本。");
         String minimum = version(requested);
@@ -265,7 +266,7 @@ public final class MediaService {
         return packageDisplay(result);
     }
 
-    private static int compareVersions(String first, String second) {
+    static int compareVersions(String first, String second) {
         String[] a = first.substring(1).split("\\.");
         String[] b = second.substring(1).split("\\.");
         for (int i = 0; i < 3; i++) {
@@ -580,6 +581,7 @@ public final class MediaService {
             }
             if ("builtin".equals(result.get("manifestSource")))
                 result.put("purposes", DataEaseOfflinePackage.managedPurposes(result));
+            if (DataEaseOfflinePackage.archiveOnly(result)) result.put("installSupported", false);
             return result;
         } catch (Exception unavailable) {
             return record;
@@ -602,7 +604,7 @@ public final class MediaService {
                     .equals(String.valueOf(manifest.get("version")).substring(0, 3)))
                 throw bad("升级最低来源版本必须与离线包主版本一致");
             manifest.put("minimumUpgradeSource", minimum);
-            manifest.put("purposes", List.of("install", "upgrade", "restore"));
+            manifest.put("purposes", DataEaseOfflinePackage.managedPurposes(manifest));
         }
         Path content = getPath(record).getParent().resolve("content");
         manifest.put("packageRoot", content.relativize(root).toString().replace('\\', '/'));
@@ -612,7 +614,7 @@ public final class MediaService {
         result.put("contentRoot", root.toString());
         result.put("manifestSource", "builtin");
         result.put("status", "已校验");
-        result.put("installSupported", true);
+        result.put("installSupported", !DataEaseOfflinePackage.archiveOnly(result));
         result.put("publisherVerified", false);
         result.put("validationBasis", "docker-save-metadata-and-all-file-sha256");
         result.put("validationMessage", "已核对离线包的版本、镜像、部署配置及文件摘要。");

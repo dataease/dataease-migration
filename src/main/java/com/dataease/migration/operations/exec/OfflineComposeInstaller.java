@@ -59,11 +59,14 @@ final class OfflineComposeInstaller {
         String app = text(instance, "applicationService", "");
         String mysql = text(instance, "databaseService", "");
         boolean patch = !rollback && DataEaseOfflinePackage.supportsV2ComponentUpgrade(current, next);
+        if (!rollback && !patch && DataEaseOfflinePackage.supportsV2ComponentUpgrade(text(current, "version", ""), next))
+            throw new IllegalArgumentException("原包 MySQL 镜像或部署模板与回退清单不符，无法保证恢复旧数据库。");
         boolean gateway = rollback ? DataEaseOfflinePackage.supportsGatewayUpgrade(next, current)
                 : DataEaseOfflinePackage.supportsGatewayUpgrade(current, next);
         boolean v2Gateway = gateway && DataEaseOfflinePackage.v2GatewayRelease(rollback ? current : next);
         if (!before.keySet().equals(after.keySet()))
             throw new IllegalArgumentException("两份离线包的配套服务不同，无法原地升级。");
+        var changes = new ArrayList<String>();
         for (var entry : before.entrySet()) {
             String service = entry.getKey();
             var image = entry.getValue();
@@ -72,14 +75,13 @@ final class OfflineComposeInstaller {
                     && !(gateway && service.equals("apisix")) && !(v2Gateway && service.equals("api"))
                     && (!Objects.equals(image.get("reference"), replacement.get("reference"))
                         || !Objects.equals(image.get("id"), replacement.get("id")))) {
-                if ("apisix".equals(service))
-                    throw new IllegalArgumentException("不支持此 APISIX 版本变更（"
-                            + image.get("reference") + " → " + replacement.get("reference") + "）。请使用原厂离线升级流程。");
                 String name = service.equals(mysql) ? "内置 MySQL" : service.equals("api") ? "截图服务" : service;
-                throw new IllegalArgumentException("此次版本变更涉及 " + name + " 镜像（"
-                        + image.get("reference") + " → " + replacement.get("reference") + "），请使用 DataEase 原厂离线升级流程。");
+                changes.add(name + "（" + image.get("reference") + " → " + replacement.get("reference")
+                        + (Objects.equals(image.get("reference"), replacement.get("reference")) ? "，镜像 ID 不同" : "") + "）");
             }
         }
+        if (!changes.isEmpty())
+            throw new IllegalArgumentException("以下组件变更未验证升级与回退，请使用原厂流程：" + String.join("、", changes));
         if (!patch) verifyDeploymentInputs(deploymentInputs(current, gateway, v2Gateway), deploymentInputs(next, gateway, v2Gateway));
         verifyVendorRuntime(current, next, instance, credentials, rollback, gateway);
         if (gateway && !rollback) {
@@ -221,7 +223,9 @@ final class OfflineComposeInstaller {
 
     @SuppressWarnings("unchecked")
     String requireInstallSpace(Map<String, Object> pkg, Map<String, Object> instance, Map<String, String> credentials,
-            String directory, boolean bootstrap) throws Exception {
+            String directory, OfflineDockerRuntime.Plan runtime) throws Exception {
+        boolean bootstrap = runtime.bootstrap();
+        boolean scripted = VendorInstaller.ordinary(instance);
         Path content = Path.of(text(pkg, "contentRoot", ""));
         boolean external = "external".equals(instance.get("dbMode"));
         var images = (Map<String, Map<String, Object>>) pkg.get("images");
@@ -233,7 +237,7 @@ final class OfflineComposeInstaller {
         Map<String, String> local = bootstrap ? Map.of() : inspectImages(instance, credentials, required);
         for (var image : required) {
             if (imageMatches(local, image, text(pkg, "arch", ""))) continue;
-            if (instance.containsKey("sameHostSourceProject") && local.containsKey(image.get("reference")))
+            if ((instance.containsKey("sameHostSourceProject") || Boolean.TRUE.equals(instance.get("independentInstall"))) && local.containsKey(image.get("reference")))
                 throw new IllegalArgumentException("同机目标存在同名但摘要不同的镜像。请先核对 V2 和 V3 离线包，不能覆盖源端镜像。");
             archives.putIfAbsent(text(image, "archive", ""), image.get("dockerLoadBytes"));
         }
@@ -242,11 +246,14 @@ final class OfflineComposeInstaller {
         if (bootstrap) {
             String root = host.capture(instance, credentials, "if test -d /var/lib/docker; then echo /var/lib/docker; else echo /var/lib; fi");
             docker.add(new UpgradeCapacity.Demand(path(root.strip()), "新 Docker 镜像盘", sizes.load()));
-            docker.add(new UpgradeCapacity.Demand("/opt", "离线运行时", 512 * UpgradeCapacity.MIB));
+            docker.add(new UpgradeCapacity.Demand(scripted && runtime.mode() == OfflineDockerRuntime.Mode.INSTALL ? "/usr/bin" : "/opt", "离线运行时", 512 * UpgradeCapacity.MIB));
         } else docker.addAll(UpgradeCapacity.dockerDemand(host, instance, credentials, sizes.load()));
+        if (runtime.mode() == OfflineDockerRuntime.Mode.COMPOSE)
+            docker.add(new UpgradeCapacity.Demand("/usr/bin", "离线 Compose", 128 * UpgradeCapacity.MIB));
         var importing = new ArrayList<>(docker);
-        importing.add(new UpgradeCapacity.Demand("/tmp", "镜像中转", Math.max(sizes.transfer(),
-                (bootstrap ? 512 : 64) * UpgradeCapacity.MIB)));
+        long staging = scripted ? 2 * VendorInstaller.stagingBytes(pkg, runtime.mode()) : 0;
+        importing.add(new UpgradeCapacity.Demand("/tmp", "安装文件与镜像中转", Math.max(staging, Math.max(sizes.transfer(),
+                (bootstrap ? 512 : 64) * UpgradeCapacity.MIB))));
         var deploying = new ArrayList<>(docker);
         // Plan for a fresh MySQL data directory, application configuration and initial logs.
         deploying.add(new UpgradeCapacity.Demand(directory, external ? "安装目录与应用日志" : "安装目录与数据库初始化",
@@ -319,10 +326,12 @@ final class OfflineComposeInstaller {
 
     void checkDirectory(Map<String, Object> config, Map<String, String> credentials, String target,
             boolean claim) throws Exception {
+        if (host.capture(config, credentials, ExecutionService.writableAncestor(target)).isBlank())
+            throw new IllegalArgumentException("安装目录不可写或含符号链接。");
         String result = host.capture(config, credentials, "umask 077; d=" + quote(target)
                 + "; if [ -L \"$d\" ]; then echo occupied; elif [ -e \"$d\" ] && "
                 + "{ [ ! -d \"$d\" ] || ! entries=$(ls -A -- \"$d\") || [ -n \"$entries\" ]; }; then echo occupied; "
-                + (claim ? "elif ! mkdir -p -- \"$d\" || [ -L \"$d\" ] || ! mkdir -- \"$d/.ops-install-claim\"; then echo denied; " : "")
+                + (claim ? "elif ! mkdir -p -- \"$d\" || [ -L \"$d\" ] || [ \"$(cd -- \"$d\" && pwd -P)\" != \"$d\" ] || ! mkdir -- \"$d/.ops-install-claim\"; then echo denied; " : "")
                 + "else echo ready; fi");
         if (!"ready".equals(result.strip()))
             throw OperationDiagnostic.failure("核对安装目录", "独立安装目录",
@@ -387,7 +396,8 @@ final class OfflineComposeInstaller {
                 }
             }
         }
-        if (!upgrade) checkDirectory(config, credentials, target, false);
+        boolean scripted = !upgrade && VendorInstaller.ordinary(config) && "install".equals(config.get("operationPurpose"));
+        if (!upgrade && !scripted) checkDirectory(config, credentials, target, false);
         String remote = "/tmp/deops-offline-" + UUID.randomUUID();
         host.run(config, credentials, "umask 077; mkdir " + quote(remote), line -> {});
         try {
@@ -418,7 +428,7 @@ final class OfflineComposeInstaller {
                 var image = entry.getValue();
                 if (imageMatches(local, image, arch)) reused.add(entry.getKey());
                 else {
-                    if ((vendorRelease || config.containsKey("sameHostSourceProject")) && local.containsKey(image.get("reference")))
+                    if ((vendorRelease || config.containsKey("sameHostSourceProject") || Boolean.TRUE.equals(config.get("independentInstall"))) && local.containsKey(image.get("reference")))
                         throw new IllegalStateException("目标服务器上的同名镜像与离线包不一致，已停止加载。");
                     archives.computeIfAbsent(text(image, "archive", ""), key -> new ArrayList<>()).add(entry.getKey());
                 }
@@ -498,15 +508,25 @@ final class OfflineComposeInstaller {
                 Map<String, Object> services = (Map<String, Object>) cfg.get("services");
                 Map<String, Object> app =
                         (Map<String, Object>) services.get(config.get("applicationService"));
+                String service = text(config, "applicationService", "");
                 app.put("image", appImage.get("reference"));
                 app.put("pull_policy", "never");
-                cfg.remove("_composeFile");
-                cfg.remove("_composeFiles");
-                upload(
-                        config,
-                        credentials,
-                        communityCompose(content, cfg, text(config, "applicationService", "")),
-                        target + "/" + config.get("composeFile"));
+                if (Boolean.TRUE.equals(cfg.get("_vendorCommunity"))) {
+                    // Keep the vendor's main and MySQL files separate when upgrading.
+                    Map<String, Object> release = Map.of("services", Map.of(service,
+                            Map.of("image", appImage.get("reference"), "pull_policy", "never")));
+                    upload(config, credentials, communityCompose(content, release, service),
+                            target + "/" + ComposeManager.RELEASE_OVERRIDE);
+                    updateVendorDectl(config, credentials, target);
+                } else {
+                    cfg.keySet().removeIf(key -> key.startsWith("_"));
+                    upload(config, credentials, communityCompose(content, cfg, service),
+                            target + "/" + config.get("composeFile"));
+                }
+            } else if (scripted) {
+                boolean directEtcd = !enterprise.isEmpty() && Boolean.TRUE.equals(enterprise.get("etcd").get("directEtcd"));
+                finishVendorInstall(pkg, config, credentials, content, target, generation, !enterprise.isEmpty(), directEtcd);
+                log.accept("已读取原厂安装结果，正在核对镜像、服务和挂载。");
             } else {
                 checkDirectory(config, credentials, target, true);
                 progress.directoryClaimed();
@@ -542,15 +562,19 @@ final class OfflineComposeInstaller {
                     : "部署配置、内置资源和数据库驱动已准备完成。");
             progress.start(verifyEnvironmentStage(upgrade, external), 75);
             if (!upgrade) {
-                String dbService = external ? "" : enterprise.isEmpty() ? "mysql" : text(config, "databaseService", "");
+                String dbService = external ? "" : enterprise.isEmpty() && !scripted ? "mysql" : text(config, "databaseService", "");
                 config.put("databaseService", dbService);
                 config.put("composeFile", "docker-compose.yml");
-                if (!enterprise.isEmpty()) {
+                if (scripted || !enterprise.isEmpty()) {
                     Map<String, Object> expectedImages = new LinkedHashMap<>();
                     expectedImages.put("dataease", appImage.get("reference"));
                     if (!external) expectedImages.put(dbService, dbImage.get("reference"));
                     enterprise.forEach((name, image) -> expectedImages.put(name, image.get("reference")));
                     compose.validateVendorDeployment(config, credentials, expectedImages);
+                    if (scripted) config.put("installProject", config.get("composeProject"));
+                    installVendorDectl(config, credentials, target);
+                } else if (config.containsKey("sameHostSourceProject")) {
+                    host.run(config, credentials, "umask 077; mkdir -p -- " + quote(target + "/bin"), line -> {});
                     installVendorDectl(config, credentials, target);
                 }
             }
@@ -711,7 +735,7 @@ final class OfflineComposeInstaller {
                         "--character-set-server=utf8mb4",
                         "--collation-server=utf8mb4_0900_ai_ci",
                         "--max-allowed-packet=67108864"));
-        String project = "deops-" + UUID.randomUUID().toString().substring(0, 12);
+        String project = text(config, "composeProject", "deops-" + UUID.randomUUID().toString().substring(0, 12));
         Map<String, Object> deployment = new LinkedHashMap<>();
         deployment.put("name", project);
         Map<String, Object> services = new LinkedHashMap<>();
@@ -755,24 +779,115 @@ final class OfflineComposeInstaller {
     private void installVendorDectl(Map<String, Object> config, Map<String, String> credentials,
             String target) throws Exception {
         boolean sameHost = config.containsKey("sameHostSourceProject");
-        if (!sameHost) compose.checkVendorDectlDestination(config, credentials);
+        boolean stale = !sameHost && compose.checkVendorDectlDestination(config, credentials);
         String launcher = target + "/bin/dectl";
         host.run(config, credentials, "umask 077; mkdir -p " + quote(target + "/.ops-runtime"), line -> {});
+        if (stale) uploadText(config, credentials, target, ".ops-runtime/dectl-link.bak", launcher + "\n");
+        if (config.containsKey("installClaim") && !stale) config.put("installDectl", true);
         updateVendorDectl(config, credentials, target);
         uploadText(config, credentials, target, ".ops-runtime/compose-project", text(config, "composeProject", "") + "\n");
         host.run(config, credentials, "chmod 700 " + quote(launcher)
-                + (sameHost ? "" : HostCommands.managedLocal(config)
-                        ? " && " + HostCommands.localDectl(target, "link") : " && ln -s -- " + quote(launcher) + " /usr/local/bin/dectl"), line -> {});
+                + (sameHost || config.containsKey("peerDirectory") ? "" : HostCommands.managedLocal(config)
+                        ? " && " + HostCommands.localDectl(target, stale ? "verify-link" : "link")
+                        : stale ? " && test \"$(readlink -- /usr/local/bin/dectl)\" = " + quote(launcher)
+                        : " && ln -s -- " + quote(launcher) + " /usr/local/bin/dectl"), line -> {});
+    }
+
+    void prepareNativeLauncher(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        String root = path(text(instance, "path", ""));
+        String dir = root + "/.ops-runtime";
+        host.run(instance, credentials, "umask 077; test ! -L " + quote(dir) + " && mkdir -p -- " + quote(dir), line -> {});
+        uploadText(instance, credentials, root, ".ops-runtime/native-project", text(instance, "composeProject", "") + "\n");
+        updateVendorDectl(instance, credentials, root);
     }
 
     private void updateVendorDectl(Map<String, Object> config, Map<String, String> credentials, String target) throws Exception {
-        String launcher = target + "/bin/dectl", staged = launcher + "-" + UUID.randomUUID();
+        String launcher = target + (Boolean.TRUE.equals(config.get("nativeInstallation")) ? "/.ops-runtime/dectl" : "/bin/dectl");
+        String staged = launcher + "-" + UUID.randomUUID();
         try (var resource = OfflineComposeInstaller.class.getResourceAsStream("/operations/vendor-dectl.sh")) {
             if (resource == null) throw new IllegalStateException("离线部署的 dectl 命令缺失。");
             upload(config, credentials, resource.readAllBytes(), staged);
         }
         host.run(config, credentials, "chmod 700 " + quote(staged) + " && mv -fT -- "
                 + quote(staged) + " " + quote(launcher), line -> {});
+    }
+
+    // Keep the script's generated Compose files intact on standard paths. Apply only
+    // explicit user settings, managed credentials and the minimal runtime metadata.
+    private void finishVendorInstall(Map<String, Object> pkg, Map<String, Object> config, Map<String, String> c,
+            Path content, String target, String generation, boolean enterprise, boolean directEtcd) throws Exception {
+        boolean external = "external".equals(config.get("dbMode"));
+        boolean v2 = generation.equals("2.0");
+        Path vendor = content.resolve("dataease");
+        var env = VendorInstaller.variables(pkg, config, c);
+        var files = VENDOR_COMPOSE_FILES.stream()
+                .filter(file -> enterprise || file.equals("docker-compose.yml") || file.equals("docker-compose-mysql.yml"))
+                .filter(file -> !external || !file.equals("docker-compose-mysql.yml")).toList();
+        config.put("composeFiles", files);
+        String prefix = v2 ? "DE_MYSQL_" : "DE_DB_";
+        StringBuilder extra = new StringBuilder();
+        if (enterprise) {
+            extra.append("DE_OPS_VENDOR_COMPOSE=true\n");
+            String key = deploymentSecret();
+            env.put("DE_APISIX_KEY", key);
+            extra.append("DE_APISIX_KEY=").append(key).append('\n');
+            String asset = DataEaseOfflinePackage.APISIX_CONFIG;
+            uploadText(config, c, target, asset, Files.readString(vendor.resolve(asset)).replace("DE_APISIX_KEY", key));
+            var assets = DataEaseOfflinePackage.gatewayAssets(vendor).stream()
+                    .map(file -> quote(target + "/" + file)).toList();
+            host.run(config, c, "chmod 644 " + String.join(" ", assets), line -> {});
+        } else {
+            env.put("DE_APISIX_KEY", "DE_APISIX_KEY");
+            extra.append("DE_OPS_VENDOR_COMMUNITY=true\nCOMPOSE_PROJECT_NAME=deops-")
+                    .append(UUID.randomUUID().toString(), 0, 12).append('\n');
+        }
+        if (!Path.of(target).getFileName().toString().equals("dataease" + generation)) {
+            extra.append("DE_OPS_INSTALL_DIR=").append(target).append('\n');
+            for (String file : files) {
+                String yaml = host.capture(config, c, "cat -- " + quote(target + "/" + file));
+                uploadText(config, c, target, file, yaml.replace("${DE_BASE}/dataease" + generation, "${DE_OPS_INSTALL_DIR}") + "\n");
+            }
+        }
+        if (external) {
+            for (String field : List.of(prefix + "USER", prefix + "PASSWORD")) {
+                extra.append(field).append("='").append(dotenvValue(env.get(field))).append("'\n");
+                env.put(field, json.writeValueAsString(env.get(field)));
+            }
+        } else {
+            var defaults = DataEaseOfflinePackage.vendorEnvironment(content.resolve("install.conf"));
+            String name = prefix + (v2 ? "DB" : "DATABASE");
+            if (!Objects.equals(env.get(name), defaults.get(name)))
+                writeBuiltinMysqlFiles(config, c, vendor, target, env, env.get(name), defaults.get(name));
+            else host.run(config, c, "cd " + quote(target) + " && chmod 755 bin/mysql && chmod 644 bin/mysql/init.sql conf/my.cnf",
+                    line -> {});
+        }
+        if (external) {
+            uploadText(config, c, target, "conf/application.yml",
+                    renderVendorTemplate(vendor.resolve("templates/application.yml"), env));
+            if (!v2)
+                uploadText(config, c, target, "conf/application-mysql.yml",
+                        renderVendorTemplate(vendor.resolve("templates/jpa/application-mysql.yml"), env));
+        } else if (enterprise) {
+            // Patch only the vendor's literal gateway placeholder in its rendered file.
+            String rendered = host.capture(config, c, "cat -- " + quote(target + "/conf/application.yml"));
+            if (rendered.contains("DE_APISIX_KEY"))
+                uploadText(config, c, target, "conf/application.yml",
+                        rendered.replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY")) + "\n");
+        }
+        if (!enterprise && c.containsKey("initialAdminPassword"))
+            upload(config, c, json.writeValueAsBytes(Map.of("pwd", c.get("initialAdminPassword"),
+                    "tokenSecret", deploymentSecret())), target + "/conf/substitule.json");
+        // Preserve the synchronization secret and any additional variables generated by this release.
+        uploadText(config, c, target, ".ops-install-claim/managed.env", extra.toString());
+        host.run(config, c, "cd " + quote(target) + " && umask 077 && grep -Ev '^("
+                + (external ? prefix + "(USER|PASSWORD)|" : "")
+                + "DE_APISIX_KEY|DE_OPS_.*|COMPOSE_PROJECT_NAME)=' .env >.ops-install-claim/install.env"
+                + " && cat .ops-install-claim/managed.env >>.ops-install-claim/install.env"
+                + " && mv -f .ops-install-claim/install.env .env && rm .ops-install-claim/managed.env", line -> {});
+        if (directEtcd) {
+            createInstanceOverride(config, c, target, files, false, true);
+            host.run(config, c, "echo DE_OPS_DIRECT_ETCD=true >>" + quote(target + "/.env"), line -> {});
+        }
     }
 
     private void createVendorDeployment(Map<String, Object> config, Map<String, String> c,
@@ -885,6 +1000,7 @@ final class OfflineComposeInstaller {
             config.put("dbPort", 3306);
         }
         boolean sameHost = config.containsKey("sameHostSourceProject");
+        sameHost |= Boolean.TRUE.equals(config.get("independentInstall"));
         if (sameHost || directEtcd) {
             createInstanceOverride(config, c, target, files, sameHost, directEtcd);
             if (directEtcd) env.put("DE_OPS_DIRECT_ETCD", "true");
@@ -962,15 +1078,15 @@ final class OfflineComposeInstaller {
 
     private static void addSameHostAliases(Map<?, ?> services, String project,
             Map<String, Map<String, Object>> definitions) {
-        if (!project.matches("deops-v3-[a-f0-9]{12}"))
-            throw new IllegalArgumentException("无法确认独立的 V3 Compose 项目。");
+        if (!project.matches("deops-(v3|extra)-[a-f0-9]{12}"))
+            throw new IllegalArgumentException("无法确认独立的 Compose 项目。");
         for (var entry : services.entrySet()) {
             String service = String.valueOf(entry.getKey());
             if (!service.matches("[a-z0-9_-]+") || !(entry.getValue() instanceof Map<?, ?> definition)
                     || !(definition.get("networks") instanceof Map<?, ?> networks) || networks.size() != 1)
-                throw new IllegalArgumentException("V3 离线包的网络配置不支持同机迁移。");
+                throw new IllegalArgumentException("离线包的网络配置不支持在同机创建独立部署。");
             String alias = text(definition, "container_name", service);
-            if (!alias.matches("[a-zA-Z0-9_.-]+")) throw new IllegalArgumentException("V3 容器网络别名无效。");
+            if (!alias.matches("[a-zA-Z0-9_.-]+")) throw new IllegalArgumentException("容器网络别名无效。");
             definitions.put(service, Map.of("container_name", project + "-" + service,
                     "networks", Map.of(String.valueOf(networks.keySet().iterator().next()), Map.of("aliases", List.of(alias)))));
         }
@@ -1215,6 +1331,14 @@ final class OfflineComposeInstaller {
         host.run(i, c, "test ! -L " + quote(target + "/data") + " && test ! -L " + directory
                 + " && mkdir -p -- " + directory, line -> {});
         Path source = drivers.get(0);
+        if (VendorInstaller.ordinary(i)) {
+            String file = quote(target + "/data/driver/" + name);
+            if ("present".equals(host.capture(i, c, "if test -f " + file + "; then printf present; fi"))) {
+                verifyCopy(i, c, MediaService.packageFileDigest(pkg, content.relativize(source).toString()),
+                        target + "/data/driver/" + name);
+                return;
+            }
+        }
         String stage = target + "/data/driver/.ops-driver-" + UUID.randomUUID();
         try {
             host.upload(i, c, source, stage);
@@ -1442,7 +1566,7 @@ final class OfflineComposeInstaller {
         return "gosu".equals(process.strip()) ? id + "/" + state.get("StartedAt") : "";
     }
 
-    private static int port(Map<String, Object> i, String key, int fallback) {
+    static int port(Map<String, Object> i, String key, int fallback) {
         int value = Integer.parseInt(text(i, key, String.valueOf(fallback)));
         if (value < 1 || value > 65535) throw new IllegalArgumentException("端口须为1–65535");
         return value;

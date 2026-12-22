@@ -15,7 +15,10 @@ points_to() { [[ -L "$1" && "$(readlink -- "$1")" == "$2" ]]; }
 source_command() {
     local file=$1
     if [[ -L "$file" ]]; then
-        points_to "$file" "$source_root/bin/dectl"
+        points_to "$file" "$source_root/bin/dectl" ||
+            { points_to "$file" "$source_root/.ops-runtime/dectl" &&
+                [[ -f "$source_root/.ops-runtime/native-project" && ! -L "$source_root/.ops-runtime/native-project" &&
+                    "$(sha256sum -- "$source_root/.ops-runtime/dectl" | cut -d' ' -f1)" == "$expected" ]]; }
         return
     fi
     [[ -f "$file" && -x "$file" && "$source_root" == */dataease2.0 ]] &&
@@ -28,13 +31,48 @@ target_command() {
     # supervisor took over local uninstall archiving.
     local digest
     digest=$(sha256sum -- "$target" | cut -d' ' -f1) || return 1
-    [[ "$digest" == "$expected" || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
+    [[ "$digest" == "$expected" || "$digest" == f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737 || "$digest" == 60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
        "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
 }
 
 [[ -d "$bin" && -w "$bin" ]] || result denied
 if exists "$system/dectl" && ! points_to "$system/dectl" /usr/local/bin/dectl; then
     result occupied
+fi
+if [[ "$action" == check-native || "$action" == adopt-native ]]; then
+    # Never execute the existing command. Keep it in the host bin directory.
+    [[ "$target_root" =~ ^(/[^/]+)+/dataease[23]\.0$ && "$project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || result invalid
+    runtime=$target_root/.ops-runtime
+    target=$runtime/dectl
+    [[ -d "$target_root" && ! -L "$target_root" && ! -L "$runtime" ]] || result invalid
+    old=$bin/.$project.dectl-native
+    if points_to "$link" "$target"; then
+        [[ -f "$old" && ! -L "$old" && -f "$target" && ! -L "$target" &&
+           "$(sha256sum -- "$target" | cut -d' ' -f1)" == "$expected" &&
+           "$(cat -- "$runtime/native-project")" == "$project" ]] || result invalid
+        result managed
+    fi
+    [[ -f "$link" && ! -L "$link" && -x "$link" && ! -L "$old" ]] || result occupied
+    if exists "$old" && [[ ! "$link" -ef "$old" ]]; then result occupied; fi
+    grep -Fqx -- "DE_BASE=${target_root%/*}" "$link" &&
+        grep -Fqx -- 'DE_RUNNING_BASE=${DE_BASE}/'"${target_root##*/}" "$link" || result occupied
+    if [[ "$action" == check-native ]]; then
+        sha256sum -- "$link" | cut -d' ' -f1
+        exit 0
+    fi
+    [[ -f "$target" && ! -L "$target" && ! -L "$runtime/native-project" &&
+        "$(sha256sum -- "$target" | cut -d' ' -f1)" == "$expected" &&
+        "$(cat -- "$runtime/native-project")" == "$project" ]] || result invalid
+    stage=$(mktemp -d "$bin/.native-XXXXXXXX")
+    trap 'rm -f -- "$stage/dectl"; rmdir -- "$stage"' EXIT
+    ln -s -- "$target" "$stage/dectl"
+    # Recheck the exact approved original after staging, including a retry after interruption.
+    [[ "${8:-}" =~ ^[a-f0-9]{64}$ ]] || result invalid
+    if ! exists "$old"; then ln -- "$link" "$old" || result occupied; fi
+    [[ "$old" -ef "$link" && ! -L "$old" && "$(sha256sum -- "$old" | cut -d' ' -f1)" == "$8" ]] ||
+        { rm -f -- "$old"; result occupied; }
+    if ! mv -Tf -- "$stage/dectl" "$link"; then rm -f -- "$old"; result denied; fi
+    result managed
 fi
 if [[ "$action" == check ]]; then
     if exists "$link" && ! source_command "$link" && ! points_to "$link" "$target"; then

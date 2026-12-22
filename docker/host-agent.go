@@ -520,6 +520,22 @@ func local(w http.ResponseWriter, r *http.Request) {
 		dir := roots[parts[3]]
 		target := dir + "/bin/dectl"
 		switch parts[4] {
+		case "check-native", "adopt-native":
+			expected := r.URL.Query().Get("project")
+			if !regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,62}$").MatchString(expected) {
+				break
+			}
+			original := r.URL.Query().Get("original")
+			if parts[4] == "adopt-native" && !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(original) {
+				break
+			}
+			cmd := exec.Command("/usr/local/sbin/de-migration-dectl", parts[4], dir, dir, expected, dectlHash,
+				private+"/host-bin", private+"/system-bin", original)
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			if data, err := cmd.Output(); err == nil {
+				w.Write(data)
+				return
+			}
 		case "check-migration", "promote", "restore", "remove-new":
 			// Only the immutable image helper can move the host's dectl entry.
 			// Never accept a script, executable, digest or filesystem path from the caller.
@@ -537,7 +553,22 @@ func local(w http.ResponseWriter, r *http.Request) {
 				w.Write(data)
 				return
 			}
-		case "link":
+		case "destination":
+			if _, err := os.Lstat(private + "/system-bin/dectl"); !os.IsNotExist(err) {
+				fmt.Fprint(w, "occupied")
+			} else if _, err := os.Lstat(link); os.IsNotExist(err) {
+				fmt.Fprint(w, "available")
+			} else if dest, err := os.Readlink(link); err == nil && dest == target && bound(dir, target) {
+				if _, err := os.Lstat(target); os.IsNotExist(err) {
+					fmt.Fprint(w, "stale")
+				} else {
+					fmt.Fprint(w, "occupied")
+				}
+			} else {
+				fmt.Fprint(w, "occupied")
+			}
+			return
+		case "link", "verify-link":
 			if !bound(dir, target) {
 				refuse(w, http.StatusConflict, "DECTL", "MOUNT")
 				return
@@ -546,6 +577,12 @@ func local(w http.ResponseWriter, r *http.Request) {
 			if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != dectlHash {
 				refuse(w, http.StatusConflict, "DECTL", "SCRIPT")
 				return
+			}
+			if parts[4] == "verify-link" {
+				if dest, err := os.Readlink(link); err == nil && dest == target {
+					return
+				}
+				break
 			}
 			if err = os.Symlink(target, link); err == nil {
 				return

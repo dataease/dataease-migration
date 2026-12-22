@@ -217,8 +217,11 @@ export function OperationLimits({ instance }) {
   const labels = { backup: "数据与整体备份", deployment: "单机部署", sameHost: "同机新建 V3", upgrade: "平台升级" };
   const limits = Object.entries(instance.operationLimits || {}).filter(([key, value]) => labels[key] && value);
   const services = instance.detectedServices;
-  if (!limits.length && !services?.length) return null;
-  return (
+  if (!limits.length && !services?.length && !instance.mysqlPublication && !instance.readOnlyReason && !instance.auxiliaryServices?.length) return null;
+  return (<>
+    {instance.auxiliaryServices?.length > 0 && <Notice>以下额外服务不受平台管理。{instance.auxiliaryServices.join("、")}</Notice>}
+    {instance.readOnlyReason && <Notice tone="amber">只读接入。{instance.readOnlyReason}</Notice>}
+    {instance.mysqlPublication && <Notice tone="amber">{instance.mysqlPublication}</Notice>}
     <details className="instance-capabilities">
       <summary>{services?.length ? `Compose 服务 ${instance.serviceCount} 项` : "操作条件"}
         {limits.length > 0 && <span> · {limits.map(([key]) => labels[key]).join("、")}受限</span>}
@@ -226,6 +229,7 @@ export function OperationLimits({ instance }) {
       {services?.length > 0 && <div>{services.join("、")}{services.length < instance.serviceCount ? " 等" : ""}</div>}
       {limits.map(([key, reason]) => <div key={key}><b>{labels[key]}</b>　{reason}</div>)}
     </details>
+    </>
   );
 }
 

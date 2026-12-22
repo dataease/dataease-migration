@@ -50,7 +50,7 @@ import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
-import { backupInstanceId, backupProtection, backupStatusLabel, canRebuildFromBackup, date, matchesEnterpriseSource, restoreOptions } from "./backupProtection";
+import { backupInstanceId, backupProtection, backupStatusLabel, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
 function InstanceProtection({ instance, backups }) {
   const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
@@ -80,8 +80,7 @@ function healthExport(item) {
   };
 }
 
-const wholeRecoveryPoint = (backup, instance) => canRebuildFromBackup(backup) && backup.arch === instance.arch
-  && !matchesEnterpriseSource(backup, instance);
+const wholeRecoveryPoint = (backup, instance) => canRebuildFromBackup(backup) && backup.arch === instance.arch;
 const menus = [
   ["overview", "运维概览", "overview"],
   ["instances", "实例管理", "server"],
@@ -1439,6 +1438,7 @@ export default function App() {
                               .map(
                                 (value) =>
                                   ({
+                                    archive: "仅入库（未验证部署）",
                                     install: "安装",
                                     upgrade: "升级",
                                     restore: "恢复",
@@ -1780,6 +1780,10 @@ export default function App() {
                     )}
                   </div>
                   <div className="instance-action-row instance-maintenance-actions" role="group" aria-label="版本与服务">
+                    {item.canInstallAlongside && !item.archivedByMigrationTo && (
+                      <Button small icon="add" disabled={locked}
+                        onClick={() => start("install", null, null, id, undefined, undefined, { ...options, additionalInstall: true })}>同机另装</Button>
+                    )}
                     <Button small icon="upgrade" disabled={locked}
                       onClick={() => start("upgrade", item, undefined, undefined, undefined, undefined, options)}>离线升级</Button>
                     {!item.archivedByMigrationTo && (
@@ -1840,7 +1844,7 @@ export default function App() {
                   </option>)}
                 </Select>
               </Field>
-            ) : <Notice>暂无与此服务器匹配的整体备份。企业版异机重建需要暂停写入的整体备份和另一台服务器。</Notice>}
+            ) : <Notice>暂无与此服务器匹配的整体备份。企业版重建需要暂停写入后创建的整体备份。</Notice>}
           </Modal>
         );
       })()}
@@ -1889,7 +1893,7 @@ export default function App() {
               ["校验结果", selectedBackup.status === "版本不一致"
                 ? "文件完整，备份内版本冲突" : selectedBackup.status],
               ...(selectedOptions.existing ? [
-                [selectedBackup.restoreMode === "original-enterprise" ? "原部署还原" : "已有实例还原", selectedOptions.existing],
+                ["已有实例还原", selectedOptions.existing],
                 ["空机重建", selectedOptions.rebuild],
               ] : []),
               [
@@ -1914,7 +1918,9 @@ export default function App() {
           />
           {selectedBackup.restoreMode === "manual" && (
             <Notice>此备份不支持自动还原，校验通过后可导出。
-              {selectedBackup.scope === "整体备份" && selectedBackup.consistent === "online"
+              {selectedBackup.metadataOnly
+                ? "本次仅保存元数据库，独立引擎需另行备份。"
+                : selectedBackup.scope === "整体备份" && selectedBackup.consistent === "online"
                 ? "如需可还原的恢复点，请在原厂企业版实例上创建整体备份，选择「停止应用后备份」。"
                 : "请先核对原部署及网关配置，确认支持自动还原后再创建整体备份。"}
             </Notice>
