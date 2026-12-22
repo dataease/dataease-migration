@@ -33,8 +33,11 @@ export const sameVersion = (a, b) => Boolean(a && b) &&
 
 export function restoreMismatch(backup, item) {
   const enterprise = backup?.restoreMode === "original-enterprise";
-  if (enterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false))
-    return "此备份仅可还原到原部署";
+  if (enterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false)) {
+    if (!canRebuildFromBackup(backup)) return "仅暂停写入的整体备份可覆盖其他实例";
+    if (matchesEnterpriseSource(backup, item) || item.id === backup.instanceId) return "请选其他服务器上的独立实例";
+    if (item.dbMode !== "builtin") return "目标需要内置 MySQL";
+  }
   if (enterprise !== (item.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER)
       || item.deploymentAdapter === "dataease-enterprise-compose-v1")
     return "备份与目标的部署方式不匹配";
@@ -78,11 +81,11 @@ export function restoreOptions(backup, instances, packages) {
   }
   const rebuild = canRebuildFromBackup(backup);
   const media = rebuild && packages.some(item => matchingRestorePackage(backup, item) && readyToRebuild(backup, item));
-  const rebuildLabel = backup.restoreMode === "original-enterprise" ? "异机重建" : "空机重建";
+  const rebuildLabel = "空机重建";
   return {
     available: Boolean(existing || rebuild),
     label: existing && rebuild
-      ? (media ? (original ? "原部署 / 异机" : "已有实例 / 空机") : existing)
+      ? (media ? (original ? "原部署 / 空机" : "已有实例 / 空机") : existing)
       : existing || (rebuild ? (media ? rebuildLabel : "重建需补包") : "无匹配目标"),
     existing: existingDetail,
     rebuild: rebuild ? (media ? `${rebuildLabel} · 已有 ${backup.version} 离线包` : `需上传 ${backup.version} · ${backup.arch} 离线包`)

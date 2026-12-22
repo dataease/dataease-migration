@@ -69,7 +69,7 @@ final class CheckGuidance {
             case "target-port" -> new String[] {"port", "", "修改端口", "为当前服务选择未占用的端口，保留已有服务。"};
             case "single-host" -> new String[] {"target", "", "核对目标", "已安装的环境请先接入。安装新环境请选择空服务器。"};
             case "target-directory" -> new String[] {"configure", "", "核对安装路径", "请使用独立的空目录，不要删除原部署。"};
-            case "same-host" -> new String[] {"target", "", "核对迁移方式", "核对源端内置 MySQL、独立安装目录和 V3 企业版离线包。不满足同机条件时可选择已有独立 V3。"};
+            case "same-host" -> new String[] {"target", "", "核对迁移方式", "核对源端内置 MySQL、独立安装目录和同版本类型的 V3 离线包。外部 MySQL 暂不支持自动迁移。"};
             case "rollback" -> new String[] {"media", "", "核对回退包", "确认当前部署归属及原版本、架构与 SHA-256。无需删除其他文件。"};
             case "restore-media" -> new String[] {"target", "", "核对恢复点", "确认整体备份已校验，版本、架构与目标一致。"};
             case "plugin" -> pluginGuidance(title, String.valueOf(row.get("detail")));

@@ -115,18 +115,19 @@ final class OfflineDockerRuntime {
             """;
     private final HostCommands host;
 
-    enum Mode { REUSE, INSTALL, REPAIR }
+    enum Mode { REUSE, INSTALL, COMPOSE, REPAIR }
 
     record Plan(String identity, String arch, Mode mode, String composeVersion, String runtime) {
         Plan(String identity, String arch, Mode mode, String composeVersion) {
             this(identity, arch, mode, composeVersion, "");
         }
-        boolean bootstrap() { return mode != Mode.REUSE; }
+        boolean bootstrap() { return mode == Mode.INSTALL || mode == Mode.REPAIR; }
 
         String description() {
             return switch (mode) {
                 case REUSE -> "将复用目标主机已有的 Docker 与 Compose " + composeVersion + "。";
                 case INSTALL -> "目标主机未安装 Docker。确认后将从离线包安装主机共用的 Docker 与 Compose，卸载 DataEase 实例时会保留。";
+                case COMPOSE -> "将复用现有 Docker，只安装离线包中的 Compose。";
                 case REPAIR -> "Docker 服务仍在运行，Docker 与 Compose 命令文件缺失。确认安装后会从匹配的离线包补回文件，保留运行中的服务和数据。";
             };
         }
@@ -168,6 +169,9 @@ final class OfflineDockerRuntime {
             if (runtime.isBlank() || runtime.equals("docker-unavailable"))
                 throw new IllegalArgumentException("找到了 Docker，但当前账号无法访问 Docker 服务，请检查服务状态和权限。");
             String version = host.capture(i, c, COMPOSE + " version --short 2>/dev/null || printf compose-missing");
+            if ("compose-missing".equals(version) && VendorInstaller.ordinary(i) && Boolean.TRUE.equals(pkg.get("bundledDocker"))
+                    && "Linux".equals(system[0]) && arch.equals(i.get("arch")) && "0".equals(host.capture(i, c, "id -u")))
+                return new Plan(runtime, arch, Mode.COMPOSE, "");
             if (!supportedCompose(version))
                 throw new IllegalArgumentException("Docker 服务可用，但当前账号找不到可运行的 Compose V2 或更新版本。请为现有 Docker 安装或更新 Compose。");
             return new Plan(runtime, arch, Mode.REUSE, version);
@@ -208,6 +212,9 @@ final class OfflineDockerRuntime {
             return new Plan("machine:" + ready, arch, Mode.REPAIR, "");
         if (!ready.matches("[a-f0-9]{64}"))
             throw new IllegalArgumentException("无法确认目标 Linux 主机身份。");
+        // The vendor installs its runtime under /usr/bin. The special AppArmor
+        // path is only needed for the older, platform-managed runtime layout.
+        if (VendorInstaller.ordinary(i)) return new Plan("machine:" + ready, arch, Mode.INSTALL, "");
         String runc = host.capture(i, c, RUNC_PROBE);
         if (!runc.isEmpty() && !runc.equals("bundled") && !runc.equals("/usr/bin/runc") && !runc.equals("/usr/sbin/runc"))
             throw new IllegalArgumentException("无法安全复用系统 runc。请检查 runc 是否为 root 所有的常规可执行文件，且仅 root 可写。");
@@ -234,6 +241,7 @@ final class OfflineDockerRuntime {
         for (String value : values)
             if (!value.matches("[a-zA-Z0-9 ._()+~-]{1,96}")) return plan.description();
         String system = "系统 " + values[0] + "，内核 " + values[1];
+        if (plan.mode() == Mode.COMPOSE) return plan.description();
         if (plan.bootstrap()) {
             String hint = switch (plan.runtime()) {
                 case "" -> "";

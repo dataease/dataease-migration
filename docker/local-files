@@ -51,7 +51,9 @@ case "$action" in
         absent "$previous"
         [[ "$(stat -c %u -- "$next")" == "$app" ]]
         trap 'rm -rf -- "$next"' EXIT
-        chown -hR -- 1001:0 "$next/data"
+        real_dir "$gateway"
+        real_dir "$gateway/data"
+        chown -hR --reference="$gateway/data" -- "$next/data"
         find "$next/data" -type d -exec chmod 700 -- {} +
         find "$next/data" -type f -exec chmod 600 -- {} +
         chmod 777 -- "$next"

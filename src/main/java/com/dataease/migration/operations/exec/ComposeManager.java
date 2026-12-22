@@ -39,6 +39,15 @@ public class ComposeManager {
     private final HostCommands host;
     private final ObjectMapper json;
 
+    private int startupTimeout = 240;
+
+    @org.springframework.beans.factory.annotation.Value("${operations.startup-timeout-seconds:240}")
+    void configureStartupTimeout(int seconds) {
+        if (seconds < 30 || seconds > 3600)
+            throw new IllegalArgumentException("OPERATIONS_STARTUP_TIMEOUT_SECONDS 应为 30 至 3600 秒。");
+        startupTimeout = seconds;
+    }
+
     public ComposeManager(HostCommands host, ObjectMapper json) {
         this.host = host;
         this.json = json;
@@ -108,7 +117,11 @@ public class ComposeManager {
                 throw new IllegalArgumentException("缺少实例的 Compose 覆盖配置，请恢复安装目录下的 " + INSTANCE_OVERRIDE + "。");
             files.add(INSTANCE_OVERRIDE);
         }
-        if ("true".equals(environment.get("DE_OPS_VENDOR_COMPOSE")) && exists(i, c, path + "/" + RELEASE_OVERRIDE))
+        boolean vendorCommunity = "true".equals(environment.get("DE_OPS_VENDOR_COMMUNITY"))
+                && "community".equals(environment.get("DE_INSTALL_MODE"));
+        if (exists(i, c, path + "/" + RELEASE_OVERRIDE) && (vendorCommunity
+                || "true".equals(environment.get("DE_OPS_VENDOR_COMPOSE"))
+                || exists(i, c, path + "/.ops-runtime/native-project")))
             files.add(RELEASE_OVERRIDE);
         String flags = String.join(" ", files.stream().map(name -> "-f " + quote(name)).toList());
         String output = OperationDiagnostic.at("解析 Docker Compose 配置", COMPOSE_CONFIG_CHECK, () ->
@@ -133,6 +146,7 @@ public class ComposeManager {
                     "Compose 返回的内容不是有效的 JSON 配置。", "请核对 Compose 版本，以及其输出中是否混入了其他信息。");
         }
         config.put("_composeFile", file);
+        if (vendorCommunity) config.put("_vendorCommunity", true);
         config.put("_composeFiles", files);
         if (("true".equals(environment.get("DE_OPS_VENDOR_COMPOSE"))
                 || DataEaseOfflinePackage.ADAPTER.equals(i.get("deploymentAdapter")))
@@ -171,7 +185,7 @@ public class ComposeManager {
         }
         long mysql = services.values().stream().filter(value -> value instanceof Map<?, ?> service
                 && "mysql".equals(imageRepository(service))).count();
-        if (services.size() != roles.size() + 1 || mysql != 1)
+        if (mysql != 1)
             throw OperationDiagnostic.failure("识别企业版服务", "核对单机服务组成和内置 MySQL",
                     "企业版需要 5 个应用及配套服务和 1 个内置 MySQL，当前识别到 " + services.size()
                             + " 个服务，其中 MySQL 有 " + mysql + " 个。",
@@ -255,6 +269,8 @@ public class ComposeManager {
                                 e.getValue() == null
                                         || e.getValue() instanceof String value && value.isBlank());
         secrets.entrySet().removeIf(e -> e.getValue() == null || e.getValue().isBlank());
+        i.put("readOnlyReason", "");
+        i.keySet().removeAll(Set.of("mysqlContainerIp", "databaseRouteVerified", "privateMysql", "entryRequired"));
         i.put("path", path(text(i, "path", "").strip()));
         host.requireLocalAgent(i);
         String path = installationDirectory(i, secrets);
@@ -310,10 +326,10 @@ public class ComposeManager {
         else if (enterprise) i.put("deploymentAdapter", ENTERPRISE_ADAPTER);
         else if (isManagedEnterprise(i)) i.remove("deploymentAdapter");
         String image = text(appCfg, "image", "");
-        String tag = image.substring(image.lastIndexOf(':') + 1).split("@")[0];
-        if (!tag.matches("v?[23]\\.\\d+\\.\\d+") && !tag.equals("dev-v2") && !tag.equals("dev-v3"))
-            throw new IllegalArgumentException("应用镜像缺少可识别精确版本标签");
-        i.put("version", tag.startsWith("v") || tag.startsWith("dev") ? tag : "v" + tag);
+        String reference = image.split("@", 2)[0];
+        String tag = reference.substring(reference.lastIndexOf(':') + 1);
+        boolean pinned = tag.matches("v?[23][.][0-9]+[.][0-9]+") || tag.equals("dev-v2") || tag.equals("dev-v3");
+        i.put("version", !pinned ? "未识别" : tag.startsWith("v") || tag.startsWith("dev") ? tag : "v" + tag);
         i.put("applicationService", app);
         i.put("databaseService", db == null ? "" : db);
         i.remove("databaseImage");
@@ -323,6 +339,12 @@ public class ComposeManager {
         i.put("composeFiles", cfg.get("_composeFiles"));
         i.put("composeProject", cfg.getOrDefault("name", Path.of(path).getFileName().toString()));
         i.put("serviceCount", services.size());
+        var auxiliary = auxiliaryServices(services, app, db, enterprise);
+        i.put("auxiliaryServices", auxiliary);
+        i.put("managedServiceCount", services.size() - auxiliary.size());
+        if (!auxiliary.isEmpty() && !independentServices(services, auxiliary)) {
+            i.put("readOnlyReason", "额外服务与受管服务有依赖或共享挂载，请先核对 Compose。");
+        }
         i.put("detectedServices", services.keySet().stream().filter(name -> name.matches("[a-zA-Z0-9_.-]{1,80}"))
                 .sorted().limit(24).toList());
         i.put("image", image);
@@ -345,9 +367,10 @@ public class ComposeManager {
                         : architecture.matches("(?i)(x86_64|amd64)") ? "x86_64" : "unknown");
         String id = containerId(i, secrets, app);
         boolean running = false;
+        String imageId = "";
         if (!id.isBlank()) {
             Map<String, Object> details = container(i, secrets, id);
-            if (Boolean.TRUE.equals(i.get("nativeInstallation")) &&
+            if ((!pinned || Boolean.TRUE.equals(i.get("nativeInstallation"))) &&
                     (!(details.get("Config") instanceof Map<?, ?> config)
                             || !(config.get("Labels") instanceof Map<?, ?> labels)
                             || !path.equals(labels.get("com.docker.compose.project.working_dir"))
@@ -356,13 +379,33 @@ public class ComposeManager {
                 throw OperationDiagnostic.failure("核对应用容器", "比较安装目录、Compose 项目与容器标签",
                         "找到的 DataEase 容器与所选目录或 Compose 项目不一致。",
                         "请选择启动当前容器时使用的安装目录，检查是否存在同名 Compose 项目。");
+            if (!pinned && text(details, "Image", "").matches("sha256:[a-f0-9]{64}")) {
+                imageId = text(details, "Image", "");
+                String version = host.capture(i, secrets, "docker image inspect --format "
+                        + quote("{{index .Config.Labels \"org.opencontainers.image.version\"}}") + " "
+                        + quote(text(details, "Image", "")) + " 2>/dev/null || true").trim();
+                if (version.matches("v?[23][.][0-9]+[.][0-9]+"))
+                    i.put("version", version.startsWith("v") ? version : "v" + version);
+            }
             running =
                     Boolean.TRUE.equals(
                             ((Map<String, Object>) details.get("State")).get("Running"));
         }
         i.put("status", running ? "运行中" : "已停止");
         if (enterprise) {
-            i.put("port", String.valueOf(gatewayBusinessPort(services).get("published")));
+            var entries = gatewayPorts(services);
+            String choice = text(i, "port", "");
+            boolean proxy = entries.isEmpty() && Boolean.TRUE.equals(i.get("businessProxy"))
+                    && choice.matches("[1-9][0-9]{0,4}") && Integer.parseInt(choice) <= 65535;
+            i.put("businessProxy", proxy);
+            i.put("businessPorts", entries);
+            if (entries.size() == 1) i.put("port", entries.get(0));
+            else if (!entries.contains(choice) && !proxy) {
+                if (!Boolean.TRUE.equals(i.get("_adoption"))) throw new IllegalArgumentException(
+                        "无法确定 APISIX 业务入口，请在连接设置中选择映射或填写本机代理端口。");
+                i.put("entryRequired", true);
+                i.remove("port");
+            }
         } else if (appCfg.get("ports") instanceof List<?> ports && !ports.isEmpty()) {
             i.put("port", publishedBusinessPort(ports, "8100", false).get("published").toString());
         } else if (!i.containsKey("port")) {
@@ -370,6 +413,27 @@ public class ComposeManager {
                     "应用没有发布业务端口，也未识别到企业版 APISIX 网关。",
                     "社区版请核对应用的 ports 配置。企业版请核对 .env 和 docker-compose-apisix.yml。");
         }
+        if ("未识别".equals(i.get("version")) && !imageId.isEmpty()) {
+            String cached = text(draft, "version", "");
+            if (imageId.equals(draft.get("reportedVersionImage")) && cached.matches("v[23][.][0-9]+[.][0-9]+")) {
+                i.put("version", cached);
+            } else if (running && !Boolean.TRUE.equals(i.get("entryRequired")) && !Boolean.TRUE.equals(i.get("businessProxy"))) {
+                try {
+                    var response = host.publishedVersion(i, secrets, businessAddress(i, secrets), Integer.parseInt(text(i, "port", "")));
+                    String version = reportedVersion(response);
+                    if (!version.isBlank() && imageId.equals(host.capture(i, secrets,
+                            "docker image inspect --format '{{.Id}}' -- " + quote(image)).strip())) {
+                        i.put("version", version);
+                        i.put("reportedVersionImage", imageId);
+                    }
+                } catch (Exception unavailable) {
+                    // Version APIs may require authentication. Do not infer a release from a mutable tag.
+                    if (unavailable instanceof InterruptedException) throw unavailable;
+                }
+            }
+        }
+        if ("未识别".equals(i.get("version")))
+            i.put("readOnlyReason", "无法从镜像和应用核实版本。请确认镜像标签或应用版本后重新验证连接。");
         Map<String, String> env = new LinkedHashMap<>();
         if (appCfg.get("environment") instanceof Map<?, ?> e)
             e.forEach(
@@ -566,7 +630,13 @@ public class ComposeManager {
             boolean defaultMysqlPort = false;
             if (DatabaseConnection.isMySqlUrl(jdbc)) {
                 var runtime = DatabaseConnection.fromJdbcUrl(jdbc);
-                i.put("databaseRouteVerified", aliases.contains(runtime.host()));
+                boolean known = aliases.stream().anyMatch(runtime.host()::equalsIgnoreCase);
+                i.remove("mysqlContainerIp");
+                if (!known && runtime.host().matches("(?:[0-9]{1,3}[.]){3}[0-9]{1,3}")) {
+                    i.put("mysqlContainerIp", runtime.host());
+                    known = privateMysqlAddress(i, secrets).equals(runtime.host());
+                }
+                i.put("databaseRouteVerified", known);
                 defaultMysqlPort = runtime.port() == 3306;
             }
             if (dbc.get("environment") instanceof Map<?, ?> e) {
@@ -583,7 +653,7 @@ public class ComposeManager {
             String discoveredHost = text(i, "dbHost", db);
             boolean published = dbc.get("ports") instanceof List<?> ports && !ports.isEmpty()
                     || Boolean.TRUE.equals(dbc.get("publish_all_ports"));
-            boolean privateCommunity = services.size() == 2 && "mysql".equals(imageRepository(dbc))
+            boolean privateCommunity = !enterprise && services.size() - auxiliary.size() == 2 && "mysql".equals(imageRepository(dbc))
                     && !published && Boolean.TRUE.equals(i.get("databaseRouteVerified"));
             if (vendorEnterprise || privateCommunity) {
                 if (!Boolean.TRUE.equals(i.get("databaseRouteVerified")))
@@ -593,9 +663,7 @@ public class ComposeManager {
                 if (!defaultMysqlPort)
                     throw OperationDiagnostic.failure("核对内置 MySQL", "检查应用数据源端口",
                             "应用没有使用内置 MySQL 的 3306 端口。", "请核对 JDBC 连接和容器内的 MySQL 监听端口。");
-                if (published)
-                    throw OperationDiagnostic.failure("核对内置 MySQL", "检查 MySQL 的端口发布配置",
-                            "企业版内置 MySQL 已向宿主机发布端口。", "内置 MySQL 应使用容器网络，请核对 MySQL 服务的 ports 配置。");
+                i.put("mysqlPublication", published ? mysqlPublication(dbc) : "");
                 i.put("privateMysql", true);
                 i.put("dbMode", "builtin");
                 i.put("dbHost", db);
@@ -624,6 +692,7 @@ public class ComposeManager {
         environment.putIfAbsent("engineMode", "unknown");
         environment.putIfAbsent("engineProtection", "unknown");
         i.put("environmentConfig", environment);
+        i.remove("_adoption");
         i.put("supportedDeployment", supportedDeployment(i));
         i.remove("password");
         i.remove("dbPassword");
@@ -631,6 +700,26 @@ public class ComposeManager {
         i.remove("passphrase");
         i.remove("hostKey");
         return new DeploymentInspection(i, cfg, id);
+    }
+
+    private static List<String> auxiliaryServices(Map<String,Object> services, String app, String db, boolean enterprise) {
+        return services.keySet().stream().filter(key -> !key.equals(app) && !key.equals(db)
+                && !(enterprise && ENTERPRISE_SUPPORT.contains(key))).sorted().toList();
+    }
+
+    private static boolean independentServices(Map<String,Object> services, List<String> extra) {
+        for (var entry : services.entrySet()) {
+            if (!(entry.getValue() instanceof Map<?,?> service)) return false;
+            boolean outside = extra.contains(entry.getKey());
+            if (outside && (service.containsKey("volumes") || Boolean.TRUE.equals(service.get("privileged"))
+                    || service.containsKey("network_mode") || service.containsKey("devices"))) return false;
+            for (String key : List.of("links", "volumes_from", "extends", "external_links"))
+                if (service.containsKey(key)) return false;
+            if (service.get("depends_on") instanceof Map<?,?> deps) {
+                for (var dep : deps.keySet()) if (extra.contains(dep) != outside) return false;
+            } else if (service.containsKey("depends_on")) return false;
+        }
+        return true;
     }
 
     public boolean supportedDeployment(Map<String, Object> i) {
@@ -643,7 +732,8 @@ public class ComposeManager {
         if (!"MySQL".equals(i.get("dbType")) || text(i, "databaseService", "").isBlank())
             return "未识别到内置 MySQL 服务，请核对数据库类型和 Compose 配置。";
         int expected = isManagedEnterprise(i) ? 6 : 2;
-        String count = text(i, "serviceCount", "");
+        if (!text(i, "readOnlyReason", "").isBlank()) return text(i, "readOnlyReason", "");
+        String count = text(i, "managedServiceCount", text(i, "serviceCount", ""));
         if (count.isBlank()) return "尚未取得 Compose 服务清单，请在连接设置中重新识别。";
         if (!String.valueOf(expected).equals(count))
             return "当前 Compose 项目有 " + count + " 个服务，" + (expected == 6 ? "企业版" : "社区版")
@@ -655,11 +745,16 @@ public class ComposeManager {
         return ENTERPRISE_ADAPTER.equals(i.get("deploymentAdapter")) || isVendorEnterprise(i);
     }
 
+    public static boolean communityMigrationSource(Map<String, Object> i) {
+        return !isManagedEnterprise(i) && deploymentIssue(i).isEmpty() && usesPrivateMysql(i)
+                && "dataease".equals(i.get("applicationService")) && "builtin".equals(i.get("dbMode"));
+    }
+
     public static boolean managedCommunity(Map<String, Object> i) {
         return DataEaseOfflinePackage.ADAPTER.equals(i.get("deploymentAdapter"))
-                && text(i, "composeProject", "").matches("deops-[a-f0-9]{8}-[a-f0-9]{3}")
+                && text(i, "composeProject", "").matches("deops-(?:[a-f0-9]{8}-[a-f0-9]{3}|(?:v3|extra)-[a-f0-9]{12})")
                 && "dataease".equals(i.get("applicationService"))
-                && ("mysql".equals(i.get("databaseService")) || managedExternal(i))
+                && (Set.of("mysql", "mysql-de").contains(text(i, "databaseService", "")) || managedExternal(i))
                 && !Boolean.TRUE.equals(i.get("nativeInstallation"));
     }
 
@@ -685,6 +780,22 @@ public class ComposeManager {
                 && Objects.equals(i.get("databaseService"), i.get("dbHost"));
     }
 
+    static void verifyEtcdMounts(Map<?, ?> actual, String base) {
+        String dest = "/bitnami/etcd", source = base + "/" + ETCD_DATA;
+        int count = 0;
+        if (actual.get("Mounts") instanceof List<?> mounts) for (var item : mounts) {
+            if (!(item instanceof Map<?, ?> m)) throw new IllegalArgumentException("无法核对 etcd 挂载。");
+            String to = text(m, "Destination", ""), from = text(m, "Source", "");
+            if (dest.equals(to) && source.equals(from) && "bind".equals(m.get("Type")) && Boolean.TRUE.equals(m.get("RW"))) {
+                count++;
+            } else if (!Boolean.FALSE.equals(m.get("RW")) || !to.startsWith("/") || to.equals("/")
+                    || (to + "/").startsWith(dest + "/") || dest.startsWith(to + "/")
+                    || (from + "/").startsWith(source + "/") || source.startsWith(from + "/"))
+                throw new IllegalArgumentException("etcd 额外挂载可写或与数据目录重叠，请核对挂载。");
+        }
+        if (count != 1) throw new IllegalArgumentException("请核对 etcd 的 data/etcd_data 读写挂载。");
+    }
+
     GatewayBinding gatewayBackupBinding(Map<String, Object> instance, Map<String, String> credentials, boolean captureState)
             throws Exception {
         if (!isVendorEnterprise(instance) || !supportedDeployment(instance))
@@ -700,15 +811,15 @@ public class ComposeManager {
                 || !base.equals(labels.get("com.docker.compose.project.working_dir"))
                 || !"etcd".equals(labels.get("com.docker.compose.service")))
             throw new IllegalArgumentException("etcd 容器与当前实例的 Compose 项目或安装目录不一致，请核对接入目录。");
-        if (!text(actual, "Image", "").matches("sha256:[0-9a-f]{64}")
-                || !Set.of("1001", "1001:0").contains(text(config, "User", "")))
-            throw new IllegalArgumentException("无法确认 etcd 镜像或运行用户，请核对原厂 etcd 服务配置。");
-        if (!(actual.get("Mounts") instanceof List<?> mounts) || mounts.size() != 1
-                || !(mounts.get(0) instanceof Map<?, ?> mount)
-                || !"bind".equals(mount.get("Type")) || !Boolean.TRUE.equals(mount.get("RW"))
-                || !(base + "/" + ETCD_DATA).equals(mount.get("Source"))
-                || !"/bitnami/etcd".equals(mount.get("Destination")))
-            throw new IllegalArgumentException("etcd 数据挂载与原厂部署不一致，请核对安装目录下 data/etcd_data 的读写挂载。");
+        String owner = text(config, "User", "").split(":", 2)[0];
+        if (!text(actual, "Image", "").matches("sha256:[0-9a-f]{64}") || !owner.matches("[1-9][0-9]{0,8}"))
+            throw new IllegalArgumentException("无法确认 etcd 镜像或非 root 运行用户。");
+        verifyEtcdMounts(actual, base);
+        String state = quote(base + "/" + ETCD_DATA + "/data");
+        String permissions = host.capture(instance, credentials, "test -d " + state + " && test ! -L " + state
+                + " && stat -c '%u:%a' -- " + state + " || printf unknown");
+        if (!permissions.matches(owner + ":7[0-7]{2}"))
+            throw new IllegalArgumentException("etcd 运行用户与数据目录属主或读写权限不符，请核对 data/etcd_data/data。");
         if (captureState && HostCommands.managedLocal(instance)) {
             host.capture(instance, credentials, HostCommands.localFiles(instance, "gateway-check"));
             captureState = false; // The agent checked the private etcd files.
@@ -721,8 +832,9 @@ public class ComposeManager {
                         + "/data/member/snap/db || { printf missing-state; exit 0; }; " : "")
                 + "files=$(sha256sum -- .env conf/application.yml apisix/apisix_conf/config.yaml 2>/dev/null)"
                 + " || { printf missing-config; exit 0; }; printf '%s\\n' \"$files\"; "
-                + "cfg=apisix/apisix_conf/config.yaml; if test -f \"$cfg\" && test ! -L \"$cfg\" "
-                + "&& test \"$(stat -c %s \"$cfg\")\" -le 65536; then base64 -w0 -- \"$cfg\"; fi");
+                + "for cfg in apisix/apisix_conf/config.yaml .env conf/application.yml; do "
+                + "if test -f \"$cfg\" && test ! -L \"$cfg\" "
+                + "&& test \"$(stat -c %s \"$cfg\")\" -le 65536; then base64 -w0 -- \"$cfg\"; else break; fi; echo; done");
         if ("invalid-directory".equals(hash))
             throw new IllegalArgumentException("无法访问原厂 etcd 数据目录，请检查目录权限及符号链接。");
         if ("missing-state".equals(hash))
@@ -742,7 +854,7 @@ public class ComposeManager {
         Set<String> expected = new HashSet<>(ENTERPRISE_SUPPORT);
         expected.add("dataease");
         expected.add(database);
-        return expected.size() == 6 && expected.equals(services.keySet());
+        return expected.size() == 6 && services.keySet().containsAll(expected);
     }
 
     private static boolean externalTopology(Map<String, Object> services) {
@@ -781,17 +893,31 @@ public class ComposeManager {
     void validateVendorDeployment(Map<String, Object> instance, Map<String, String> credentials,
             Map<String, Object> images) throws Exception {
         Map<String, Object> cfg = config(instance, credentials);
-        if (!Boolean.TRUE.equals(cfg.get("_vendorEnterprise"))
+        boolean community = DataEaseOfflinePackage.ADAPTER.equals(instance.get("deploymentAdapter"))
+                && VendorInstaller.ordinary(instance) && Boolean.TRUE.equals(cfg.get("_vendorCommunity"))
+                && text(cfg, "name", "").matches("deops-[0-9a-f]{8}-[0-9a-f]{3}");
+        if ((!community && !Boolean.TRUE.equals(cfg.get("_vendorEnterprise")))
                 || !(cfg.get("services") instanceof Map<?, ?> services)
                 || !services.keySet().equals(images.keySet())
                 || !(cfg.get("networks") instanceof Map<?, ?> networks) || networks.size() != 1)
-            throw new IllegalArgumentException("原厂企业版离线包没有声明完整的单机 Compose 服务。");
+            throw new IllegalArgumentException("原厂安装结果与离线包中的单机 Compose 服务清单不一致。");
         String root = path(text(instance, "path", "")) + "/";
         String db = text(instance, "databaseService", "");
+        String project = text(cfg, "name", "");
+        boolean independent = instance.containsKey("sameHostSourceProject") || Boolean.TRUE.equals(instance.get("independentInstall"));
+        if (independent) {
+            if (!project.matches("deops-(?:v3|extra)-[0-9a-f]{12}") || !project.equals(instance.get("composeProject")))
+                throw new IllegalArgumentException("独立部署的 Compose 项目与已核对的项目不一致。");
+            var network = networks.entrySet().iterator().next();
+            if (!(network.getValue() instanceof Map<?,?> definition) || Boolean.TRUE.equals(definition.get("external"))
+                    || !(project + "_" + network.getKey()).equals(definition.get("name")))
+                throw new IllegalArgumentException("独立部署需要使用本项目专用的容器网络。");
+        }
         for (var entry : services.entrySet()) {
             String name = String.valueOf(entry.getKey());
             if (!(entry.getValue() instanceof Map<?, ?> service)
                     || !Objects.equals(service.get("image"), images.get(name))
+                    || independent && !(project + "-" + name).equals(service.get("container_name"))
                     || !(service.get("networks") instanceof Map<?, ?> attached)
                     || !networks.keySet().equals(attached.keySet())
                     || List.of("network_mode", "pid", "cap_add", "devices", "links", "external_links",
@@ -810,19 +936,27 @@ public class ComposeManager {
                         throw new IllegalArgumentException("原厂服务 " + name + " 的挂载超出安装目录。");
             if (name.equals(db) && !name.equals(service.get("container_name"))) {
                 Object definition = attached.values().iterator().next();
-                if (!instance.containsKey("sameHostSourceProject")
-                        || !(definition instanceof Map<?, ?> network)
+                if (!independent || !(definition instanceof Map<?, ?> network)
                         || !(network.get("aliases") instanceof List<?> aliases) || !aliases.contains(db))
                     throw new IllegalArgumentException("原厂内置 MySQL 网络名称与应用配置不一致。");
             }
         }
-        String project = text(cfg, "name", "");
         if (!project.matches("[a-z0-9][a-z0-9_-]*"))
             throw new IllegalArgumentException("无法确认原厂 Compose 项目名称。");
         String active = host.capture(instance, credentials, "docker ps -a --filter "
                 + quote("label=com.docker.compose.project=" + project) + " --format '{{.ID}}'");
         if (!active.isBlank())
             throw new IllegalArgumentException("目标机已有同名 Compose 项目，请选择独立安装目录。");
+        if (VendorInstaller.ordinary(instance)
+                && networks.values().iterator().next() instanceof Map<?, ?> definition
+                && !Boolean.TRUE.equals(definition.get("external"))
+                && definition.get("name") instanceof String network && network.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]*")) {
+            String existing = host.capture(instance, credentials, "docker network ls --format '{{.Name}}'");
+            if (existing.lines().noneMatch(network::equals)) {
+                instance.put("installNetwork", network);
+                instance.put("installNewNetwork", true);
+            }
+        }
         instance.put("composeProject", project);
     }
 
@@ -831,16 +965,44 @@ public class ComposeManager {
         return "deops_" + text(i, "composeProject", "dataease").replaceAll("[^A-Za-z0-9_.-]", "_");
     }
 
-    void checkVendorDectlDestination(Map<String, Object> i, Map<String, String> c) throws Exception {
-        String available = host.capture(i, c, HostCommands.managedLocal(i)
-                ? HostCommands.HOST_CONTROL + "http://localhost/deops/dectl/check"
-                : "if test -e /usr/local/bin/dectl || test -L /usr/local/bin/dectl"
-                + " || test -e /usr/bin/dectl || test -L /usr/bin/dectl; then printf occupied;"
-                + " elif test -d /usr/local/bin && test -w /usr/local/bin; then printf available; fi");
-        if ("occupied".equals(available))
-            throw new IllegalArgumentException("目标服务器已有 dectl，请核对已有 DataEase 安装。");
-        if (!"available".equals(available))
-            throw new IllegalArgumentException("SSH 账号不能写入 /usr/local/bin，无法安装 dectl 命令。");
+    boolean checkVendorDectlDestination(Map<String, Object> i, Map<String, String> c) throws Exception {
+        String root = path(text(i, "path", ""));
+        String status = host.capture(i, c, HostCommands.managedLocal(i)
+                ? HostCommands.localDectl(root, "destination")
+                : dectlDestination(root, "/usr/local/bin/dectl", "/usr/bin/dectl"));
+        if (i.containsKey("peerDirectory")) {
+            if ("available".equals(status)) return false;
+            if ("occupied".equals(status)) {
+                String peer = path(text(i, "peerDirectory", ""));
+                if (HostCommands.managedLocal(i)) {
+                    host.run(i, c, HostCommands.localDectl(peer, "verify-link"), line -> {});
+                    return false;
+                }
+                String owner = host.capture(i, c, dectlOwner(peer, "/usr/local/bin/dectl", "/usr/bin/dectl"));
+                if ("peer".equals(owner)) return false;
+            }
+            throw new IllegalArgumentException("无法确认全局 dectl 属于原实例，请核对命令指向。同机另装不会替换原命令。");
+        }
+        if ("stale".equals(status)) return true;
+        if ("unknown".equals(status)) throw new IllegalArgumentException("发现指向其他目录的失效 dectl 链接。请核对归属后手动处理。");
+        if ("occupied".equals(status)) throw new IllegalArgumentException("已有 dectl 命令或未知文件，不能覆盖。请确认现有安装。");
+        if (!"available".equals(status)) throw new IllegalArgumentException("无法核对或写入 dectl 命令目录。");
+        return false;
+    }
+
+    static String dectlOwner(String root, String link, String other) {
+        return "l=" + quote(link) + "; b=" + quote(other) + "; p=" + quote(root + "/bin/dectl")
+                + "; if test ! -e \"$b\" && test ! -L \"$b\" && test -L \"$l\""
+                + " && test -f \"$p\" && test ! -L \"$p\" && test \"$(readlink -f -- \"$l\")\" = \"$p\";"
+                + " then printf peer; fi";
+    }
+
+    static String dectlDestination(String root, String link, String other) {
+        return "l=" + quote(link) + "; b=" + quote(other)
+                + "; if test -e \"$b\" || test -L \"$b\" || test -e \"$l\"; then printf occupied;"
+                + " elif test -L \"$l\"; then if test \"$(readlink -- \"$l\")\" = " + quote(root + "/bin/dectl")
+                + " && test ! -L " + quote(root + "/bin/dectl") + "; then printf stale; else printf unknown; fi;"
+                + " elif test -w \"$(dirname \"$l\")\"; then printf available; fi";
     }
 
     public String command(Map<String, Object> i) {
@@ -881,6 +1043,49 @@ public class ComposeManager {
             throw new IllegalArgumentException("应用容器、部署目录或运行状态已变化，未执行暂停。请刷新实际状态。");
     }
 
+    String reportedVersion(ContainerApplicationHttp.Response response) throws java.io.IOException {
+        if (response.status() != 200 || response.body().length > 8192) return "";
+        String value = new String(response.body(), StandardCharsets.UTF_8).strip();
+        if (value.startsWith("{") || value.startsWith("\"")) {
+            JsonNode root = json.readTree(value);
+            value = (root.isObject() ? root.path("data") : root).asText("").strip();
+        }
+        return value.matches("v?[23][.][0-9]+[.][0-9]+") ? "v" + value.replaceFirst("^v", "") : "";
+    }
+
+    static String mysqlPublication(Map<?, ?> service) {
+        var endpoints = new LinkedHashSet<String>();
+        if (service.get("ports") instanceof List<?> ports) for (Object item : ports) {
+            if (!(item instanceof Map<?, ?> port)) continue;
+            String ip = text(port, "host_ip", ""), number = text(port, "published", "");
+            if (ip.isBlank()) ip = "默认地址";
+            else if (!ip.matches("[a-fA-F0-9:.]{1,45}")) continue;
+            if (number.matches("[0-9]{1,5}")) endpoints.add((ip.contains(":") ? "[" + ip + "]" : ip) + ":" + number);
+        }
+        return "内置 MySQL 已配置宿主机映射" + (endpoints.isEmpty() ? "" : "（" + String.join("、", endpoints) + "）")
+                + "。平台通过容器网络访问，请确认映射的访问范围。";
+    }
+
+    static String liveMysqlPublication(Map<?, ?> bindings) {
+        var ports = new ArrayList<Map<String, String>>();
+        boolean wildcard = false;
+        for (var value : bindings.values()) if (value instanceof List<?> addresses)
+            for (var address : addresses) if (address instanceof Map<?,?> binding) {
+                String ip = text(binding, "HostIp", "");
+                String port = text(binding, "HostPort", "");
+                if (!port.matches("[0-9]{1,5}")) continue;
+                ports.add(Map.of("host_ip", ip, "published", port));
+                wildcard |= "0.0.0.0".equals(ip) || "::".equals(ip);
+            }
+        if (ports.isEmpty()) return "";
+        return mysqlPublication(Map.of("ports", ports))
+                + (wildcard ? " 已绑定所有地址，请检查防火墙或安全组。" : "");
+    }
+
+    static final class AmbiguousNetwork extends IllegalStateException {
+        AmbiguousNetwork() { super("内置 MySQL 存在多个网络，无法确定应用使用的地址。请核对两者的共享网络。"); }
+    }
+
     String privateMysqlAddress(Map<String, Object> instance, Map<String, String> credentials)
             throws Exception {
         String service = text(instance, "databaseService", "");
@@ -904,25 +1109,49 @@ public class ComposeManager {
                     "已找到内置 MySQL 容器，但未确认它处于运行状态。",
                     "请检查数据库容器日志，确认内置 MySQL 正常启动后重试。");
         if (!(actual.get("HostConfig") instanceof Map<?, ?> hostConfig)
-                || Boolean.TRUE.equals(hostConfig.get("PublishAllPorts"))
                 || "host".equals(hostConfig.get("NetworkMode"))
-                || hostConfig.get("PortBindings") instanceof Map<?, ?> bound && !bound.isEmpty()
                 || !(actual.get("NetworkSettings") instanceof Map<?, ?> settings)
-                || settings.get("Ports") instanceof Map<?, ?> published
-                        && published.values().stream().anyMatch(Objects::nonNull)
                 || !(settings.get("Networks") instanceof Map<?, ?> networks))
             throw OperationDiagnostic.failure("核对内置 MySQL 网络", "检查容器端口发布和网络模式",
-                    "未能确认内置 MySQL 只使用容器网络。",
+                    "无法确认内置 MySQL 的独立容器网络。",
                     "请核对数据库容器的网络模式和端口发布配置。内置 MySQL 无需对外开放 3306。");
+        // Only discovery requests collect host bindings. The JDBC route always uses the container IP.
+        if (Boolean.TRUE.equals(instance.get("_inspectBindings"))) {
+            String live = settings.get("Ports") instanceof Map<?,?> bindings ? liveMysqlPublication(bindings) : "";
+            if (!live.isEmpty()) instance.put("mysqlPublication", live);
+        }
         String legacy = legacyNetwork(instance);
-        List<?> nativeNetworks = networks.entrySet().stream()
-                .filter(entry -> !legacy.equals(entry.getKey())).map(Map.Entry::getValue).toList();
-        if (nativeNetworks.size() != 1 || !(nativeNetworks.get(0) instanceof Map<?, ?> network)
+        var candidates = new LinkedHashMap<Object, Object>();
+        networks.forEach((name, network) -> { if (!legacy.equals(name)) candidates.put(name, network); });
+        String expectedAddress = text(instance, "mysqlContainerIp", "");
+        if (candidates.size() > 1) {
+            String app = text(instance, "applicationService", "");
+            String appId = containerId(instance, credentials, app);
+            if (!appId.matches("[0-9a-f]{64}")) throw new AmbiguousNetwork();
+            var peer = container(instance, credentials, appId);
+            if (!(peer.get("Config") instanceof Map<?,?> configApp)
+                    || !(configApp.get("Labels") instanceof Map<?,?> appLabels)
+                    || !Objects.equals(instance.get("composeProject"), appLabels.get("com.docker.compose.project"))
+                    || !Objects.equals(instance.get("path"), appLabels.get("com.docker.compose.project.working_dir"))
+                    || !app.equals(appLabels.get("com.docker.compose.service"))
+                    || !(peer.get("NetworkSettings") instanceof Map<?,?> appSettings)
+                    || !(appSettings.get("Networks") instanceof Map<?,?> peers))
+                throw new AmbiguousNetwork();
+            candidates.entrySet().removeIf(e -> !(peers.get(e.getKey()) instanceof Map<?,?> other)
+                    || !(e.getValue() instanceof Map<?,?> dbNet)
+                    || text(dbNet, "NetworkID", "").isBlank()
+                    || !dbNet.get("NetworkID").equals(other.get("NetworkID")));
+            if (!expectedAddress.isBlank())
+                candidates.values().removeIf(v -> !(v instanceof Map<?,?> net) || !expectedAddress.equals(net.get("IPAddress")));
+            if (candidates.size() != 1) throw new AmbiguousNetwork();
+        }
+        if (candidates.size() != 1 || !(candidates.values().iterator().next() instanceof Map<?, ?> network)
                 || !(network.get("IPAddress") instanceof String address)
-                || !address.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}"))
+                || !address.matches("(?:[0-9]{1,3}[.]){3}[0-9]{1,3}"))
             throw OperationDiagnostic.failure("核对内置 MySQL 网络", "核对数据库容器地址",
-                    "内置 MySQL 有 " + nativeNetworks.size() + " 个业务网络，未能确认唯一的 IPv4 容器地址。",
-                    "请检查数据库容器实际接入的网络及地址分配情况，不要通过对外开放 3306 绕过检查。");
+                    "无法确定内置 MySQL 的容器地址。", "请检查应用和数据库的容器网络。");
+        if (!expectedAddress.isBlank() && !expectedAddress.equals(address))
+            throw new IllegalArgumentException("应用连接的 IP 与当前内置 MySQL 容器地址不一致，请核对 JDBC 地址。");
         return address;
     }
 
@@ -1141,6 +1370,9 @@ public class ComposeManager {
         boolean enterprise = isManagedEnterprise(i);
         var services = vendor ? vendorServices(i, cfg) : (Map<String, Object>) cfg.get("services");
         String app = text(i, "applicationService", "");
+        var extra = auxiliaryServices(services, app, text(i, "databaseService", ""), enterprise);
+        if (!extra.isEmpty() && (!extra.equals(i.get("auxiliaryServices")) || !independentServices(services, extra)))
+            throw new IllegalArgumentException("额外服务的依赖已变化，请重新验证连接。");
         if (!(services.get(app) instanceof Map<?, ?> application)
                 || !String.valueOf(services.size()).equals(text(i, "serviceCount", "")))
             throw new IllegalStateException("Compose 服务组成已变化，请重新识别实例。");
@@ -1188,6 +1420,7 @@ public class ComposeManager {
             if (enterprise) awaitEnterprise(i, c, false, log);
             var entry = enterprise ? container(i, c, containerId(i, c, "apisix")) : actual;
             requireBusinessPort(i, entry);
+            verifyProxy(i, c);
             // Existing dectl wrappers installed by older versions expect this marker.
             if (vendor && !Boolean.TRUE.equals(i.get("nativeInstallation"))) {
                 String home = path(text(i, "path", ""));
@@ -1219,6 +1452,7 @@ public class ComposeManager {
     }
 
     private static String requireBusinessPort(Map<String, Object> instance, Map<?, ?> entry) {
+        if (Boolean.TRUE.equals(instance.get("businessProxy"))) return "127.0.0.1";
         String address = entry.get("NetworkSettings") instanceof Map<?, ?> settings
                 && settings.get("Ports") instanceof Map<?, ?> ports ? publishedAddress(instance, ports) : null;
         if (address == null)
@@ -1257,10 +1491,17 @@ public class ComposeManager {
         }
     }
 
-    private static Map<?, ?> gatewayBusinessPort(Map<?, ?> services) {
-        List<?> ports = services.get("apisix") instanceof Map<?, ?> gateway && gateway.get("ports") instanceof List<?> list
-                ? list : List.of();
-        return publishedBusinessPort(ports, "9080", true);
+    private static List<String> gatewayPorts(Map<?, ?> services) {
+        if (!(services.get("apisix") instanceof Map<?,?> api) || !(api.get("ports") instanceof List<?> ports))
+            return List.of();
+        var choices = new LinkedHashSet<String>();
+        for (var item : ports) {
+            if (!(item instanceof Map<?,?> port) || !"tcp".equalsIgnoreCase(text(port, "protocol", "tcp"))
+                    || !"9080".equals(text(port, "target", ""))) continue;
+            String number = text(port, "published", "");
+            if (number.matches("[1-9][0-9]{0,4}") && Integer.parseInt(number) <= 65535) choices.add(number);
+        }
+        return List.copyOf(choices);
     }
 
     private static Map<?, ?> publishedBusinessPort(List<?> ports, String target, boolean gateway) {
@@ -1280,11 +1521,19 @@ public class ComposeManager {
                         : "请核对应用服务的 ports 配置，确保可以确定唯一的业务端口。");
     }
 
-    private static Map<?, ?> gatewayBusinessPort(Map<String, Object> i, Map<?, ?> services) {
-        var port = gatewayBusinessPort(services);
-        if (!text(i, "port", "9080").equals(text(port, "published", "")))
+    private static void gatewayBusinessPort(Map<String,Object> i, Map<?,?> services) {
+        var ports = gatewayPorts(services);
+        if (ports.isEmpty() && Boolean.TRUE.equals(i.get("businessProxy"))) return;
+        if (!ports.contains(text(i, "port", "")))
             throw new IllegalStateException("APISIX 业务端口与已确认的目标端口不一致。");
-        return port;
+    }
+
+    void verifyProxy(Map<String,Object> i, Map<String,String> credentials) throws Exception {
+        if (!Boolean.TRUE.equals(i.get("businessProxy"))) return;
+        var response = host.publishedLoginKey(i, credentials, "127.0.0.1", Integer.parseInt(text(i, "port", "")));
+        if (response.status() != 200)
+            throw new IllegalArgumentException("目标主机上的代理端口未返回 DataEase 登录接口，请核对代理转发。");
+        DataEaseLogin.parseKey(json, response.body());
     }
 
     private void verifyGuardConfig(Map<String, Object> i, Map<String, String> c, String command,
@@ -1583,6 +1832,7 @@ public class ComposeManager {
         long start = System.nanoTime();
         long lastReport = -15;
         int attempts = 0;
+        log.accept("等待应用启动和调度保护生效，最多等待 " + startupTimeout + " 秒。");
         GuardProbe previous = null;
         try (var transport = guardTransport(i, c)) {
             while (true) {
@@ -1603,7 +1853,7 @@ public class ComposeManager {
                     if (!probe.advice().isBlank()) log.accept(probe.advice());
                     return;
                 }
-                if (seconds >= 240) {
+                if (seconds >= startupTimeout) {
                     var diagnostic = probe.timeout(transport.port()).withStartupLogs(host, i, c, id, state,
                             "容器内端口 " + transport.port() + "，" + elapsed + "。" + GuardProbe.containerStatus(actual) + "。");
                     throw diagnostic.readinessFailure();

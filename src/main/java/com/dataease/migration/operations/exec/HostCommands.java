@@ -304,10 +304,20 @@ public class HostCommands {
     // The address comes from Docker's verified published binding, never from a user-supplied URL.
     ContainerApplicationHttp.Response publishedLoginKey(Map<String, Object> instance,
             Map<String, String> credentials, String address, int port) throws Exception {
+        return publishedGet(instance, credentials, address, port, "/de2api/dekey");
+    }
+
+    ContainerApplicationHttp.Response publishedVersion(Map<String, Object> instance,
+            Map<String, String> credentials, String address, int port) throws Exception {
+        return publishedGet(instance, credentials, address, port, "/de2api/license/version");
+    }
+
+    private ContainerApplicationHttp.Response publishedGet(Map<String, Object> instance,
+            Map<String, String> credentials, String address, int port, String endpoint) throws Exception {
         ServerInfo server = server(instance, credentials);
         try (var route = MigrationService.isLocalServer(server) ? null : ssh.forward(server, address, port)) {
             var uri = new java.net.URI("http", null, route == null ? address : "127.0.0.1",
-                    route == null ? port : route.port(), "/de2api/dekey", null, null);
+                    route == null ? port : route.port(), endpoint, null, null);
             var request = (java.net.HttpURLConnection) uri.toURL().openConnection(java.net.Proxy.NO_PROXY);
             request.setInstanceFollowRedirects(false);
             request.setUseCaches(false);

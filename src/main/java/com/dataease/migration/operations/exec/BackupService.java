@@ -57,10 +57,21 @@ public class BackupService {
         String otherEngine = text(target, "hostIdentity", ""), otherMachine = text(target, "machineIdentity", "");
         if (!engine.isBlank() && engine.equals(otherEngine) || !machine.isBlank() && machine.equals(otherMachine))
             return true;
+        if (!machine.isBlank() && !otherMachine.isBlank() && !engine.isBlank() && !otherEngine.isBlank())
+            return false; // Both identities differ. An address may have been reassigned.
         String a = text(snapshot, "host", "").strip(), b = text(target, "host", "").strip();
         if (!loopback(a) || !loopback(b)) return !a.isBlank() && a.equalsIgnoreCase(b);
         return !"local".equals(snapshot.get("connection")) || !"local".equals(target.get("connection"))
                 || engine.isBlank() || otherEngine.isBlank() || machine.isBlank() || otherMachine.isBlank();
+    }
+
+    static boolean allowRebuild(Map<?, ?> snapshot, Map<?, ?> target, boolean rehearsal) {
+        if (!matchesSourceHost(snapshot, target)) return true;
+        String machine = text(snapshot, "machineIdentity", "");
+        return !rehearsal && Boolean.TRUE.equals(target.get("vacantRebuild"))
+                && !machine.isBlank() && machine.equals(target.get("machineIdentity"))
+                && !text(snapshot, "hostIdentity", "").isBlank()
+                && snapshot.get("hostIdentity").equals(target.get("hostIdentity"));
     }
 
     private static boolean loopback(String value) {
@@ -214,7 +225,9 @@ public class BackupService {
             compose.verifyStopped(i, c);
         }
         var gatewayBinding = vendor && full && paused ? compose.gatewayBackupBinding(i, c, true) : null;
-        boolean restorable = vendor && (!full || gatewayBinding != null);
+        if (gatewayBinding != null) log.accept("已核对 etcd 数据和权限，额外挂载的只读文件不包含在网关快照中。");
+        boolean metadataOnly = ExecutionService.metadataOnly(i, scope);
+        boolean restorable = vendor && !metadataOnly && (!full || gatewayBinding != null);
         if (mode == Mode.PROTECTION && enterprise && !restorable)
             throw new IllegalArgumentException("无法为当前企业版部署创建可还原的整体保护备份。");
         String id = UUID.randomUUID().toString();
@@ -251,11 +264,16 @@ public class BackupService {
                             || !gatewayBinding.equals(compose.gatewayBackupBinding(i, c, true)))
                         throw new IllegalArgumentException("备份期间企业版网关配置或 etcd 挂载发生变化，请重试。");
                     manifest.put("gatewayBinding", gatewayBinding.normalized());
+                    manifest.put("gatewayFiles", gatewayBinding.files());
                 }
             }
             for (String field : List.of("version", "arch", "dbType"))
                 manifest.put(field, i.get(field));
-            if (data) manifest.put("sharedEngineRoute", SharedEngineConfiguration.snapshotRoute(c));
+            if (metadataOnly) {
+                manifest.put("restoreMode", "manual");
+                manifest.put("metadataOnly", true);
+                log.accept("仅导出元数据库，不含独立引擎，不能用于自动还原。");
+            } else if (data) manifest.put("sharedEngineRoute", SharedEngineConfiguration.snapshotRoute(c));
             String databaseIdentity = "";
             if (data) {
                 databaseIdentity = identity(i, c);
@@ -283,7 +301,7 @@ public class BackupService {
             manifest.put("storageHost", "operations-platform");
             manifest.put("storageLabel", "运维平台备份库（物理位置待确认）");
             manifest.put("offsite", null);
-            manifest.put("coverage", coverage(scope, roots, enterprise, vendor));
+            manifest.put("coverage", coverage(scope, roots, enterprise, vendor, metadataOnly));
             Map<String, String> checksums = new LinkedHashMap<>();
             try (var files = Files.walk(payload)) {
                 for (Path file : files.filter(Files::isRegularFile).toList())
@@ -478,7 +496,10 @@ public class BackupService {
             validateIdentity(manifest, target, c, record.containsKey("importedAt"));
             if (ComposeManager.isManagedEnterprise(target)) compose.verifyStopped(target, c);
             boolean originalEnterprise = ORIGINAL_ENTERPRISE.equals(manifest.get("restoreMode"));
-            boolean rebuildGateway = originalEnterprise && Boolean.TRUE.equals(target.get("freshRestoreTarget"));
+            boolean otherDeployment = Boolean.TRUE.equals(target.get("restoreToExisting"));
+            if (otherDeployment && (!independentRestore(manifest, target) || text(target, "protectedGateway", "").isBlank()))
+                throw new IllegalArgumentException("未确认目标保护备份，已停止覆盖。");
+            boolean rebuildGateway = originalEnterprise && (Boolean.TRUE.equals(target.get("freshRestoreTarget")) || otherDeployment);
             com.dataease.migration.model.DatabaseConnection previousRoute =
                     scope.equals("资源备份") ? null
                             : SharedEngineConfiguration.restoreRoute(manifest, target, c);
@@ -536,7 +557,9 @@ public class BackupService {
                 new SharedEngineConfiguration(json, database).relocate(previousRoute, target, runtime);
             }
             if (!scope.equals("数据备份")) replaceResources(target, c, extracted, selected, log);
-            if (rebuildGateway) log.accept("已保留目标新建的网关配置。启动时将初始化原厂网关路由。");
+            if (otherDeployment) log.accept("已保留目标网关和端口，已按目标连接核对共库引擎。");
+            else if (otherDeployment) log.accept("已保留目标网关、路由及证书。");
+            else if (rebuildGateway) log.accept("已保留目标新建的网关配置。启动时将初始化原厂网关路由。");
             log.accept("已还原备份内容；保留目标运行端数据库连接及数据库卷，目标应用尚未启动");
         } finally {
             ArchiveSupport.deleteTree(temp);
@@ -564,6 +587,22 @@ public class BackupService {
         return "";
     }
 
+    static boolean independentRestore(Map<String,Object> manifest, Map<String,Object> target) {
+        if (!Boolean.TRUE.equals(target.get("restoreToExisting"))
+                || !ORIGINAL_ENTERPRISE.equals(manifest.get("restoreMode")) || !canRebuild(manifest)
+                || !rebuildIdentityIssue(manifest).isBlank() || !ComposeManager.isVendorEnterprise(target)
+                || !"builtin".equals(target.get("dbMode")) || !ComposeManager.usesPrivateMysql(target)
+                || !ComposeManager.deploymentIssue(target).isEmpty()
+                || !(manifest.get("instanceSnapshot") instanceof Map<?,?> saved)
+                || text(target, "id", "").isBlank() || target.get("id").equals(manifest.get("instanceId"))
+                || text(target, "hostIdentity", "").isBlank() || matchesSourceHost(saved, target)
+                || text(manifest, "databaseIdentity", "").isBlank() || text(target, "databaseIdentity", "").isBlank()
+                || text(manifest, "databaseIdentity", "").split("/", 2)[0]
+                        .equals(text(target, "databaseIdentity", "").split("/", 2)[0])) return false;
+        return List.of("version", "arch", "dbType").stream().allMatch(k -> !text(manifest, k, "").isBlank()
+                && Objects.equals(manifest.get(k), target.get(k)));
+    }
+
     private void validateIdentity(
             Map<String, Object> manifest,
             Map<String, Object> target,
@@ -571,7 +610,8 @@ public class BackupService {
             throws Exception {
         String mode = text(manifest, "restoreMode", "");
         if ("manual".equals(mode))
-            throw new IllegalArgumentException("此备份仅供校验和导出。请暂停原厂企业版实例后重新创建整体备份。");
+            throw new IllegalArgumentException(Boolean.TRUE.equals(manifest.get("metadataOnly"))
+                    ? "该导出只包含元数据库，不能自动还原。" : "此备份仅供校验和导出。请暂停原厂企业版实例后重新创建整体备份。");
         boolean freshTarget = Boolean.TRUE.equals(target.get("freshRestoreTarget"));
         if (freshTarget && !"整体备份".equals(manifest.get("scope")))
             throw new IllegalArgumentException("目标服务器未安装 DataEase，请选择整体备份重建。");
@@ -598,8 +638,14 @@ public class BackupService {
                 if (!issue.isBlank()) throw new IllegalArgumentException(issue);
                 if (targetHost.isBlank() || targetMachine.isBlank())
                     throw new IllegalArgumentException("无法核对重建目标的服务器标识。请在实例管理中重新验证目标连接。");
-                if (matchesSourceHost(snapshot, target))
-                    throw new IllegalArgumentException("目标与备份来源的服务器标识或地址相同。企业版重建请选择另一台空服务器。若原部署仍在，可选择还原到原部署。");
+                if (!allowRebuild(snapshot, target, rehearsal))
+                    throw new IllegalArgumentException(rehearsal ? "恢复演练不能使用来源主机。" : "请先清理原部署，在实例管理中验证原机身份后选择已添加的空服务器重建。");
+            } else if (Boolean.TRUE.equals(target.get("restoreToExisting"))) {
+                if (!independentRestore(manifest, target))
+                    throw new IllegalArgumentException("覆盖已有实例需要暂停写入的企业版整体备份，以及另一台主机上版本、架构相同且 MySQL 独立的企业版。");
+                var gateway = compose.gatewayBackupBinding(target, credentials, true);
+                if (target.containsKey("protectedGateway") && !gateway.matches(target.get("protectedGateway")))
+                    throw new IllegalArgumentException("目标网关配置与刚创建的保护备份不一致，未覆盖。");
             } else {
                 if (!sameId && !imported && readoptedVendorBackup(manifest, target)
                         && store.find("instances", text(manifest, "instanceId", "")).isEmpty())
@@ -614,7 +660,7 @@ public class BackupService {
                     if (!current.matches(saved)) {
                         if (!saved.startsWith(current.exact().split("/", 2)[0] + "/"))
                             throw new IllegalArgumentException("etcd 镜像与备份时不一致，请先恢复原镜像。");
-                        throw new IllegalArgumentException("部署配置与备份不一致。请比对 .env、application.yml 和 APISIX 的 config.yaml，恢复原配置后重试。");
+                        throw new IllegalArgumentException("部署配置与备份不一致。" + current.differences(manifest.get("gatewayFiles")) + "。请恢复原配置后重试。");
                     }
                 }
             }
@@ -663,7 +709,7 @@ public class BackupService {
         if (!text(target, "databaseIdentity", "").isBlank()
                 && !text(target, "databaseIdentity", "").equals(actualIdentity))
             throw new IllegalArgumentException("恢复目标的实际数据库与登记记录不一致，未执行覆盖。");
-        if (ORIGINAL_ENTERPRISE.equals(mode) && !freshTarget && !original.isBlank() && !original.equals(actualIdentity))
+        if (ORIGINAL_ENTERPRISE.equals(mode) && !freshTarget && !independentRestore(manifest, target) && !original.isBlank() && !original.equals(actualIdentity))
             throw new IllegalArgumentException("企业版原部署的实际数据库身份已变化，未执行覆盖。");
         if (!original.isBlank() && original.equals(actualIdentity) && !sameId)
             throw new IllegalArgumentException("恢复目标实际指向备份来源数据库，已阻止异实例覆盖；请选择独立数据库");
@@ -933,7 +979,8 @@ public class BackupService {
                 roots = roots.stream().filter(root -> !ComposeManager.ETCD_DATA.equals(root)).toList();
             } else if (roots.contains(ComposeManager.ETCD_DATA) && ComposeManager.isVendorEnterprise(i)) {
                 String etcd = quote(remote + "/content/" + ComposeManager.ETCD_DATA + "/data");
-                host.run(i, c, "chown -R 1001:0 -- " + etcd
+                String live = quote(path(text(i, "path", "")) + "/" + ComposeManager.ETCD_DATA + "/data");
+                host.run(i, c, "test -d " + live + " && test ! -L " + live + " && chown -hR --reference=" + live + " -- " + etcd
                         + " && find " + etcd + " -type d -exec chmod 700 -- {} +"
                         + " && find " + etcd + " -type f -exec chmod 600 -- {} +"
                         + " && chmod 777 -- " + quote(remote + "/content/" + ComposeManager.ETCD_DATA), line -> {});
@@ -1291,13 +1338,14 @@ public class BackupService {
     }
 
     private static List<Map<String, Object>> coverage(String scope, List<String> roots,
-            boolean enterprise, boolean vendor) {
+            boolean enterprise, boolean vendor, boolean metadataOnly) {
         List<Map<String, Object>> rows = new ArrayList<>();
         boolean full = scope.equals("整体备份");
         for (String name : List.of("metadata", "engine", "files", "plugins", "config")) {
             boolean included =
                     switch (name) {
-                        case "metadata", "engine" -> !scope.equals("资源备份");
+                        case "metadata" -> !scope.equals("资源备份");
+                        case "engine" -> !metadataOnly && !scope.equals("资源备份");
                         case "files", "plugins" -> !scope.equals("数据备份");
                         default -> full && !vendor;
                     };
@@ -1325,7 +1373,8 @@ public class BackupService {
                             "location",
                             "备份归档清单",
                             "detail",
-                            name.equals("engine") ? "仅包含共库引擎，外部数据源需单独备份"
+                            name.equals("engine") && metadataOnly ? "仅导出元数据库，请单独备份引擎"
+                                    : name.equals("engine") ? "仅包含共库引擎，外部数据源需单独备份"
                                     : vendor && name.equals("config") ? "还原时保留原部署配置"
                                     : "按归档实际内容核验"));
         }
@@ -1333,7 +1382,7 @@ public class BackupService {
             boolean state = roots.contains(ComposeManager.ETCD_DATA);
             rows.add(Map.of("id", "gateway", "name", "APISIX 网关状态",
                     "mode", state ? "included" : "excluded", "required", vendor,
-                    "detail", state ? "原部署可恢复 etcd 状态。异机重建时初始化原厂路由，自定义路由和证书需重新配置。"
+                    "detail", state ? "原部署可恢复 etcd 状态。空机重建使用原厂路由，覆盖其他实例时保留目标网关。"
                             : "未归档 etcd 状态。需要还原时请选择暂停应用写入。"));
         }
         return rows;

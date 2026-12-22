@@ -15,6 +15,7 @@ spring:
       max-request-size: ${OPERATIONS_UPLOAD_LIMIT:20GB}
 
 operations:
+  startup-timeout-seconds: ${OPERATIONS_STARTUP_TIMEOUT_SECONDS:240}
   data-directory: ${OPERATIONS_DATA_DIRECTORY:data/operations}
   allowed-origins: ${OPERATIONS_ALLOWED_ORIGINS:}
   download:

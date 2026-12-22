@@ -52,6 +52,8 @@ docker run -d --name dataease-migration \
   registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1
 ```
 
+应用启动和调度保护默认等待 240 秒。大库或启动较慢时，可设置 `OPERATIONS_STARTUP_TIMEOUT_SECONDS=600`（30 至 3600 秒），然后重新创建运维中心容器。
+
 ## 从源码运行
 
 在 Linux 源码根目录构建并启动本地镜像。在同一终端继续执行 Compose 命令，长期使用请将 `OPERATIONS_IMAGE=dataease-migration:local` 写入该项目的 `.env`。

@@ -10,7 +10,7 @@ import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
 
-/** Verifies the vendor's offline Compose layout. Vendor scripts are never run. */
+/** Verifies offline contents. Executable installer entry points are checked separately before deployment. */
 public final class DataEaseOfflinePackage {
     public static final String APISIX_CONFIG = "apisix/apisix_conf/config.yaml";
     public static final String APISIX_LOG_HOOK = "apisix/hooks/log_rotate.lua";
@@ -166,12 +166,7 @@ public final class DataEaseOfflinePackage {
                     || !app.get("reference").equals(service.get("image")))
                 throw new IllegalArgumentException("dev-v3 离线包的应用镜像与 Compose 声明不一致");
         }
-        if (version.startsWith("v2.")) {
-            String[] numbers = version.substring(1).split("\\.");
-            if (Integer.parseInt(numbers[1]) < 10
-                    || Integer.parseInt(numbers[1]) == 10 && Integer.parseInt(numbers[2]) < 26)
-                throw new IllegalArgumentException("内置适配器仅支持 V2.10.26 及以上版本");
-        } else {
+        if (!version.startsWith("v2.")) {
             if (!Files.isRegularFile(root.resolve("dataease/templates/jpa/application-mysql.yml")))
                 throw new IllegalArgumentException("V3 离线包缺少 MySQL 配置模板");
             List<Path> drivers = new ArrayList<>();
@@ -364,7 +359,15 @@ public final class DataEaseOfflinePackage {
         return files;
     }
 
+    static boolean archiveOnly(Map<String, Object> pkg) {
+        String tag = String.valueOf(pkg.get("version"));
+        return ADAPTER.equals(pkg.get("adapter")) && tag.startsWith("v2.")
+                && (!tag.matches("v2[.][0-9]+[.][0-9]+")
+                    || MediaService.compareVersions(tag, COMPATIBILITY.getProperty("install.v2.minimum")) < 0);
+    }
+
     public static void requireManagedDeployment(Map<String, Object> pkg, String purpose) {
+        if (archiveOnly(pkg)) throw new IllegalArgumentException("此版本仅可入库，尚未验证自动安装、升级和回退流程。");
         if (DataEaseVersionValidator.DEV_V3.equals(pkg.get("version")) && !"install".equals(purpose))
             throw new IllegalArgumentException("dev-v3 标签可能对应不同构建，不能用作升级包或重建介质。");
         if (ADAPTER.equals(pkg.get("adapter")) && "enterprise".equals(pkg.get("edition"))
@@ -374,6 +377,7 @@ public final class DataEaseOfflinePackage {
     }
 
     static List<String> managedPurposes(Map<String, Object> pkg) {
+        if (archiveOnly(pkg)) return List.of("archive");
         if ("enterprise".equals(pkg.get("edition"))
                 && (!(pkg.get("enterpriseImages") instanceof Map<?, ?> images)
                     || !images.keySet().equals(ENTERPRISE_SERVICES.keySet()))) return List.of();
@@ -409,16 +413,25 @@ public final class DataEaseOfflinePackage {
     }
 
     /** The installer also compares the service set, deployment templates and image IDs. */
+    private static String[] gatewayRule(Map<String, Object> pkg) {
+        String version = String.valueOf(pkg.get("version"));
+        String fallback = version.matches("v3[.]\\d+[.]\\d+") ? COMPATIBILITY.getProperty("gateway.v3.*", "") : "";
+        String[] rule = COMPATIBILITY.getProperty("gateway." + version, fallback).split(",", -1);
+        if (rule.length != 6 || !"builtin".equals(pkg.get("manifestSource"))
+                || !gatewayVersion(pkg).equals(rule[2])) return null;
+        if (version.startsWith("v2.") && "v2-gateway".equals(rule[5]) && rule[4].equals(screenshotImage(pkg))) return rule;
+        if (version.startsWith("v3.") && "v3-gateway".equals(rule[5]) && "unchanged".equals(rule[4])) return rule;
+        return null;
+    }
+
     public static String gatewayUpgradeFrom(Map<String, Object> target) {
-        return "builtin".equals(target.get("manifestSource"))
-                && (String.valueOf(target.get("version")).startsWith("v3.") || v2GatewayRelease(target))
-                && "3.20.0-debian".equals(gatewayVersion(target)) ? "3.17.0-debian" : "";
+        var rule = gatewayRule(target);
+        return rule == null ? "" : rule[1];
     }
 
     public static boolean v2GatewayRelease(Map<String, Object> pkg) {
-        return "v2.10.29".equals(pkg.get("version")) && "builtin".equals(pkg.get("manifestSource"))
-                && "3.20.0-debian".equals(gatewayVersion(pkg))
-                && screenshotImage(pkg).equals("de-playwright-api:v1.65.1-noble-1120");
+        var rule = gatewayRule(pkg);
+        return rule != null && "v2-gateway".equals(rule[5]);
     }
 
     private static String screenshotImage(Map<String, Object> pkg) {
@@ -429,24 +442,49 @@ public final class DataEaseOfflinePackage {
     }
 
     public static boolean supportsGatewayUpgrade(Map<String, Object> source, Map<String, Object> target) {
-        String from = gatewayUpgradeFrom(target);
-        if (from.isEmpty() || !"builtin".equals(source.get("manifestSource"))
-                || !from.equals(gatewayVersion(source))) return false;
-        if (v2GatewayRelease(target)) return "v2.10.28".equals(source.get("version"))
-                && "de-playwright-api:v1.58.2-noble-0421".equals(screenshotImage(source));
-        return String.valueOf(source.get("version")).startsWith("v3.");
+        var rule = gatewayRule(target);
+        if (rule == null || !"builtin".equals(source.get("manifestSource"))
+                || !Objects.equals(source.get("arch"), target.get("arch"))
+                || !rule[1].equals(gatewayVersion(source))) return false;
+        if ("v2-gateway".equals(rule[5]))
+            return rule[0].equals(source.get("version")) && rule[3].equals(screenshotImage(source));
+        return ("v3.*".equals(rule[0]) ? String.valueOf(source.get("version")).matches("v3[.]\\d+[.]\\d+")
+                : rule[0].equals(source.get("version"))) && !screenshotImage(source).isEmpty()
+                && screenshotImage(source).equals(screenshotImage(target));
+    }
+
+    private static final Properties COMPATIBILITY = loadCompatibility();
+
+    private static Properties loadCompatibility() {
+        var entries = new Properties();
+        try (var stream = DataEaseOfflinePackage.class.getResourceAsStream("/operations/upgrade-compatibility.properties")) {
+            if (stream != null) entries.load(stream);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("升级兼容清单不可读。", e);
+        }
+        return entries;
+    }
+
+    private static boolean verifiedMysqlComponent(Map<String, Object> pkg) {
+        if (!ADAPTER.equals(pkg.get("adapter")) || !"enterprise".equals(pkg.get("edition"))
+                || !"builtin".equals(pkg.get("manifestSource")) || !"已校验".equals(pkg.get("status"))
+                || !(pkg.get("images") instanceof Map<?, ?> images)
+                || !(images.get("database") instanceof Map<?, ?> mysql)
+                || !(mysql.get("reference") instanceof String ref)
+                || !String.valueOf(mysql.get("id")).matches("sha256:[0-9a-f]{64}")
+                || !(pkg.get("files") instanceof Map<?, ?> files)) return false;
+        String expected = COMPATIBILITY.getProperty("mysql." + pkg.get("version"), "");
+        return expected.equals(ref.substring(ref.lastIndexOf('/') + 1) + "," + files.get("dataease/docker-compose-mysql.yml"));
     }
 
     public static boolean supportsV2ComponentUpgrade(String from, Map<String, Object> target) {
-        return "v2.10.26".equals(from) && "v2.10.28".equals(target.get("version"))
-                && "x86_64".equals(target.get("arch")) && "enterprise".equals(target.get("edition"))
-                && ADAPTER.equals(target.get("adapter"))
-                && "7a859a1d17def53591c3ced90aa04b0d54c825670b64eb4da3d64e8bbce252a3".equals(target.get("sha256"));
+        String rule = COMPATIBILITY.getProperty("mysql." + from + "." + target.get("version"), "");
+        return rule.equals(target.get("arch") + ",v2-cold-copy-v1") && verifiedMysqlComponent(target);
     }
 
     public static boolean supportsV2ComponentUpgrade(Map<String, Object> source, Map<String, Object> target) {
         return supportsV2ComponentUpgrade(String.valueOf(source.get("version")), target)
-                && "8b655ae80a873f6243e9483b755cc641fe95fefc4a6753a1e2661a861cb38b58".equals(source.get("sha256"));
+                && Objects.equals(source.get("arch"), target.get("arch")) && verifiedMysqlComponent(source);
     }
 
     private static String normalizeReference(String reference) {

@@ -292,6 +292,7 @@ public final class OperationsService {
                         continue;
                     }
                     normalizeHealth(instance);
+                    instance.put("canInstallAlongside", canInstallAlongside(instance));
                     if (legacyBindings(instance)) {
                         instance.put("needsComposeRestart", true);
                         if ("隔离运行".equals(text(instance, "status"))) instance.put("status", "运行中");
@@ -456,7 +457,7 @@ public final class OperationsService {
     }
 
     private Map<String, Object> probeInstance(Map<String, Object> request) throws Exception {
-        Map<String, Object> config = cleanConfig(map(request, "config"));
+        Map<String, Object> config = inputConfig(map(request, "config"));
         requireEnvironment(text(config, "environment"));
         if (config.containsKey("dbPort")) {
             String port = text(config, "dbPort");
@@ -476,7 +477,7 @@ public final class OperationsService {
         try {
             found = "host".equals(text(request, "mode"))
                     ? inspectVacantHost(config, input)
-                    : execution.inspect(config, input);
+                    : execution.inspectForRegistration(config, input);
         } catch (Exception error) {
             throw connectionFailure("连接识别失败", error, input);
         }
@@ -624,6 +625,7 @@ public final class OperationsService {
                         "本次识别结果已失效，请重新测试连接。"));
         Map<String, Object> instance = new LinkedHashMap<>(map(probe, "instance"));
         requireManagementMode(instance);
+        if (bool(instance, "entryRequired")) throw bad("请选择业务入口并重新识别。");
         instance.put("name", required(request, "name"));
         String environment = required(request, "environment");
         requireEnvironment(environment);
@@ -704,7 +706,14 @@ public final class OperationsService {
                 if (!text(previous, "machineIdentity").equals(text(found.instance(), "machineIdentity"))
                         || !text(previous, "arch").equals(text(found.instance(), "arch")))
                     throw conflict("服务器身份或架构已变化，请核对连接目标。");
-            } else found = execution.inspectConnection(previous, updated);
+            } else {
+                var candidate = new LinkedHashMap<>(previous);
+                if (!text(request, "businessPort").isBlank() && ComposeManager.isVendorEnterprise(previous)) {
+                    candidate.put("port", text(request, "businessPort"));
+                    candidate.put("businessProxy", true);
+                }
+                found = execution.inspectConnection(candidate, updated);
+            }
         } catch (Exception error) {
             throw connectionFailure("连接更新失败", error, updated);
         }
@@ -714,6 +723,8 @@ public final class OperationsService {
                 throw conflict("连接配置已变化，请重新打开维护。");
             String old = text(current, "credentialRef");
             boolean changedVersion = !Objects.equals(current.get("version"), found.instance().get("version"));
+            if (!vacant(previous)) current.keySet().removeAll(Set.of("mysqlContainerIp", "privateMysql", "reportedVersionImage",
+                    "databaseRouteVerified", "mysqlPublication", "businessPorts", "businessProxy", "readOnlyReason"));
             current.putAll(cleanConfig(found.instance()));
             if (changedVersion) {
                 clearHealthReport(current);
@@ -826,6 +837,10 @@ public final class OperationsService {
             for (String id : operationIds(command)) requireManagementMode(store.get("instances", id));
         }
         Map<String, String> input = credentials(request.get("credentials"));
+        if (command.containsKey("installHostId")) {
+            if (!input.isEmpty()) throw bad("同机另装沿用原实例连接，无需重新提供凭据。");
+            input.putAll(sshCredentials(secrets(installHost(command))));
+        }
         if (!text(command, "vacantTargetId").isBlank()) {
             if (SSH_FIELDS.stream().anyMatch(key -> !input.getOrDefault(key, "").isBlank()))
                 throw bad("该操作沿用实例连接，请在连接设置中维护 SSH。");
@@ -934,6 +949,8 @@ public final class OperationsService {
             candidate.put("vendorRollbackPackageId", command.get("vendorRollbackPackageId"));
         if (command.containsKey("protectionTargetVersion"))
             candidate.put("protectionTargetVersion", command.get("protectionTargetVersion"));
+        if (command.containsKey("independentProject"))
+            candidate.put("independentProject", command.get("independentProject"));
         if (command.containsKey("runtimeBootstrap"))
             candidate.put("runtimeBootstrap", command.get("runtimeBootstrap"));
         if (!fingerprint(candidate).equals(text(stored, "fingerprint")))
@@ -974,7 +991,8 @@ public final class OperationsService {
             if ("migrate".equals(kind) && number(command, "sourceRevision") != number(source(command), "revision"))
                 throw conflict("V2 源实例已变化，请重新确认迁移源。");
             if (command.containsKey("instanceRevision") && number(command, "instanceRevision")
-                    != number(command.containsKey("vacantTargetId") ? vacantTarget(command) : confirmedTarget, "revision"))
+                    != number(command.containsKey("installHostId") ? installHost(command)
+                            : command.containsKey("vacantTargetId") ? vacantTarget(command) : confirmedTarget, "revision"))
                 throw conflict("目标实例已变化，请重新确认操作目标。");
             String name = text(confirmedTarget, "name");
             if (name.isBlank() || !name.equals(text(request, "confirmTargetName")))
@@ -993,6 +1011,7 @@ public final class OperationsService {
             for (Map<String, Object> existing : instanceInventory().instances())
                 if (!text(existing, "id").equals(text(command, "vacantTargetId"))
                         && (samePhysicalHost(existing, target) || sharesDatabase(existing, target))
+                        && !separateInstall(existing, target)
                         && !(kind.equals("install") && canRetryInstall(existing, target)))
                     throw conflict("目标服务器或元数据库已被已接入环境使用，请选择空服务器与独立数据库。");
         if (kind.equals("migrate") && text(command, "targetId").isBlank() && !sameHostMigration(command)) {
@@ -1181,6 +1200,8 @@ public final class OperationsService {
         List<String> targetRunningBeforeChange = null;
         BackupPause backupPause = null;
         boolean backupServiceChange = false;
+        Map<String, Object> freshTarget = Map.of();
+        Map<String, String> freshCredentials = Map.of();
         try {
             updateTask(taskId, obj("state", "running", "status", "执行中", "startedAt", now()));
             Map<String, Object> source = source(command), target = target(command);
@@ -1249,7 +1270,7 @@ public final class OperationsService {
                         target.put("environmentConfig", environmentConfig(target));
                         setInstance(target, target);
                         updateTask(taskId, obj("targetInstanceSnapshot", target));
-                        log.accept("启动 V3，初始化全新元数据库与企业版权限表。");
+                        log.accept("启动 V3，初始化元数据库并核对权限表。");
                         execution.service(target, targetCredentials, true, true, line -> {
                             updateCurrentStage(taskId, line, false);
                             log.accept(line);
@@ -1304,6 +1325,14 @@ public final class OperationsService {
                         }, () -> updateTask(taskId, obj("dataChanged", true)),
                         rows -> updateTask(taskId, obj("businessComparison", rows)));
                 updateCurrentStage(taskId, "", true);
+                if (sameHost && bool(command, "takeOverPort")) {
+                    stage(taskId, "接管 V2 业务端口", 89, () -> {
+                        String port = text(source, "port");
+                        execution.takeOverPort(source, sourceCredentials, target, targetCredentials, port);
+                        saveMigrationPort(taskId, target, port);
+                        log.accept("两端应用已停止，已将 V3 入口切换到 " + port + "，启动后核验实际访问。");
+                    });
+                }
                 stage(
                         taskId,
                         "启动目标环境并暂停自动任务",
@@ -1317,7 +1346,8 @@ public final class OperationsService {
                 var observed = inspection.instance();
                 execution.validateBackupIdentity(source, inspection, scope);
                 execution.requireBackupScope(observed, scope);
-                boolean pause = !"online".equals(text(command, "consistent"));
+                boolean pause = !"online".equals(text(command, "consistent"))
+                        && !ExecutionService.metadataOnly(observed, scope);
                 boolean vendor = ComposeManager.isVendorEnterprise(observed);
                 boolean protect = pause && vendor && "整体备份".equals(scope);
                 if (protect) execution.checkEnterpriseProtection(observed, inspection.credentials());
@@ -1426,7 +1456,7 @@ public final class OperationsService {
                     target.put("operationPurpose", "restore");
                     updateTask(taskId, obj("deploymentStarted", true));
                     execution.install(store.get("packages", text(command, "packageId")), target,
-                            targetCredentials, false, log, installProgress(taskId, 5, 40));
+                            targetCredentials, false, log, installProgress(taskId, 5, 40, false));
                 } else if (protectionRecovery) {
                     stage(taskId, "保护现有目标并停止应用", 15, () -> {
                         execution.service(target, targetCredentials, false, false, log);
@@ -1443,7 +1473,18 @@ public final class OperationsService {
                         log.accept("已保存目标现有资源副本，数据库与网关将使用原任务的整体保护备份。");
                     });
                 } else {
-                    protectBeforeChange(taskId, target, targetCredentials, "保护现有目标并停止应用", 15, "还原前保护备份", log);
+                    targetRunningBeforeChange = protectBeforeChange(taskId, target, targetCredentials,
+                            "保护现有目标并停止应用", 15, "还原前保护备份", log);
+                    if (bool(target, "restoreToExisting")) {
+                        String saved = required(store.get("tasks", taskId), "targetBackupId");
+                        var proof = execution.verifyBackup(store.get("backups", saved));
+                        if (!BackupService.canRebuild(proof) || !BackupService.belongsToDeployment(proof, target)
+                                || !BackupService.ORIGINAL_ENTERPRISE.equals(proof.get("restoreMode"))
+                                || !Objects.equals(proof.get("databaseIdentity"), target.get("databaseIdentity")))
+                            throw conflict("目标保护备份与当前部署不符，未覆盖。");
+                        target.put("protectedGateway", required(proof, "gatewayBinding"));
+                        log.accept("已复核目标整体保护备份。将保留目标连接、端口与网关，替换数据库和业务资源。");
+                    }
                 }
                 if (protectionRecovery && Boolean.FALSE.equals(target.get("metadataDatabasePresent")))
                     stage(taskId, "重建缺失的元数据库", 30, () -> {
@@ -1488,7 +1529,7 @@ public final class OperationsService {
                 registerAndVerifyTarget(taskId, target, command);
             } else if (kind.equals("install") || kind.equals("upgrade")) {
                 Map<String, Object> installationMedia = store.get("packages", text(command, "packageId"));
-                if (!text(command, "vacantTargetId").isBlank())
+                if (command.containsKey("vacantTargetId") || command.containsKey("installHostId"))
                     stage(taskId, "复核已登记服务器", 2,
                             () -> verifyRegisteredDeployment(command, target, targetCredentials, installationMedia));
                 if ("install".equals(kind) && DataEaseOfflinePackage.ADAPTER.equals(installationMedia.get("adapter"))) {
@@ -1530,11 +1571,22 @@ public final class OperationsService {
                 }
                 // Vendor media is staged without replacing active tags. Only the
                 // actual release switch requires database / resource recovery.
-                if (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target))
+                boolean scripted = kind.equals("install") && ExecutionService.usesVendorInstaller(target);
+                if (!scripted && (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target)))
                     updateTask(taskId, obj("dataChanged", true));
-                if (kind.equals("install")) target.put("operationPurpose", "install");
+                if (kind.equals("install")) {
+                    target.put("operationPurpose", "install");
+                    if (scripted) {
+                        freshTarget = target;
+                        freshCredentials = targetCredentials;
+                    }
+                }
+                if ("upgrade".equals(kind) && bool(target, "nativeInstallation")) {
+                    execution.adoptNativeForUpgrade(store.get("packages", required(command, "vendorRollbackPackageId")),
+                            target, targetCredentials, log);
+                }
                 execution.install(installationMedia,
-                        target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId));
+                        target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId, 0, 100, scripted));
                 target.remove("operationPurpose");
                 boolean external = "external".equals(target.get("dbMode"));
                 if (external) {
@@ -1753,6 +1805,25 @@ public final class OperationsService {
                         originalFailure.put("failureDiagnostic", stageDiagnostic.view(""));
                     updateTask(taskId, originalFailure);
                 }
+                boolean rollbackInterrupted = false;
+                if (kind.equals("install") && freshTarget.containsKey("installClaim") && !uncertain && !interrupted
+                        && text(failedTask, "executionEndedAt").isBlank()
+                        && !map(failedTask, "targetInstanceSnapshot").containsKey("connectionProfile")) {
+                    try {
+                        beginStage(taskId, "回退本次安装", 95);
+                        execution.rollbackFreshInstall(freshTarget, freshCredentials, log);
+                        updateCurrentStage(taskId, "新建文件已归档，主机运行环境保留。", true);
+                        updateTask(taskId, obj("installRolledBack", true, "deploymentStarted", false, "dataChanged", false,
+                                "externalDatabaseRetained", "external".equals(freshTarget.get("dbMode"))));
+                        changed = false;
+                    } catch (Exception recovery) {
+                        interrupted = Thread.interrupted() || hasInterruptCause(recovery);
+                        rollbackInterrupted = uncertainCompletion(recovery) || interrupted;
+                        String detail = safeError(recovery, command);
+                        markStageFailed(taskId, "安装回退未完成：" + detail);
+                        updateTask(taskId, obj("installRollbackError", detail));
+                    }
+                }
                 if (backupPause != null && !uncertain && !interrupted) {
                     try {
                         var source = source(command);
@@ -1783,7 +1854,8 @@ public final class OperationsService {
                     }
                 }
                 boolean targetRestored = false;
-                if (sourceRunningBeforeMigration != null && !sourceRunningBeforeMigration.isEmpty()
+                if (sourceRunningBeforeMigration != null && (!sourceRunningBeforeMigration.isEmpty()
+                        || sameHostMigration(command) && bool(command, "takeOverPort"))
                         && !uncertainCompletion(failure)) {
                     Map<String, Object> originalSource = source(command);
                     try {
@@ -1794,6 +1866,12 @@ public final class OperationsService {
                             if (!text(failedTarget, "databaseIdentity").isBlank()) {
                                 log.accept("先核对并停止同机 V3 应用和配套服务。");
                                 execution.stopFailedMigrationTarget(failedTarget, secrets(failedTarget), log);
+                                if (bool(command, "takeOverPort")) {
+                                    String temporary = text(map(command, "config"), "port");
+                                    execution.restoreTemporaryPort(originalSource, failedTarget, secrets(failedTarget), temporary);
+                                    saveMigrationPort(taskId, failedTarget, temporary);
+                                    log.accept("已核对 V3 临时端口，原业务端口交还 V2。");
+                                }
                             }
                         }
                         log.accept("按停服前的清单启动 V2 服务并核验运行状态。");
@@ -1827,7 +1905,7 @@ public final class OperationsService {
                         markStageFailed(taskId, "恢复目标服务失败：" + detail);
                     }
                 }
-                boolean needsReconciliation = MUTATIONS.contains(kind) && uncertainCompletion(failure)
+                boolean needsReconciliation = MUTATIONS.contains(kind) && (uncertainCompletion(failure) || rollbackInterrupted)
                         && !readOnlyStage(store.get("tasks", taskId));
                 String retained = stageDiagnostic == null ? "请在任务中查看失败原因。" : stageDiagnostic.retainedMessage();
                 boolean logged = platformLogs.publishFailure(
@@ -1879,6 +1957,11 @@ public final class OperationsService {
                                                 ? " 恢复目标服务失败：" + text(latest, "serviceRecoveryError")
                                                 : bool(latest, "targetServiceRecovered") && !kind.equals("migrate")
                                                 ? " 已恢复变更前的服务状态，未执行目标写入。"
+                                                : bool(latest, "installRolledBack")
+                                                ? " 已回退本次安装，保留 Docker 和 Compose。" + (bool(latest, "externalDatabaseRetained")
+                                                        ? " 外部数据库未回滚，请核对库内数据后再试。" : " 可修正问题后重新安装。")
+                                                : !text(latest, "installRollbackError").isBlank()
+                                                ? " 安装回退未完成，请查看回退阶段日志并核对现场。"
                                                 : kind.equals("install")
                                                 ? " 请按任务日志核对本次新建的容器和目录。清理遗留部署后可对同一目标重新预检查。"
                                                 : kind.equals("uninstall")
@@ -1904,6 +1987,8 @@ public final class OperationsService {
                             appendLog(taskId, "未创建 V3 部署，已撤销临时登记。处理失败原因后可重新迁移。");
                         } else if (!registration.isEmpty() && !bool(latest, "dataChanged") && !bool(latest, "deploymentStarted")) {
                             store.saveInstanceAndTask(registration, latest);
+                            // The new login was never handed to the original host.
+                            discardSubmissionCredential(text(freshTarget, "initialAdminCredentialRef"));
                         } else {
                             var affected = MUTATIONS.contains(kind) && !kind.equals("automation") && !upgradeRecovered
                                     && (!kind.equals("backup") || backupServiceChange)
@@ -2152,6 +2237,12 @@ public final class OperationsService {
         String kind = text(command, "kind");
         boolean sameHost = sameHostMigration(command);
         Map<String, Object> source = source(command), target = target(command);
+        if (!kind.equals("check")) for (var item : List.of(source, target)) {
+            if (!text(item, "readOnlyReason").isBlank()) {
+                checks.add(check("只读接入", text(item, "readOnlyReason") + " 请在连接设置重新验证。", false));
+                return checks;
+            }
+        }
         boolean freshRestore = kind.equals("restore") && text(command, "targetId").isBlank();
         boolean protectionRestore = kind.equals("restore") && !text(command, "protectionTaskId").isBlank();
         if (protectionRestore) {
@@ -2225,6 +2316,10 @@ public final class OperationsService {
             }
             return checks;
         }
+        if ("migrate".equals(kind) && "external".equals(text(source, "dbMode"))) {
+            checks.add(check("源端数据库", sameHostSourceIssue(source), false));
+            return checks;
+        }
         if (!source.isEmpty()) {
             checks.start("源环境识别");
             boolean matches = false;
@@ -2263,7 +2358,10 @@ public final class OperationsService {
                 checks.start("备份范围");
                 try {
                     execution.requireBackupScope(source, text(command, "scope"));
-                    String detail = ComposeManager.isManagedEnterprise(source) && !ComposeManager.isVendorEnterprise(source)
+                    if (ExecutionService.metadataOnly(source, text(command, "scope"))) command.put("consistent", "online");
+                    String detail = ExecutionService.metadataOnly(source, text(command, "scope"))
+                            ? "只导出元数据库，不含独立引擎，不能用于自动还原。"
+                            : ComposeManager.isManagedEnterprise(source) && !ComposeManager.isVendorEnterprise(source)
                             ? "此部署的备份仅供校验和导出。"
                             : "已核对所选范围，可以创建备份。";
                     checks.add(check("备份范围", detail, true));
@@ -2355,7 +2453,12 @@ public final class OperationsService {
                 else if (sameHost && (!identity.equals(text(source, "hostIdentity"))
                         || bool(target, "runtimeBootstrap")))
                     checks.add(check("目标主机身份", "目标须使用 V2 当前所在的 Docker 主机。", false));
+                else if (command.containsKey("installHostId") && (bool(target, "runtimeBootstrap")
+                        || !identity.equals(text(installHost(command), "hostIdentity")) || !bool(target, "independentInstall")))
+                    checks.add(check("目标主机身份", "未确认原实例所在的 Docker 主机和部署，请先重新验证原实例。", false));
                 else command.put("targetHostIdentity", identity);
+                if (bool(target, "independentInstall"))
+                    command.put("independentProject", text(target, "composeProject"));
                 command.put("runtimeBootstrap", Boolean.TRUE.equals(target.get("runtimeBootstrap")));
             } catch (Exception error) {
                 checks.fail("新目标运行环境", error);
@@ -2377,6 +2480,7 @@ public final class OperationsService {
             for (Map<String, Object> existing : instanceInventory().instances())
                 if (!text(existing, "id").equals(text(command, "vacantTargetId"))
                         && samePhysicalHost(existing, target)
+                        && !separateInstall(existing, target)
                         && !(sameHost && text(existing, "id").equals(text(source, "id")))
                         && !(kind.equals("install") && canRetryInstall(existing, target))) {
                     conflictingRegistrations.add(text(existing, "id"));
@@ -2582,7 +2686,8 @@ public final class OperationsService {
             try {
                 Map<String, Object> backup = store.get("backups", required(command, "backupId"));
                 if ("manual".equals(text(backup, "restoreMode")))
-                    throw bad("此备份仅供校验和导出。请暂停原厂企业版实例后重新创建整体备份。");
+                    throw bad(bool(backup, "metadataOnly") ? "该导出只包含元数据库，不能自动还原。"
+                            : "此备份仅供校验和导出。请暂停原厂企业版实例后重新创建整体备份。");
                 if (!text(command, "targetId").isBlank()
                         && text(command, "protectionTaskId").isBlank() && !coverageReady(target))
                     throw bad(protectionCoverageBlock(target));
@@ -2591,6 +2696,10 @@ public final class OperationsService {
                         text(command, "restorePurpose").isBlank()
                                 ? text(command, "purpose")
                                 : text(command, "restorePurpose"));
+                if (bool(target, "restoreToExisting")) {
+                    execution.checkEnterpriseProtection(target, targetCredentials(command, target));
+                    checks.add(check("还原到已有实例", "将先保护目标，保留目标网关和连接，按备份还原账号与业务数据。", true));
+                }
                 validateVendorProtectionRollback(command, backup, target, targetCredentials(command, target));
                 var verified = execution.validateRestore(backup, target, targetCredentials(command, target));
                 if (!text(command, "targetId").isBlank()
@@ -2662,6 +2771,7 @@ public final class OperationsService {
                                         && text(backup, "databaseIdentity")
                                                 .equals(text(other, "databaseIdentity"))) continue;
                     }
+                    if (separateInstall(other, target)) continue;
                     Map<String, Object> observed = other;
                     boolean sameName =
                             !text(other, "dbName").isBlank()
@@ -2678,7 +2788,7 @@ public final class OperationsService {
                             String name = text(other, "name");
                             String action = isLocked(text(other, "id"))
                                     ? "正在执行任务，请待该任务完成后重试。"
-                                    : "的数据库身份尚未确认，请在该实例的连接设置中验证后重试。";
+                                    : "的同名数据库可能与目标共用，请在该实例的连接设置中验证后重试。";
                             checks.add(check("共享元数据库识别", "实例「" + name + "」" + action, false));
                             continue;
                         }
@@ -2750,6 +2860,7 @@ public final class OperationsService {
             execution.validateVendorRelease(rollback, pkg, target, targetCredentials(command, target), false);
             command.put("vendorRollbackPackageId", rollback.get("id"));
             checks.add(check(rollbackCheck, "已核对原厂部署和回退离线包 " + description + "。"
+                    + (bool(target, "nativeInstallation") ? "保护备份通过后将保留原 dectl，切换为支持升级和回退的命令。卸载仍由原厂管理。" : "")
                     + (DataEaseOfflinePackage.supportsGatewayUpgrade(rollback, pkg) ? gatewayUpgradeDetail(rollback, pkg) : ""), true));
             return true;
         } catch (Exception error) {
@@ -2786,7 +2897,7 @@ public final class OperationsService {
                 throw bad("普通升级必须在相同主版本内，V2 → V3 请使用迁移。");
             if (ComposeManager.isManagedEnterprise(target) != "enterprise".equals(verified.get("edition"))
                     || ComposeManager.isManagedEnterprise(target) && !ComposeManager.isVendorEnterprise(target))
-                throw bad("升级包须与当前部署的版本类型一致，且企业版须由运维中心使用原厂离线包部署。");
+                throw bad("升级包须与当前部署的版本类型一致，且企业版须能核实原厂部署与回退介质。");
         }
         if (kind.equals("upgrade") && compareVersion(text(pkg, "version"), text(source, "version")) <= 0)
             throw bad("升级目标版本必须高于当前版本。");
@@ -2850,17 +2961,17 @@ public final class OperationsService {
 
     private static String sameHostSourceIssue(Map<String, Object> source) {
         if ("external".equals(text(source, "dbMode")))
-            return "同机新建 V3 需要内置 MySQL。当前 V2 使用外部数据库，请选择独立的已有 V3 并检查迁移条件。";
+            return "当前 V2 使用外部数据库。自动迁移仅支持内置 MySQL，迁入已有 V3 也有此限制。";
         if (source.containsKey("databaseService") && text(source, "databaseService").isBlank()
                 && !text(source, "dbHost").isBlank())
-            return "当前 V2 的 Compose 项目中未识别到内置 MySQL 服务。请核对数据库配置，使用外部数据库时请选择独立的已有 V3。";
-        if (!ComposeManager.isVendorEnterprise(source))
-            return "当前 V2 未识别为原厂单机企业版。同机新建 V3 需要原厂单机企业版 V2 和内置 MySQL，请选择独立的已有 V3 并检查迁移条件。";
+            return "当前 V2 的 Compose 项目中未识别到内置 MySQL 服务。请核对数据库配置。自动迁移暂不支持外部数据库。";
+        if (!ComposeManager.isVendorEnterprise(source) && !ComposeManager.communityMigrationSource(source))
+            return "同机新建 V3 需要可核验的单机企业版或社区版 V2 和独立的内置 MySQL。";
         if (!Set.of("local", "ssh").contains(text(source, "connection"))
                 || !"MySQL".equals(text(source, "dbType")) || text(source, "composeProject").isBlank()
                 || text(source, "databaseService").isBlank()
                 || text(source, "hostIdentity").isBlank() || text(source, "databaseIdentity").isBlank())
-            return "同机迁移需要可创建整体保护备份的原厂单机企业版 V2、内置 MySQL 和可用的本机或 SSH 连接。";
+            return "同机迁移需要可创建整体保护备份的单机 V2、内置 MySQL 和可用的本机或 SSH 连接。";
         if (!DataEaseVersionValidator.isSupportedV2Release(text(source, "version")))
             return "同机迁移支持 v2.10.26 及以上的 V2 实例。";
         return "";
@@ -2872,11 +2983,19 @@ public final class OperationsService {
             throw bad(protectionCoverageBlock(source));
         String issue = sameHostSourceIssue(source);
         if (!issue.isBlank()) throw bad(issue);
-        if (!ComposeManager.isVendorEnterprise(target) || !DataEaseVersionValidator.isV3Target(text(pkg, "version")))
-            throw bad("请选择 V3 企业版完整离线安装包。");
+        boolean enterprise = ComposeManager.isVendorEnterprise(source);
+        if (!DataEaseOfflinePackage.ADAPTER.equals(pkg.get("adapter"))
+                || enterprise != ComposeManager.isVendorEnterprise(target)
+                || !(enterprise ? "enterprise" : "community").equals(pkg.get("edition"))
+                || !DataEaseVersionValidator.isV3Target(text(pkg, "version")))
+            throw bad("请选择与 V2 相同类型的 V3 " + (enterprise ? "企业版" : "社区版") + "完整离线包。");
         requireEnvironment(text(target, "environment"));
         if (text(target, "name").isBlank() || text(target, "name").equals(text(source, "name")))
             throw bad("请为新 V3 填写与源实例不同的名称。");
+        if (bool(command, "takeOverPort") && (bool(source, "businessProxy")
+                || source.get("businessPorts") instanceof List<?> entries && entries.size() != 1
+                || !text(source, "port").matches("[1-9][0-9]{0,4}") || number(source, "port") > 65535))
+            throw bad("只有能确认唯一业务映射的 V2 才可接管原端口。");
         if (text(target, "port").equals(text(source, "port")))
             throw bad("新 V3 的业务端口须与 V2 不同，以便保留原实例。");
         validatePackage(pkg, target, "install", source, command, pkg);
@@ -3789,6 +3908,8 @@ public final class OperationsService {
                         "无法确认原 V2 内置 MySQL 是否已停止，源端和目标端都需要现场核查。");
                 return;
             }
+            if (initial && bool(task, "sameHostMigration") && bool(map(task, "command"), "takeOverPort"))
+                throw new IllegalStateException("V3 接管后核验失败。" + failureDetail, error);
             String recovery = failureDetail;
             synchronized (this) {
                 Map<String, Object> current = store.get("tasks", id);
@@ -4537,7 +4658,21 @@ public final class OperationsService {
         target.remove("protectionRecovery");
         target.remove("vendorProtectionRollback");
         target.remove("metadataDatabasePresent");
+        target.remove("independentInstall");
+        target.remove("checkIndependentInstall");
+        target.remove("checkVendorInstall");
+        target.remove("installClaim");
+        target.remove("installScriptStarted");
+        target.remove("installProject");
+        target.remove("installDectl");
+        target.remove("installNetwork");
+        target.remove("installNewNetwork");
+        target.remove("peerProject");
+        target.remove("peerDirectory");
         target.remove("freshRestoreTarget");
+        target.remove("vacantRebuild");
+        target.remove("restoreToExisting");
+        target.remove("protectedGateway");
         target.remove("stagedMysqlContainer");
         String targetId = text(task, "targetId");
         target.put("id", targetId);
@@ -4609,6 +4744,14 @@ public final class OperationsService {
         store.put("tasks", id, task);
     }
 
+    private synchronized void saveMigrationPort(String taskId, Map<String, Object> target, String port) {
+        var task = store.get("tasks", taskId);
+        target.put("port", port);
+        if (ComposeManager.isVendorEnterprise(target)) target.put("businessPorts", List.of(port));
+        task.put("targetInstanceSnapshot", target);
+        store.saveInstanceAndTask(target, task);
+    }
+
     private synchronized void setInstance(
             Map<String, Object> instance, Map<String, Object> changes) {
         if (text(instance, "id").isBlank()
@@ -4665,14 +4808,14 @@ public final class OperationsService {
         updateCurrentStage(id, result, true);
     }
 
-    private ExecutionService.InstallProgress installProgress(String id) {
-        return installProgress(id, 0, 100);
-    }
-
-    private ExecutionService.InstallProgress installProgress(String id, int from, int to) {
+    private ExecutionService.InstallProgress installProgress(String id, int from, int to, boolean scripted) {
         return new ExecutionService.InstallProgress() {
             @Override public void start(String title, int milestone) {
                 beginStage(id, title, from + (to - from) * milestone / 100);
+            }
+
+            @Override public void directoryClaimed() {
+                if (scripted) updateTask(id, obj("deploymentStarted", true, "dataChanged", true));
             }
 
             @Override public void beforeVendorSwitch() {
@@ -4828,6 +4971,7 @@ public final class OperationsService {
                 if (!sameHost) titles.add("创建并校验源端保护备份");
                 titles.addAll(List.of("创建并校验目标保护备份", "复核两端保护备份", MIGRATION_WRITE_RECHECK));
                 for (var phase : MigrationService.Phase.values()) titles.add(phase.title());
+                if (sameHost && bool(command, "takeOverPort")) titles.add("接管 V2 业务端口");
                 titles.add("启动目标环境并暂停自动任务");
             }
             case "backup" -> {
@@ -4859,9 +5003,12 @@ public final class OperationsService {
                         titles.addAll(List.of(UPGRADE_PLUGINS_RECHECK, UPGRADE_ROLLBACK_RECHECK));
                     titles.addAll(List.of(UPGRADE_SPACE_RECHECK, SERVICE_SNAPSHOT, "停服并建立升级保护备份"));
                 }
-                if (!text(command, "vacantTargetId").isBlank()) titles.add("复核已登记服务器");
+                if (command.containsKey("vacantTargetId") || command.containsKey("installHostId")) titles.add("复核已登记服务器");
                 boolean external = !upgrade && "external".equals(text(map(command, "config"), "dbMode"));
-                titles.addAll(ExecutionService.installStageTitles(offlineCompose, upgrade, external));
+                if (offlineCompose && !upgrade && !command.containsKey("independentProject")
+                        && !command.containsKey("installHostId"))
+                    titles.addAll(ExecutionService.vendorInstallStageTitles(external));
+                else titles.addAll(ExecutionService.installStageTitles(offlineCompose, upgrade, external));
                 if (external) titles.add(EXTERNAL_SCHEMA_RECHECK);
                 titles.add(START_SERVICES);
                 if (!upgrade && offlineCompose) titles.add("初始化并核验 DataEase 管理员");
@@ -4925,12 +5072,15 @@ public final class OperationsService {
                         "sourceId",
                         "targetId",
                         "vacantTargetId",
+                        "installHostId",
                         "backupId",
                         "packageId",
                         "protectionTaskId",
                         "scope",
                         "consistent",
                         "copySyncTaskLogs",
+                        "takeOverPort",
+                        "restoreToExisting",
                         "includeImages",
                         "targetMode",
                         "restorePurpose",
@@ -4945,8 +5095,8 @@ public final class OperationsService {
         if (text(command, "sourceId").isBlank() && !text(request, "instanceId").isBlank())
             command.put("sourceId", request.get("instanceId"));
         if (request.containsKey("config"))
-            command.put("config", cleanConfig(map(request, "config")));
-        for (String optionalId : List.of("packageId", "backupId", "sourceId", "targetId", "vacantTargetId"))
+            command.put("config", inputConfig(map(request, "config")));
+        for (String optionalId : List.of("packageId", "backupId", "sourceId", "targetId", "vacantTargetId", "installHostId"))
             if (text(command, optionalId).isBlank()) command.remove(optionalId);
         if (kind.equals("backup") && !SCOPES.contains(text(command, "scope")))
             command.put("scope", "整体备份");
@@ -4961,7 +5111,7 @@ public final class OperationsService {
         if (List.of("installAccess", "changeAccess", "migrationAccess").stream().anyMatch(request::containsKey))
             throw bad("页面版本已过期。请刷新后重新确认部署，服务将沿用原 Compose 的端口配置。");
         if (Set.of("install", "upgrade", "plugin", "restore").contains(kind)
-                && (command.containsKey("targetId") || command.containsKey("vacantTargetId")
+                && (command.containsKey("targetId") || command.containsKey("vacantTargetId") || command.containsKey("installHostId")
                 || (Set.of("upgrade", "plugin").contains(kind) && command.containsKey("sourceId")))) {
             if (!request.containsKey("instanceRevision")) throw bad("请刷新后重新确认操作目标。");
             command.put("instanceRevision", number(request, "instanceRevision"));
@@ -4975,6 +5125,25 @@ public final class OperationsService {
                 throw bad("恢复方式与所选目标不一致，请重新选择恢复目标。");
             if (registered && vacant(store.get("instances", text(command, "targetId"))))
                 throw conflict("所选实例已卸载。请选择整体备份，改用空服务器重建。");
+        }
+        if (command.containsKey("installHostId")) {
+            if (!kind.equals("install") || command.containsKey("vacantTargetId") || command.containsKey("sourceId")
+                    || !text(command, "protectionTaskId").isBlank() || command.containsKey("backupId"))
+                throw bad("同机另装只支持在已登记的服务器上新增部署。");
+            var parent = installHost(command);
+            var settings = new LinkedHashMap<>(map(command, "config"));
+            settings.keySet().retainAll(Set.of("name", "path", "port", "dbMode", "dbName", "dbType"));
+            if (!"builtin".equals(text(settings, "dbMode")) || !"MySQL".equals(text(settings, "dbType"))
+                    || !DataEaseOfflinePackage.ADAPTER.equals(store.get("packages", required(command, "packageId")).get("adapter")))
+                throw bad("同机另装需要原厂离线包和独立的内置 MySQL。");
+            String name = required(settings, "name").strip();
+            required(settings, "path");
+            if (name.equals(text(parent, "name")) || sharesDirectory(parent, Map.of(
+                    "host", text(parent, "host"), "path", settings.get("path")))
+                    || text(parent, "port").equals(required(settings, "port")))
+                throw bad("新实例须使用不同的名称、独立安装目录和空闲端口。");
+            settings.put("name", name);
+            command.put("config", settings);
         }
         if ("external".equals(text(map(command, "config"), "dbMode")) && kind.equals("install")) {
             if (text(command, "vacantTargetId").isBlank())
@@ -5062,6 +5231,21 @@ public final class OperationsService {
         return "migrate".equals(text(command, "kind")) && "same-host".equals(text(command, "targetMode"));
     }
 
+    private static boolean canInstallAlongside(Map<String, Object> instance) {
+        return Set.of("运行中", "已停止").contains(text(instance, "status"))
+                && text(instance, "readOnlyReason").isBlank() && !bool(instance, "recoveryRequired")
+                && text(instance, "archivedByMigrationTo").isBlank()
+                && !text(instance, "hostIdentity").isBlank() && !text(instance, "composeProject").isBlank()
+                && !text(instance, "port").isBlank() && !text(instance, "path").isBlank();
+    }
+
+    private Map<String, Object> installHost(Map<String, Object> command) {
+        var existing = store.get("instances", required(command, "installHostId"));
+        if (!canInstallAlongside(existing) || number(existing, "revision") != number(command, "instanceRevision"))
+            throw conflict("原实例状态或连接已变化，请重新选择服务器。");
+        return existing;
+    }
+
     private Map<String, Object> vacantTarget(Map<String, Object> command) {
         String id = text(command, "vacantTargetId");
         if (id.isBlank()) return Map.of();
@@ -5077,13 +5261,31 @@ public final class OperationsService {
 
     private Map<String, Object> target(Map<String, Object> command) {
         String kind = text(command, "kind");
-        if (!text(command, "targetId").isBlank())
-            return store.get("instances", text(command, "targetId"));
+        if (!text(command, "targetId").isBlank()) {
+            var selected = new LinkedHashMap<>(store.get("instances", text(command, "targetId")));
+            if ("restore".equals(kind) && bool(command, "restoreToExisting")) {
+                var incoming = store.get("backups", required(command, "backupId"));
+                if (!text(command, "protectionTaskId").isBlank() || !command.containsKey("instanceRevision")
+                        || !BackupService.ORIGINAL_ENTERPRISE.equals(incoming.get("restoreMode"))
+                        || BackupService.belongsToDeployment(incoming, selected))
+                    throw bad("还原目标已变化，请重新选择并确认要覆盖的已有实例。");
+                selected.put("restoreToExisting", true);
+            }
+            return selected;
+        }
         if (Set.of("backup", "check", "service", "plugin", "upgrade", "automation").contains(kind)) {
             Map<String, Object> target = new LinkedHashMap<>(source(command));
             return target;
         }
         Map<String, Object> target = new LinkedHashMap<>(map(command, "config"));
+        if (command.containsKey("installHostId")) {
+            var existing = installHost(command);
+            copyHostFields(existing, target);
+            target.remove("localBuiltin");
+            target.put("environment", text(existing, "environment"));
+            target.put("peerProject", text(existing, "composeProject"));
+            target.put("peerDirectory", text(existing, "path"));
+        }
         var registration = vacantTarget(command);
         if (!registration.isEmpty()) {
             copyHostFields(registration, target);
@@ -5124,6 +5326,11 @@ public final class OperationsService {
             target.putIfAbsent("dbName", vendorEnterprise ? pkg.getOrDefault("defaultDatabaseName", "dataease")
                     : v2 ? "dataease_v2" : "dataease_v3");
             target.putIfAbsent("port", vendorEnterprise ? pkg.getOrDefault("defaultServicePort", 9080) : 8100);
+            if (kind.equals("install") && DataEaseOfflinePackage.ADAPTER.equals(pkg.get("adapter"))) {
+                target.put("checkVendorInstall", true);
+                if ("builtin".equals(text(target, "dbMode"))) target.put("checkIndependentInstall", true);
+            }
+            if (sameHost && !vendorEnterprise) target.put("deploymentAdapter", DataEaseOfflinePackage.ADAPTER);
             if (vendorEnterprise) {
                 target.put("deploymentAdapter", ComposeManager.VENDOR_ENTERPRISE_ADAPTER);
             }
@@ -5145,6 +5352,8 @@ public final class OperationsService {
             target.put("dbType", backup.get("dbType"));
             target.putIfAbsent("arch", backup.get("arch"));
             target.put("freshRestoreTarget", true);
+            target.put("vacantRebuild", !registration.isEmpty() && !bool(command, "sourceOffline")
+                    && Set.of("disaster", "recovery").contains(text(command, "restorePurpose")));
             if (!text(command, "packageId").isBlank()) {
                 var pkg = media.packageDisplay(store.get("packages", text(command, "packageId")));
                 boolean vendor = DataEaseOfflinePackage.ADAPTER.equals(pkg.get("adapter"))
@@ -5166,6 +5375,10 @@ public final class OperationsService {
                     target.put("dbPort", 3306);
                 }
             }
+        }
+        if (command.containsKey("independentProject")) {
+            target.put("composeProject", command.get("independentProject"));
+            target.put("independentInstall", true);
         }
         if (!text(command, "newTargetId").isBlank()) target.put("id", command.get("newTargetId"));
         if (!text(command, "targetHostIdentity").isBlank())
@@ -5203,6 +5416,7 @@ public final class OperationsService {
 
     private static boolean locksInstance(Map<String, Object> task, String id) {
         return id.equals(text(task, "targetId")) || id.equals(text(task, "instanceId"))
+                || (!id.isBlank() && id.equals(text(map(task, "command"), "installHostId")))
                 || ("uninstall".equals(text(task, "kind")) && !id.isBlank()
                     && id.equals(text(map(task, "command"), "dectlSourceId")));
     }
@@ -5214,7 +5428,7 @@ public final class OperationsService {
 
     private boolean adminTargetReady(Map<String, Object> instance, List<Map<String, Object>> tasks, boolean reset) {
         String id = text(instance, "id");
-        if (adminOperations.contains(id) || !accountOperationSupported(instance) || bool(instance, "recoveryRequired")
+        if (!text(instance, "readOnlyReason").isBlank() || adminOperations.contains(id) || !accountOperationSupported(instance) || bool(instance, "recoveryRequired")
                 || reset && !ComposeManager.isManagedEnterprise(instance)) return false;
         var activeTasks = activeInstanceTasks(id, tasks);
         if (activeTasks.isEmpty()) return "运行中".equals(text(instance, "status")) || "隔离运行".equals(text(instance, "status"));
@@ -5421,7 +5635,7 @@ public final class OperationsService {
 
     private Set<String> operationIds(Map<String, Object> command) {
         Set<String> ids = new LinkedHashSet<>();
-        for (String key : List.of("sourceId", "targetId", "vacantTargetId"))
+        for (String key : List.of("sourceId", "targetId", "vacantTargetId", "installHostId"))
             if (!text(command, key).isBlank()) ids.add(text(command, key));
         return ids;
     }
@@ -5429,7 +5643,7 @@ public final class OperationsService {
     private String fingerprint(Map<String, Object> command) {
         try {
             Map<String, Object> snapshot = new TreeMap<>(command);
-            for (String key : List.of("sourceId", "targetId", "vacantTargetId"))
+            for (String key : List.of("sourceId", "targetId", "vacantTargetId", "installHostId"))
                 if (!text(command, key).isBlank())
                     snapshot.put(key + "Snapshot", store.get("instances", text(command, key)));
             if (!text(command, "packageId").isBlank())
@@ -5487,6 +5701,7 @@ public final class OperationsService {
                                                 "command",
                                                 "fingerprint",
                                                 "machineidentity",
+                                                "peerproject", "peerdirectory",
                                                 "deploymentid",
                                                 "stagedmysqlcontainer",
                                                 "internalpath",
@@ -5494,6 +5709,9 @@ public final class OperationsService {
                                                 "packagefilestate",
                                                 "upgradecompatibility",
                                                 "gatewaybinding",
+                                                "gatewayfiles",
+                                                "reportedversionimage",
+                                                "protectedgateway",
                                                 "gatewayrollbackstarted",
                                                 "payloadpath",
                                                 "workingdirectory",
@@ -5504,6 +5722,16 @@ public final class OperationsService {
         }
         if (value instanceof List<?> list) return list.stream().map(this::scrub).toList();
         return value;
+    }
+
+    private Map<String, Object> inputConfig(Map<String, Object> input) {
+        var result = cleanConfig(input);
+        // A client may select a business entry, but cannot attest to host, service or database identity.
+        result.keySet().removeAll(Set.of("readOnlyReason", "databaseIdentity", "databaseRouteVerified",
+                "hostIdentity", "privateMysql", "mysqlContainerIp", "mysqlPublication", "businessPorts",
+                "managedServiceCount", "auxiliaryServices", "supportedDeployment", "nativeInstallation",
+                "composeProject", "composeFiles", "composeFile", "applicationService", "databaseService", "reportedVersionImage"));
+        return result;
     }
 
     private Map<String, Object> cleanConfig(Map<String, Object> input) {
@@ -5547,10 +5775,18 @@ public final class OperationsService {
                         "composeProject",
                         "composeFiles",
                         "serviceCount",
+                        "auxiliaryServices",
+                        "managedServiceCount",
                         "image",
                         "hostFingerprint",
                         "databaseIdentity",
                         "databaseRouteVerified",
+                        "readOnlyReason",
+                        "reportedVersionImage",
+                        "mysqlContainerIp",
+                        "businessPorts",
+                        "businessProxy",
+                        "mysqlPublication",
                         "privateMysql",
                         "hostIdentity");
         for (var entry : input.entrySet())
@@ -5620,7 +5856,30 @@ public final class OperationsService {
             }
     }
 
+    static boolean distinctBuiltinHosts(Map<String, Object> a, Map<String, Object> b) {
+        for (var endpoint : List.of(a, b)) {
+            if (!"builtin".equals(endpoint.get("dbMode")) || !bool(endpoint, "databaseRouteVerified")
+                    || !bool(endpoint, "privateMysql") || text(endpoint, "databaseService").isBlank()
+                    || text(endpoint, "composeProject").isBlank() || text(endpoint, "machineIdentity").isBlank()
+                    || text(endpoint, "hostIdentity").isBlank() || text(endpoint, "hostIdentity").startsWith("machine:")
+                    || !text(endpoint, "readOnlyReason").isBlank()) return false;
+        }
+        return !a.get("machineIdentity").equals(b.get("machineIdentity"))
+                && !a.get("hostIdentity").equals(b.get("hostIdentity"));
+    }
+
+    private boolean separateInstall(Map<String, Object> existing, Map<String, Object> target) {
+        // A registered deployment may share a host only through its saved, locked connection.
+        return bool(target, "checkIndependentInstall") && !text(target, "peerProject").isBlank()
+                && samePhysicalHost(existing, target)
+                && !vacant(existing) && !isLocked(text(existing, "id"))
+                && !text(existing, "composeProject").isBlank() && !text(existing, "path").isBlank()
+                && !sharesDirectory(existing, target) && !text(existing, "port").equals(text(target, "port"))
+                && !text(existing, "composeProject").equals(ExecutionService.independentProject(target));
+    }
+
     private boolean independentBuiltinDatabases(Map<String, Object> a, Map<String, Object> b) {
+        if (distinctBuiltinHosts(a, b)) return true;
         // A vendor service name is confined to its Docker network. Only skip the
         // extra live probe with evidence of two separate hosts and private MySQLs.
         return ComposeManager.usesPrivateMysql(a) && ComposeManager.usesPrivateMysql(b)
@@ -5638,6 +5897,7 @@ public final class OperationsService {
         if (!text(a, "dbSchema").isBlank()
                 && !text(b, "dbSchema").isBlank()
                 && !text(a, "dbSchema").equals(text(b, "dbSchema"))) return false;
+        if (distinctBuiltinHosts(a, b)) return false;
         // The vendor service name is scoped to its Docker host, unlike a published DB endpoint.
         if (ComposeManager.usesPrivateMysql(a) && ComposeManager.usesPrivateMysql(b))
             return samePhysicalHost(a, b);
@@ -5753,9 +6013,8 @@ public final class OperationsService {
         if (!scope.isEmpty()) limits.put("backup", scope);
         String deployment = ComposeManager.deploymentIssue(instance);
         if (!deployment.isEmpty()) limits.put("deployment", deployment);
-        if (ComposeManager.isVendorEnterprise(instance) && bool(instance, "nativeInstallation"))
-            limits.put("upgrade", "原厂脚本安装的企业版缺少平台升级回退记录。请先整体备份，按原厂流程升级后重新验证连接。");
         if (text(instance, "version").matches("v?2[.].*")) {
+            if ("external".equals(text(instance, "dbMode"))) limits.put("migration", sameHostSourceIssue(instance));
             String sameHost = sameHostSourceIssue(instance);
             if (!sameHost.isBlank()) limits.put("sameHost", sameHost);
         }
