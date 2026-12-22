@@ -173,8 +173,13 @@ final class CheckGuidance {
 
     private static String[] pluginGuidance(String title, String detail) {
         if ("插件安装条件".equals(title)) {
-            if (detail.contains("admin") || detail.contains("API 前缀") || detail.contains("登录"))
+            if (detail.contains("登录协议"))
+                return new String[] {"manual", "", "", "在实例详情的连接设置中重新识别 DataEase 版本。"};
+            if (detail.contains("公钥") || detail.contains("API 前缀"))
+                return new String[] {"configure", "", "核对 API 前缀", "请确认 API 前缀包含实际部署路径。"};
+            if (detail.contains("账号或密码错误") || detail.contains("admin 密码"))
                 return new String[] {"configure", "", "核对登录信息", "请使用目标 DataEase 的 admin 密码。"};
+            if (detail.contains("登录") || detail.contains("admin 账号")) return null;
             if (detail.contains("授权"))
                 return new String[] {"manual", "", "", "在目标 DataEase 更新企业授权后重试。"};
             if (detail.contains("已在目标登记"))

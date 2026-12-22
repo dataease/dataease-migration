@@ -102,9 +102,10 @@ public class ComposeManager {
                 if (!"true".equalsIgnoreCase(environment.get(option[1]))
                         && exists(i, c, path + "/" + extra)) files.add(extra);
             }
-        if ("true".equals(environment.get("DE_OPS_SAME_HOST_TARGET"))) {
+        if ("true".equals(environment.get("DE_OPS_SAME_HOST_TARGET"))
+                || "true".equals(environment.get("DE_OPS_DIRECT_ETCD"))) {
             if (!exists(i, c, path + "/" + INSTANCE_OVERRIDE))
-                throw new IllegalArgumentException("同机 V3 实例缺少独立的 Compose 配置。");
+                throw new IllegalArgumentException("缺少实例的 Compose 覆盖配置，请恢复安装目录下的 " + INSTANCE_OVERRIDE + "。");
             files.add(INSTANCE_OVERRIDE);
         }
         if ("true".equals(environment.get("DE_OPS_VENDOR_COMPOSE")) && exists(i, c, path + "/" + RELEASE_OVERRIDE))

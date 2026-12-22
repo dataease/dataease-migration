@@ -1,5 +1,6 @@
 package com.dataease.migration.operations.media;
 
+import com.dataease.migration.service.DataEaseVersionValidator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -11,6 +12,8 @@ import java.util.*;
 
 /** Verifies the vendor's offline Compose layout. Vendor scripts are never run. */
 public final class DataEaseOfflinePackage {
+    public static final String APISIX_CONFIG = "apisix/apisix_conf/config.yaml";
+    public static final String APISIX_LOG_HOOK = "apisix/hooks/log_rotate.lua";
     public static final String ADAPTER = "dataease-compose-v1";
     public static final List<String> DOCKER_BINARIES =
             List.of("docker", "dockerd", "docker-compose", "containerd", "containerd-shim-runc-v2",
@@ -131,20 +134,23 @@ public final class DataEaseOfflinePackage {
                     info.put("archive", root.relativize(archive).toString().replace('\\', '/'));
                     if (index.dockerLoadBytes() != null) info.put("dockerLoadBytes", index.dockerLoadBytes());
                     if (application) {
-                        if (!imageVersion.matches("v?[23]\\.\\d+\\.\\d+")) continue;
-                        String exact =
-                                imageVersion.startsWith("v") ? imageVersion : "v" + imageVersion;
+                        boolean dev = DataEaseVersionValidator.DEV_V3.equals(imageVersion);
+                        if (!dev && !imageVersion.matches("v?[23]\\.\\d+\\.\\d+")) continue;
+                        String exact = dev || imageVersion.startsWith("v") ? imageVersion : "v" + imageVersion;
                         if (app != null && (!app.get("id").equals(id) || !version.equals(exact)))
                             throw new IllegalArgumentException("离线包含多个应用版本，无法确定安装目标");
                         app = info;
                         version = exact;
                     } else if (mysql) {
-                        if (!imageVersion.matches("8\\.(0|4)\\.\\d+")) continue;
+                        // Vendor MySQL 8.4 images may include a fourth, packaging revision.
+                        if (!imageVersion.matches("8\\.(?:0\\.\\d+|4\\.\\d+(?:\\.\\d+)?)")) continue;
                         if (database != null && !database.get("id").equals(id))
                             throw new IllegalArgumentException("离线包含多个数据库镜像，无法确定目标");
                         database = info;
                     } else {
                         info.put("arch", actualArch);
+                        if ("etcd".equals(repository) && directEtcd(cfg.path("config")))
+                            info.put("directEtcd", true);
                         String key = normalizeReference(reference) + "/" + actualArch;
                         Map<String, Object> existing = enterpriseImages.putIfAbsent(key, info);
                         if (existing != null && !existing.get("id").equals(id))
@@ -155,6 +161,11 @@ public final class DataEaseOfflinePackage {
         }
         if (app == null || database == null)
             throw new IllegalArgumentException("离线包须包含精确版本 DataEase 与 MySQL 8.0/8.4 镜像");
+        if (DataEaseVersionValidator.DEV_V3.equals(version)) {
+            if (!(services.get("dataease") instanceof Map<?, ?> service)
+                    || !app.get("reference").equals(service.get("image")))
+                throw new IllegalArgumentException("dev-v3 离线包的应用镜像与 Compose 声明不一致");
+        }
         if (version.startsWith("v2.")) {
             String[] numbers = version.substring(1).split("\\.");
             if (Integer.parseInt(numbers[1]) < 10
@@ -212,7 +223,7 @@ public final class DataEaseOfflinePackage {
         String edition = defaults.getOrDefault("DE_INSTALL_MODE", "unknown");
         if (!Set.of("community", "enterprise").contains(edition)) edition = "unknown";
         List<String> dbTypes = new ArrayList<>(List.of("MySQL"));
-        if (version.startsWith("v3.")) {
+        if (DataEaseVersionValidator.isV3Target(version)) {
             Path templates = root.resolve("dataease/templates/jpa");
             Map<String, String> profiles = Map.of(
                     "pg", "PostgreSQL", "oracle", "Oracle", "dm", "DM",
@@ -284,6 +295,17 @@ public final class DataEaseOfflinePackage {
         return true;
     }
 
+    // The vendor also ships upstream etcd without the Bitnami entrypoint. Inspect
+    // the same image config used for the image ID, not the mutable image tag.
+    static boolean directEtcd(JsonNode config) {
+        JsonNode cmd = config.path("Cmd");
+        if (!config.path("Entrypoint").isEmpty() || !cmd.isArray() || cmd.size() != 1
+                || !"/usr/local/bin/etcd".equals(cmd.path(0).asText())) return false;
+        for (JsonNode entry : config.path("Env"))
+            if (entry.asText().startsWith("ETCD_")) return false;
+        return true;
+    }
+
     private static Map<String, Map<String, Object>> enterpriseImages(Path root,
             Map<String, Map<String, Object>> available, String arch, String version) throws Exception {
         Map<String, Map<String, Object>> result = new TreeMap<>();
@@ -313,19 +335,38 @@ public final class DataEaseOfflinePackage {
                 result.put(name, image);
             }
         }
-        for (String file : List.of("apisix/apisix_conf/config.yaml", "apisix/plugins/cas-auth.lua",
-                "apisix/plugins/hmac-auth.lua")) {
-            Path asset = root.resolve("dataease").resolve(file);
-            if (!Files.isRegularFile(asset) || Files.size(asset) > 1024 * 1024)
-                throw new IllegalArgumentException("企业版离线包缺少 APISIX 配置或插件文件");
-        }
+        gatewayAssets(root.resolve("dataease"));
         if (!Files.readString(root.resolve("dataease/apisix/apisix_conf/config.yaml")).contains("key: DE_APISIX_KEY")
                 || !Files.readString(root.resolve("dataease/templates/application.yml")).contains("key: DE_APISIX_KEY"))
             throw new IllegalArgumentException("企业版离线包的 APISIX 密钥配置结构不受支持");
         return result;
     }
 
+    // Docker creates a directory for a missing bind source. Check the declared
+    // files before bringing down a V2 source, and deploy exactly the same set.
+    public static List<String> gatewayAssets(Path vendor) throws java.io.IOException {
+        var files = new ArrayList<>(List.of(APISIX_CONFIG,
+                "apisix/plugins/cas-auth.lua", "apisix/plugins/hmac-auth.lua"));
+        Path compose = vendor.resolve("docker-compose-apisix.yml");
+        if (Files.size(compose) > 65536) throw new IllegalArgumentException("APISIX 服务配置过大");
+        String definition = Files.readString(compose);
+        boolean mounted = definition.contains("/" + APISIX_LOG_HOOK + ":/usr/local/apisix/apisix/dataease_log_rotate.lua");
+        if (mounted) files.add(APISIX_LOG_HOOK);
+        for (String file : files) {
+            Path asset = vendor.resolve(file);
+            if (!Files.isRegularFile(asset, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(asset) == 0 || Files.size(asset) > 1024 * 1024)
+                throw new IllegalArgumentException("离线包缺少有效的 APISIX 文件 " + asset.getFileName());
+        }
+        if (!mounted && (definition.contains("dataease_log_rotate.lua")
+                || Files.readString(vendor.resolve(APISIX_CONFIG)).contains("apisix.dataease_log_rotate")))
+            throw new IllegalArgumentException("APISIX 已启用日志轮转，但未正确挂载 log_rotate.lua。");
+        return files;
+    }
+
     public static void requireManagedDeployment(Map<String, Object> pkg, String purpose) {
+        if (DataEaseVersionValidator.DEV_V3.equals(pkg.get("version")) && !"install".equals(purpose))
+            throw new IllegalArgumentException("dev-v3 标签可能对应不同构建，不能用作升级包或重建介质。");
         if (ADAPTER.equals(pkg.get("adapter")) && "enterprise".equals(pkg.get("edition"))
                 && !managedPurposes(pkg).contains(purpose)) {
             throw new IllegalArgumentException("企业版需要包含全部配套服务的完整离线包。");
@@ -336,6 +377,8 @@ public final class DataEaseOfflinePackage {
         if ("enterprise".equals(pkg.get("edition"))
                 && (!(pkg.get("enterpriseImages") instanceof Map<?, ?> images)
                     || !images.keySet().equals(ENTERPRISE_SERVICES.keySet()))) return List.of();
+        // dev-v3 is a mutable build label, not an ordered release or an exact restore version.
+        if (DataEaseVersionValidator.DEV_V3.equals(pkg.get("version"))) return List.of("install");
         if (Set.of("community", "enterprise").contains(String.valueOf(pkg.get("edition")))
                 || pkg.containsKey("minimumUpgradeSource")) return List.of("install", "restore", "upgrade");
         return List.of("install", "restore");

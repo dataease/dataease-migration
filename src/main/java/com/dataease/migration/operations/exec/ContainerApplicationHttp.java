@@ -100,6 +100,7 @@ final class ContainerApplicationHttp implements AutoCloseable {
     }
 
     int port() { return port; }
+    String applicationVersion() { return text(instance, "version", ""); }
     String containerId() { return container; }
 
     Response probeGuard() throws Exception {

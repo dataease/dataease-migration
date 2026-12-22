@@ -517,8 +517,11 @@ final class OfflineComposeInstaller {
                 config.put("path", target);
                 if (enterprise.isEmpty())
                     createDeployment(config, credentials, content, target, generation, appImage, dbImage);
-                else
-                    createVendorDeployment(config, credentials, content, target, generation);
+                else {
+                    boolean directEtcd = Boolean.TRUE.equals(enterprise.get("etcd").get("directEtcd"));
+                    createVendorDeployment(config, credentials, content, target, generation, directEtcd);
+                    if (directEtcd) log.accept("已核对 etcd 容器内监听地址和持久化目录，未发布宿主机端口。");
+                }
                 log.accept("已生成应用与数据库部署配置，尚未启动应用");
                 copyResources(config, credentials, content, target, remote);
                 log.accept("已复制离线包内置字体、地图与静态资源");
@@ -773,7 +776,7 @@ final class OfflineComposeInstaller {
     }
 
     private void createVendorDeployment(Map<String, Object> config, Map<String, String> c,
-            Path content, String target, String generation) throws Exception {
+            Path content, String target, String generation, boolean directEtcd) throws Exception {
         Path vendor = content.resolve("dataease");
         boolean v2 = generation.equals("2.0");
         String dbPrefix = v2 ? "DE_MYSQL_" : "DE_DB_";
@@ -820,6 +823,8 @@ final class OfflineComposeInstaller {
                 "data/static-resource", "data/geo", "data/map", "data/appearance", "data/exportData",
                 "data/plugin", "data/font", "data/driver", "data/i18n", "data/report",
                 "data/report-artifacts", "apisix/apisix_conf", "apisix/plugins", "apisix/logs"));
+        var gatewayAssets = DataEaseOfflinePackage.gatewayAssets(vendor);
+        if (gatewayAssets.contains(DataEaseOfflinePackage.APISIX_LOG_HOOK)) directories.add("apisix/hooks");
         if (!external) directories.addAll(List.of("data/mysql", "bin/mysql"));
         host.run(config, c, "umask 077; mkdir -p "
                 + String.join(" ", directories.stream().map(d -> quote(target + "/" + d)).toList())
@@ -866,22 +871,27 @@ final class OfflineComposeInstaller {
             uploadText(config, c, target, "conf/application-mysql.yml",
                     renderVendorTemplate(vendor.resolve("templates/jpa/application-mysql.yml"), settings));
         if (!external) writeBuiltinMysqlFiles(config, c, vendor, target, env, database, defaultDb);
-        String gateway = "apisix/apisix_conf/config.yaml";
-        uploadText(config, c, target, gateway, Files.readString(vendor.resolve(gateway))
-                .replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY")));
-        for (String asset : List.of(gateway, "apisix/plugins/cas-auth.lua", "apisix/plugins/hmac-auth.lua")) {
-            if (!asset.equals(gateway)) uploadText(config, c, target, asset, Files.readString(vendor.resolve(asset)));
+        for (String asset : gatewayAssets) {
+            String contentText = Files.readString(vendor.resolve(asset));
+            if (asset.equals(DataEaseOfflinePackage.APISIX_CONFIG))
+                contentText = contentText.replace("DE_APISIX_KEY", env.get("DE_APISIX_KEY"));
+            uploadText(config, c, target, asset, contentText);
             host.run(config, c, "chmod 644 " + quote(target + "/" + asset), line -> {});
         }
         config.put("composeFiles", files);
         config.put("databaseService", external ? "" : dbService);
-        if (external) return;
-        config.put("dbHost", dbService);
-        config.put("dbPort", 3306);
-        if (config.containsKey("sameHostSourceProject")) {
-            createInstanceOverride(config, c, target);
-            env.put("DE_OPS_SAME_HOST_TARGET", "true");
-            env.put("COMPOSE_PROJECT_NAME", text(config, "composeProject", ""));
+        if (!external) {
+            config.put("dbHost", dbService);
+            config.put("dbPort", 3306);
+        }
+        boolean sameHost = config.containsKey("sameHostSourceProject");
+        if (sameHost || directEtcd) {
+            createInstanceOverride(config, c, target, files, sameHost, directEtcd);
+            if (directEtcd) env.put("DE_OPS_DIRECT_ETCD", "true");
+            if (sameHost) {
+                env.put("DE_OPS_SAME_HOST_TARGET", "true");
+                env.put("COMPOSE_PROJECT_NAME", text(config, "composeProject", ""));
+            }
             String updated = env.entrySet().stream()
                     .map(entry -> entry.getKey() + "='" + dotenvValue(entry.getValue()) + "'")
                     .collect(java.util.stream.Collectors.joining("\n", "", "\n"));
@@ -906,14 +916,54 @@ final class OfflineComposeInstaller {
                 + quote(target + "/conf/my.cnf"), line -> {});
     }
 
-    private void createInstanceOverride(Map<String, Object> config, Map<String, String> credentials, String target)
-            throws Exception {
-        var original = compose.config(config, credentials);
-        var services = (Map<?, ?>) original.get("services");
-        String project = text(config, "composeProject", "");
+    private void createInstanceOverride(Map<String, Object> config, Map<String, String> credentials, String target,
+            List<String> vendorFiles, boolean sameHost, boolean directEtcd) throws Exception {
+        var services = (Map<?, ?>) compose.config(config, credentials).get("services");
+        Map<String, Object> override = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> definitions = new LinkedHashMap<>();
+        if (sameHost) {
+            String project = text(config, "composeProject", "");
+            addSameHostAliases(services, project, definitions);
+            override.put("name", project);
+        }
+        if (directEtcd) {
+            var etcd = new LinkedHashMap<>(definitions.getOrDefault("etcd", Map.of()));
+            etcd.putAll(directEtcdSettings(services, target));
+            definitions.put("etcd", etcd);
+        }
+        override.put("services", definitions);
+        uploadText(config, credentials, target, ComposeManager.INSTANCE_OVERRIDE, json.writeValueAsString(override));
+        var files = new ArrayList<>(vendorFiles);
+        files.add(ComposeManager.INSTANCE_OVERRIDE);
+        config.put("composeFiles", files);
+    }
+
+    // Without the vendor entrypoint, etcd defaults to localhost and an ephemeral
+    // directory. Keep the original bind and the same non-root backup/restore UID.
+    static Map<String, Object> directEtcdSettings(Map<?, ?> services, String target) {
+        if (!(services.get("etcd") instanceof Map<?, ?> etcd)
+                || !(etcd.get("environment") instanceof Map<?, ?> env)
+                || !"http://apisix-etcd:2379".equals(env.get("ETCD_ADVERTISE_CLIENT_URLS"))
+                || env.containsKey("ETCD_CONFIG_FILE") || etcd.containsKey("ports") || etcd.containsKey("network_mode")
+                || !(etcd.get("volumes") instanceof List<?> mounts) || mounts.size() != 1
+                || !(mounts.get(0) instanceof Map<?, ?> mount) || !"bind".equals(mount.get("type"))
+                || !"/bitnami/etcd".equals(mount.get("target")) || Boolean.TRUE.equals(mount.get("read_only"))
+                || !(target + "/" + ComposeManager.ETCD_DATA).equals(mount.get("source")))
+            throw new IllegalArgumentException("etcd 的内部地址或数据挂载与原厂单机部署不一致，请检查网关配置。");
+        Map<String, String> defaults = Map.of("ETCD_LISTEN_CLIENT_URLS", "http://0.0.0.0:2379",
+                "ETCD_DATA_DIR", "/bitnami/etcd/data");
+        for (var value : defaults.entrySet())
+            if (env.containsKey(value.getKey()) && !value.getValue().equals(env.get(value.getKey())))
+                throw new IllegalArgumentException("etcd 已指定其他 " + value.getKey() + "，无法核实网关访问和数据持久化。");
+        if (etcd.containsKey("user") && !Set.of("1001", "1001:0").contains(String.valueOf(etcd.get("user"))))
+            throw new IllegalArgumentException("etcd 运行用户与备份目录权限不匹配。");
+        return Map.of("environment", defaults, "user", text(etcd, "user", "1001:0"));
+    }
+
+    private static void addSameHostAliases(Map<?, ?> services, String project,
+            Map<String, Map<String, Object>> definitions) {
         if (!project.matches("deops-v3-[a-f0-9]{12}"))
             throw new IllegalArgumentException("无法确认独立的 V3 Compose 项目。");
-        Map<String, Object> definitions = new LinkedHashMap<>();
         for (var entry : services.entrySet()) {
             String service = String.valueOf(entry.getKey());
             if (!service.matches("[a-z0-9_-]+") || !(entry.getValue() instanceof Map<?, ?> definition)
@@ -924,11 +974,6 @@ final class OfflineComposeInstaller {
             definitions.put(service, Map.of("container_name", project + "-" + service,
                     "networks", Map.of(String.valueOf(networks.keySet().iterator().next()), Map.of("aliases", List.of(alias)))));
         }
-        uploadText(config, credentials, target, ComposeManager.INSTANCE_OVERRIDE,
-                json.writeValueAsString(Map.of("name", project, "services", definitions)));
-        var files = new ArrayList<>(VENDOR_COMPOSE_FILES);
-        files.add(ComposeManager.INSTANCE_OVERRIDE);
-        config.put("composeFiles", files);
     }
 
     private static String dotenvValue(String value) {

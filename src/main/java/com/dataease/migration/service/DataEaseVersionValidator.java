@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 @Component
 public class DataEaseVersionValidator {
     private static final String MINIMUM_TAG = "v2.10.26";
+    public static final String DEV_V3 = "dev-v3";
     private static final String DEV_TAG = "dev-v2";
     private static final String UNSUPPORTED_MESSAGE = "dataease最低版本为v2.10.26";
     private static final Pattern VERSION_PATTERN = Pattern.compile("[vV]?(\\d+)\\.(\\d+)\\.(\\d+)");
@@ -94,6 +95,10 @@ public class DataEaseVersionValidator {
 
     public static boolean isSupportedV2Source(String tag) {
         return DEV_TAG.equals(tag) || isSupportedV2Release(tag);
+    }
+
+    public static boolean isV3Target(String tag) {
+        return DEV_V3.equals(tag) || (tag != null && tag.matches("[vV]?3\\.\\d+\\.\\d+"));
     }
 
     public static boolean isSupportedV2Release(String tag) {

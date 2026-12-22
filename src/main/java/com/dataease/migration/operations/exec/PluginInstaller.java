@@ -158,13 +158,7 @@ final class PluginInstaller {
         String password = credentials.getOrDefault("dataeaseAdminPassword", "");
         if (password.isBlank() || password.length() > 256)
             throw new IllegalArgumentException("请输入目标 DataEase 的 admin 密码。");
-        try {
-            return ExecutionService.adminSession(transport, json, prefix(prefix), password);
-        } catch (SocketException unavailable) {
-            throw unavailable;
-        } catch (Exception rejected) {
-            throw new IllegalArgumentException("无法登录目标 DataEase，请核对 admin 密码、API 前缀和本地登录设置。");
-        }
+        return DataEaseLogin.prepare(transport, json, prefix(prefix)).authenticate(password);
     }
 
     private Map<String, Object> compatible(Map<String, Object> plugin, Map<String, Object> i)
@@ -239,18 +233,12 @@ final class PluginInstaller {
         var response = transport.validateLicense(prefix(prefix), token);
         if (Set.of(502, 503).contains(response.status())) throw new ApiUnavailable();
         if (response.status() == 401 || response.status() == 403)
-            throw new IllegalArgumentException("请提供目标 DataEase 管理员的有效会话令牌。");
+            throw new IllegalArgumentException("DataEase 已登录，但授权接口拒绝访问。请核对 admin 权限和登录会话。");
         if (response.status() != 200)
             throw new IllegalArgumentException("无法读取 DataEase 企业授权状态，请核对 API 前缀及实例运行状态。");
-        var body = json.readTree(response.body());
-        if (body == null || !body.isObject())
-            throw new IllegalArgumentException("DataEase 授权检查未返回有效状态。");
-        if (body.has("code")) {
-            if (!Set.of(0, 200).contains(body.path("code").asInt(-1)))
-                throw new IllegalArgumentException("无法读取企业授权状态，请核对目标 DataEase 的 admin 登录权限。");
-            body = body.path("data");
-        }
-        if (!"valid".equals(body.path("status").asText()))
+        String status = DataEaseLogin.licenseStatus(json, response);
+        if (status.isBlank()) throw new IllegalArgumentException("DataEase 授权检查未返回有效状态。请检查授权接口和 admin 权限。");
+        if (!"valid".equals(status))
             throw new IllegalArgumentException("目标 DataEase 缺少有效企业授权。请在 DataEase 更新授权后重试。");
     }
 
