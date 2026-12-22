@@ -1,6 +1,7 @@
 # Standalone SSH-only deployment. Use this file on its own, not as an override.
 services:
   migration:
+    container_name: "${OPERATIONS_CONTAINER_NAME:-dataease-migration}"
     image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
     restart: unless-stopped
     cap_drop: [ALL]

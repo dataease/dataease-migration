@@ -17,14 +17,13 @@ Compose 默认监听 `0.0.0.0:8080`。**公网部署请先限制管理端口的�
 docker compose up -d
 ```
 
-默认访问地址为 `http://服务器IP:8080`。首次远程访问时，展开「如何获取初始化码？」，复制页面上的取码命令，用有 Docker 权限的账号在运维中心服务器的**任意目录**执行。将输出的一次性初始化码填回页面，设置 `admin` 密码（8–256 个字符）。
-
-Compose 和单独运行的 Docker 容器都可用以下命令列出容器名及对应的取码命令。若有多个运维中心，只执行目标容器名右侧的命令。
+默认访问地址为 `http://服务器IP:8080`。两份配置的服务名均为 `migration`，默认容器名为 `dataease-migration`。首次远程访问时，在运维中心服务器的**任意目录**执行以下命令，将一次性初始化码填回页面，设置 `admin` 密码（8–256 个字符）。
 
 ```bash
-docker ps --filter label=io.dataease.migration --format '{{.Names}}  docker exec {{.ID}} setup-code'
+docker exec dataease-migration setup-code
 ```
 
+- 如需自定义容器名，在部署目录的 `.env` 中设置 `OPERATIONS_CONTAINER_NAME`。使用自定义名称或旧版配置时，展开初始化页面的「如何获取初始化码？」，按页面提示执行。
 - 直连 [localhost](http://localhost:8080) 且服务端识别为本机时可直接设置密码。端口转发或代理场景下，按页面提示取码。初始化成功后码立即失效，初始化前若重启或重建容器，请刷新页面并重新取码。
 - 首次启动前已设置 `OPERATIONS_ADMIN_PASSWORD` 时，直接使用该密码登录。已有数据卷沿用原密码。
 
