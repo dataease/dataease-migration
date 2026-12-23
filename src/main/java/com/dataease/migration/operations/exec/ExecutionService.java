@@ -2465,7 +2465,7 @@ public class ExecutionService {
                 reference = candidates.size() == 1 ? candidates.keySet().iterator().next() : "";
             }
         }
-        if (reference.isBlank()) throw OperationsApiException.conflict("已保存的密码与当前 admin 账号不匹配。请使用现有密码或重置密码。");
+        if (reference.isBlank()) throw OperationsApiException.conflict("密码与当前 DataEase admin 账号不匹配，请核对后重试。");
         try (var transport = new ContainerApplicationHttp(host, actual, secrets,
                 deployment.applicationContainer(), deployment.composeConfig())) {
             DataEaseLogin.prepare(transport, json, "/de2api")

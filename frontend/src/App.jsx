@@ -1671,12 +1671,13 @@ export default function App() {
           })}
         />
       )}
-      {["initial-admin", "reset-admin", "uninstall"].includes(dialog?.type) && (
+      {["initial-admin", "save-admin", "reset-admin", "uninstall"].includes(dialog?.type) && (
         <InstanceAdminDialog
           key={`${dialog.type}-${dialog.item.id}`}
           instance={dialog.item}
           uninstall={dialog.type === "uninstall"}
           reset={dialog.type === "reset-admin"}
+          save={dialog.type === "save-admin"}
           acceptanceTaskId={dialog.acceptanceTaskId}
           onClose={() => dialog.returnTaskId
             ? setDialog({ type: "task", id: dialog.returnTaskId, originInstanceId: dialog.originInstanceId })
@@ -1732,9 +1733,19 @@ export default function App() {
                   {item.needsHostConnection ? "连接宿主机" : "连接设置"}
                 </Button>}
                 {item.canViewDataEaseAdmin && <Button small onClick={() => edit("initial-admin")}>查看管理员密码</Button>}
+                {!item.canViewDataEaseAdmin && item.canSaveDataEaseAdmin &&
+                  <Button small onClick={() => edit("save-admin")}>保存已有密码</Button>}
                 {item.canResetDataEaseAdmin && <Button small onClick={() => edit("reset-admin")}>重置管理员密码</Button>}
               </div>
             </div>
+            {item.usesMigratedAdmin && item.canSaveDataEaseAdmin && (
+              <Notice>请用迁移时的 V2 管理员密码登录 V3。运维中心未保存该密码，可在此验证并保存。</Notice>
+            )}
+            {item.adminRequiresStart && (
+              <p className="wf-help">{item.hasSavedDataEaseAdmin
+                ? "管理员密码已保存。启动实例后可验证登录并查看密码。"
+                : "运维中心未保存管理员密码。启动实例后可验证并保存已有密码。"}</p>
+            )}
             {item.needsComposeRestart && !locked && (
               <Notice tone="amber">旧版部署尚未应用原端口配置。请先限制网络访问，再{!serviceAction ? "重新检测实例状态" : serviceAction === "start" ? "启动实例" : "停止并启动实例"}。</Notice>
             )}

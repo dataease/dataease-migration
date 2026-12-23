@@ -122,6 +122,14 @@ public final class OperationsController {
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(operations.initialAdmin(id));
     }
 
+    @PostMapping("/instances/{id}/save-admin")
+    public ResponseEntity<Map<String, Boolean>> saveAdmin(@PathVariable String id,
+            @RequestBody Map<String, Object> input, HttpServletRequest request) {
+        authentication.requirePassword(adminPassword(input), request);
+        operations.saveDataEaseAdmin(id, input);
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(Map.of("saved", true));
+    }
+
     @PostMapping("/instances/{id}/reset-admin")
     public ResponseEntity<Map<String, String>> resetAdmin(@PathVariable String id,
             @RequestBody Map<String, Object> input, HttpServletRequest request) {

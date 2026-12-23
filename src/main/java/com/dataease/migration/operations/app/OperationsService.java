@@ -49,6 +49,7 @@ public final class OperationsService {
     private static final Set<String> MUTATIONS =
             Set.of("install", "upgrade", "migrate", "backup", "restore", "plugin", "service", "automation", "uninstall");
     private static final Set<String> ACCEPTANCE_KINDS = Set.of("install", "upgrade", "migrate", "restore", "plugin");
+    private static final Set<String> INSTANCE_ENVIRONMENTS = Set.of("生产", "预发布", "测试", "开发");
     private static final String REGISTER_TARGET_STAGE = "登记并复核目标身份";
     private static final String RUNTIME_CHECK_STAGE = "核验应用、数据库与自动任务";
     private static final String START_SERVICES = "启动服务并核验自动任务保护";
@@ -311,8 +312,17 @@ public final class OperationsService {
                         instance.remove("hasInitialAdmin");
                         instance.remove("hasMigratedInitialAdmin");
                     }
-                    instance.put("canViewDataEaseAdmin", !refs.isEmpty() && adminTargetReady(instance, tasks, false));
-                    instance.put("canResetDataEaseAdmin", adminTargetReady(instance, tasks, true));
+                    var active = activeInstanceTasks(text(instance, "id"), tasks);
+                    instance.put("hasSavedDataEaseAdmin", !refs.isEmpty());
+                    instance.put("canViewDataEaseAdmin", !refs.isEmpty() && adminTargetReady(instance, active, AdminAction.VIEW));
+                    instance.put("canSaveDataEaseAdmin", adminTargetReady(instance, active, AdminAction.SAVE));
+                    instance.put("canResetDataEaseAdmin", adminTargetReady(instance, active, AdminAction.RESET));
+                    if ("已停止".equals(text(instance, "status")) && accountOperationSupported(instance)
+                            && !bool(instance, "recoveryRequired") && text(instance, "readOnlyReason").isBlank()
+                            && text(instance, "archivedByMigrationTo").isBlank() && active.isEmpty())
+                        instance.put("adminRequiresStart", true);
+                    if (refs.isEmpty() && "migrate".equals(text(accounts, "kind")) && verifiedCompletion(accounts))
+                        instance.put("usesMigratedAdmin", true);
                 }
             } else if (!collection.equals("tasks")) Collections.reverse(records);
             result.put(collection, records.stream().map(record -> switch (collection) {
@@ -3000,9 +3010,9 @@ public final class OperationsService {
                 || !(enterprise ? "enterprise" : "community").equals(pkg.get("edition"))
                 || !DataEaseVersionValidator.isV3Target(text(pkg, "version")))
             throw bad("请选择与 V2 相同类型的 V3 " + (enterprise ? "企业版" : "社区版") + "完整离线包。");
-        requireEnvironment(text(target, "environment"));
-        if (text(target, "name").isBlank() || text(target, "name").equals(text(source, "name")))
-            throw bad("请为新 V3 填写与源实例不同的名称。");
+        if (!text(target, "name").equals(text(source, "name"))
+                || !text(target, "environment").equals(instanceEnvironment(source)))
+            throw conflict("V2 名称或环境标识已变化，请重新确认迁移目标。");
         if (bool(command, "takeOverPort") && (bool(source, "businessProxy")
                 || source.get("businessPorts") instanceof List<?> entries && entries.size() != 1
                 || !text(source, "port").matches("[1-9][0-9]{0,4}") || number(source, "port") > 65535))
@@ -5195,9 +5205,14 @@ public final class OperationsService {
         if (sameHostMigration(command)) {
             if (!text(command, "targetId").isBlank() || text(command, "packageId").isBlank())
                 throw bad("同机新建 V3 需要选择离线安装包。");
+            // Freeze the registered V2 labels for confirmation. The V3 deployment gets its own ID.
+            var source = source(command);
+            String name = text(source, "name"), environment = instanceEnvironment(source);
+            if (name.isBlank() || !INSTANCE_ENVIRONMENTS.contains(environment))
+                throw bad("请先在 V2 实例详情的「维护环境组成」中补全实例名称和环境标识。");
             var requested = map(command, "config");
-            var config = new LinkedHashMap<String, Object>();
-            for (String key : List.of("name", "environment", "path", "port"))
+            var config = obj("name", name, "environment", environment);
+            for (String key : List.of("path", "port"))
                 if (requested.containsKey(key)) config.put(key, requested.get(key));
             command.put("config", config);
         }
@@ -5439,33 +5454,35 @@ public final class OperationsService {
                 && locksInstance(task, id)).toList();
     }
 
-    private boolean adminTargetReady(Map<String, Object> instance, List<Map<String, Object>> tasks, boolean reset) {
+    private enum AdminAction { VIEW, SAVE, RESET }
+
+    private boolean adminTargetReady(Map<String, Object> instance, List<Map<String, Object>> activeTasks, AdminAction action) {
         String id = text(instance, "id");
         if (!text(instance, "readOnlyReason").isBlank() || adminOperations.contains(id) || !accountOperationSupported(instance) || bool(instance, "recoveryRequired")
-                || reset && !ComposeManager.isManagedEnterprise(instance)) return false;
-        var activeTasks = activeInstanceTasks(id, tasks);
+                || action == AdminAction.RESET && !ComposeManager.isManagedEnterprise(instance)) return false;
         if (activeTasks.isEmpty()) return "运行中".equals(text(instance, "status")) || "隔离运行".equals(text(instance, "status"));
+        if (action == AdminAction.SAVE) return false;
         var task = activeTasks.get(0);
         return activeTasks.size() == 1 && "pending_acceptance".equals(text(task, "state"))
                 && id.equals(text(task, "targetId")) && currentDeployment(instance, task)
                 && ("restore".equals(text(task, "kind"))
-                    || !reset && ("install".equals(text(task, "kind")) || verifiedPendingMigration(task)));
+                    || action == AdminAction.VIEW && ("install".equals(text(task, "kind")) || verifiedPendingMigration(task)));
     }
 
     private record AdminOperation(Map<String, Object> instance, String basis, List<String> references,
                                   String pendingTaskId) {
     }
 
-    private synchronized AdminOperation reserveAdminOperation(String id, boolean reset, Map<String, Object> input) {
+    private synchronized AdminOperation reserveAdminOperation(String id, AdminAction action, Map<String, Object> input) {
         var instance = store.get("instances", id);
         var tasks = newestTasks();
-        if (reset && (!text(instance, "name").equals(required(input, "confirmTargetName"))
+        if (action != AdminAction.VIEW && (!text(instance, "name").equals(required(input, "confirmTargetName"))
                 || !input.containsKey("instanceRevision")
                 || number(instance, "revision") != number(input, "instanceRevision")))
             throw conflict("实例配置已变化，请重新打开并确认目标。");
-        if (!adminTargetReady(instance, tasks, reset))
-            throw conflict("请确认实例和受管 MySQL 已运行、连接可核验，且没有其他操作正在执行。");
         var pending = activeInstanceTasks(id, tasks);
+        if (!adminTargetReady(instance, pending, action))
+            throw conflict("请确认实例和受管 MySQL 已运行、连接可核验，且没有其他操作正在执行。");
         String pendingTaskId = pending.isEmpty() ? "" : text(pending.get(0), "id");
         if (!text(input, "acceptanceTaskId").isBlank() && !pendingTaskId.equals(text(input, "acceptanceTaskId")))
             throw conflict("还原任务状态已变化，请重新打开实例。");
@@ -5489,11 +5506,11 @@ public final class OperationsService {
     }
 
     public Map<String, String> initialAdmin(String id) {
-        var operation = reserveAdminOperation(id, false, Map.of());
+        var operation = reserveAdminOperation(id, AdminAction.VIEW, Map.of());
         try (var connections = execution.commandScope()) {
             var candidates = savedAdminCandidates(operation.references());
             if (candidates.isEmpty())
-                throw OperationsApiException.notFound("运维中心没有保存此实例可核验的密码。请使用原密码，或重置 DataEase 管理员密码。");
+                throw OperationsApiException.notFound("运维中心没有可用的密码记录，请验证并保存当前 DataEase admin 密码。");
             try {
                 String reference = execution.verifySavedAdminLogin(operation.instance(), secrets(operation.instance()),
                     candidates);
@@ -5509,8 +5526,46 @@ public final class OperationsService {
         }
     }
 
+    public void saveDataEaseAdmin(String id, Map<String, Object> input) {
+        if (!(input.get("dataeaseAdminPassword") instanceof String password)
+                || password.isBlank() || password.length() > 256)
+            throw bad("请输入当前 DataEase admin 密码（最多 256 个字符）。");
+        var operation = reserveAdminOperation(id, AdminAction.SAVE, input);
+        try (var connections = execution.commandScope()) {
+            try {
+                String verified = execution.verifySavedAdminLogin(operation.instance(), secrets(operation.instance()), Map.of("input", password));
+                if (!"input".equals(verified)) throw conflict("未能验证 DataEase admin 密码，未保存。");
+            } catch (OperationsApiException invalid) {
+                throw invalid;
+            } catch (Exception unverifiable) {
+                if (hasInterruptCause(unverifiable)) Thread.currentThread().interrupt();
+                throw conflict("未能验证登录，密码未保存。请检查实例连接和 DataEase 运行状态。");
+            }
+            synchronized (this) {
+                var current = store.get("instances", id);
+                requireRevision(current, input);
+                var tasks = newestTasks();
+                if (!sameTaskDeployment(current, operation.instance()) || !activeInstanceTasks(id, tasks).isEmpty()
+                        || !operation.basis().equals(text(latestAccountChange(current, tasks), "id")))
+                    throw conflict("实例已变化，密码未保存。请重新打开实例。");
+                // Backups may still reference earlier passwords. Never replace their vault entries.
+                String ref = vault.put(Map.of("password", password));
+                try {
+                    current.put("managedAdminCredentialBasis", operation.basis());
+                    current.put("managedAdminCredentialRefs", List.of(ref));
+                    store.put("instances", id, current);
+                } catch (RuntimeException failure) {
+                    discardSubmissionCredential(ref);
+                    throw failure;
+                }
+            }
+        } finally {
+            adminOperations.remove(id);
+        }
+    }
+
     public Map<String, String> resetDataEaseAdmin(String id, Map<String, Object> input) {
-        var operation = reserveAdminOperation(id, true, input);
+        var operation = reserveAdminOperation(id, AdminAction.RESET, input);
         String password = newDataEaseAdminPassword();
         try (var connections = execution.commandScope()) {
             var candidates = savedAdminCandidates(operation.references());
@@ -6106,8 +6161,13 @@ public final class OperationsService {
             throw conflict("该实例正在处理卸载任务。");
     }
 
+    private static String instanceEnvironment(Map<String, Object> instance) {
+        String value = text(instance, "environment");
+        return INSTANCE_ENVIRONMENTS.contains(value) ? value : text(instance, "tag");
+    }
+
     private void requireEnvironment(String value) {
-        if (!Set.of("生产", "预发布", "测试", "开发").contains(value)) throw bad("请选择生产、预发布、测试或开发环境。");
+        if (!INSTANCE_ENVIRONMENTS.contains(value)) throw bad("请选择生产、预发布、测试或开发环境。");
     }
 
     private String safeError(Exception error, Map<String, Object> command) {

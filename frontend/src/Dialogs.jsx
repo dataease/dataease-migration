@@ -805,8 +805,10 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
   );
 }
 
-export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTaskId, onClose, onQueued, onChanged }) {
+export function InstanceAdminDialog({ instance, uninstall, reset, save = false, acceptanceTaskId, onClose, onQueued, onChanged }) {
   const [password, setPassword] = useState("");
+  const [saveExisting, setSaveExisting] = useState(save);
+  const [dataeasePassword, setDataeasePassword] = useState("");
   const [initialAdmin, setInitialAdmin] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -819,27 +821,32 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
     if (!uninstall && !busy && error) passwordInput.current?.focus();
   }, [uninstall, busy, error]);
 
+  const canSubmit = password && (!saveExisting || dataeasePassword.trim());
+  const canUpdatePassword = !saveExisting && !reset && !uninstall && instance.canSaveDataEaseAdmin
+    && [404, 409].includes(error?.status);
   const confirm = async (event) => {
     event.preventDefault();
-    if (!password || submitting.current || initialAdmin) return;
+    if (!canSubmit || submitting.current || initialAdmin) return;
     submitting.current = true;
     setBusy(true);
     setError("");
     try {
-      const action = uninstall ? "uninstall" : reset ? "reset-admin" : "initial-admin";
-      const result = await post(`/instances/${instance.id}/${action}`, reset
-        ? { password, confirmTargetName: instance.name, instanceRevision: instance.revision, acceptanceTaskId }
+      const action = uninstall ? "uninstall" : reset ? "reset-admin" : saveExisting ? "save-admin" : "initial-admin";
+      const result = await post(`/instances/${instance.id}/${action}`, reset || saveExisting
+        ? { password, confirmTargetName: instance.name, instanceRevision: instance.revision, acceptanceTaskId,
+            ...(saveExisting && { dataeaseAdminPassword: dataeasePassword }) }
         : { password });
       if (uninstall) onQueued(result);
       else {
         setInitialAdmin(result);
-        if (reset) onChanged?.();
+        if (reset || saveExisting) onChanged?.();
       }
     } catch (failure) {
       setError(failure);
     } finally {
       submitting.current = false;
       setPassword("");
+      setDataeasePassword("");
       setBusy(false);
     }
   };
@@ -860,7 +867,8 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
     autoComplete="current-password" ref={passwordInput} data-dialog-autofocus={!uninstall || undefined}
     onChange={(event) => setPassword(event.target.value)} />;
   return (
-    <Modal title={uninstall ? "卸载 DataEase" : reset ? "重置 DataEase 管理员密码" : "查看 DataEase 管理员密码"} wide={false}
+    <Modal title={uninstall ? "卸载 DataEase" : reset ? "重置 DataEase 管理员密码"
+      : saveExisting ? "保存已有管理员密码" : "查看 DataEase 管理员密码"} wide={false}
       helpTopic={uninstall ? "instances" : "faq"}
       onClose={onClose} busy={busy}
       busyLabel={uninstall ? "正在处理" : reset ? "正在重置密码并验证登录" : "正在核对实例并验证登录"}
@@ -869,13 +877,13 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
           <Button type="button" onClick={onClose} disabled={busy}>{initialAdmin ? "关闭" : "取消"}</Button>
           {!initialAdmin && (
             <Button primary type={uninstall ? "button" : "submit"} form={uninstall ? undefined : formId}
-              disabled={busy || !password} onClick={uninstall ? confirm : undefined}>
-              {busy ? "正在确认…" : uninstall ? "确认卸载" : reset ? "重置并验证" : "验证并查看"}
+              disabled={busy || !canSubmit} onClick={uninstall ? confirm : undefined}>
+              {busy ? "正在确认…" : uninstall ? "确认卸载" : reset ? "重置并验证" : saveExisting ? "验证并保存" : "验证并查看"}
             </Button>
           )}
         </>
       }>
-      <Facts rows={[["实例", instance.name], ["服务器", instance.host]]} />
+      <Facts rows={[["实例", [instance.name, instance.version].filter(Boolean).join(" · ")], ["服务器", instance.host]]} />
       {uninstall && (
         <Notice tone="amber">
           卸载将归档安装目录，移除实例容器、专用网络和独占镜像。保留历史与共享镜像、服务器连接、Docker 和 Compose。
@@ -885,7 +893,9 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
         </Notice>
       )}
       {reset && !initialAdmin && <Notice tone="amber">此操作会替换目标实例的 DataEase admin 密码。登录和业务接口验证通过后可查看新密码。</Notice>}
-      {initialAdmin ? (
+      {saveExisting && initialAdmin ? (
+        <Notice>登录验证通过，密码已加密保存。DataEase 密码未更改。</Notice>
+      ) : initialAdmin ? (
         <>
           <Facts rows={[["用户名", initialAdmin.username]]} />
           <Field label={reset ? "已验证的新密码" : "已验证的密码"}
@@ -895,8 +905,23 @@ export function InstanceAdminDialog({ instance, uninstall, reset, acceptanceTask
             {copyStatus && <span role="status">{copyStatus}</span>}
           </div>
         </>
-      ) : uninstall ? passwordField : <form id={formId} onSubmit={confirm}>{passwordField}</form>}
+      ) : uninstall ? passwordField : (
+        <form id={formId} onSubmit={confirm}>
+          {passwordField}
+          {saveExisting && <Field label="当前 DataEase admin 密码" type="password"
+            autoComplete="off" maxLength={256} value={dataeasePassword}
+            onChange={(event) => setDataeasePassword(event.target.value)}
+            hint="验证登录后加密保存，不会修改 DataEase 密码。" />}
+        </form>
+      )}
       <ErrorNotice error={error} />
+      {canUpdatePassword && (
+        <button className="link" type="button" onClick={() => {
+          setError("");
+          setSaveExisting(true);
+          passwordInput.current?.focus();
+        }}>验证并保存当前密码</button>
+      )}
     </Modal>
   );
 }
@@ -1060,8 +1085,10 @@ export function TaskDialog({
   }
   const showAdminPassword = currentChange && ["install", "migrate", "restore"].includes(task.kind)
     && registeredTarget?.canViewDataEaseAdmin;
+  const showAdminSave = currentChange && task.kind === "migrate" && registeredTarget?.usesMigratedAdmin
+    && registeredTarget.canSaveDataEaseAdmin;
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
-  const contextActions = (canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminReset) ? (
+  const contextActions = (canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {recovering && <Button onClick={() => onOpenTask(activeTargetTask.id)}>查看恢复进度</Button>}
       {restored && !recovering && <Button onClick={() => onOpenTask(restored.id)}>查看还原任务</Button>}
@@ -1079,6 +1106,7 @@ export function TaskDialog({
         </Button>
       )}
       {showAdminPassword && <Button onClick={() => onInstanceAdmin(registeredTarget, "initial-admin")}>查看管理员密码</Button>}
+      {showAdminSave && <Button onClick={() => onInstanceAdmin(registeredTarget, "save-admin")}>保存已有密码</Button>}
       {showAdminReset && <Button onClick={() => onInstanceAdmin(registeredTarget, "reset-admin", task.id)}>重置管理员密码</Button>}
     </>
   ) : null;
@@ -1114,8 +1142,8 @@ export function TaskDialog({
             </Badge>
             <dl>
               {(task.kind === "migrate" ? [
-                ["源实例", task.instanceName || task.instanceSnapshot?.name],
-                ["目标实例", target?.name || task.targetName],
+                ["V2 源实例", task.instanceName || task.instanceSnapshot?.name],
+                ["V3 目标实例", target?.name || task.targetName],
               ] : [["操作实例", target?.name || task.targetName || task.instanceName]]).map(([label, value]) => (
                 <div className="task-summary-instance" key={label}>
                   <dt>{label}</dt><dd title={value}>{value || "—"}</dd>
