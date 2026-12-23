@@ -13,6 +13,8 @@ import java.util.regex.Pattern;
 /** Classifies command errors without retaining or publishing command output. */
 public final class CommandFailure extends IllegalStateException {
     private static final Pattern YAML_LINE = Pattern.compile("\\bline (\\d{1,6})\\b");
+    private static final Pattern BIND_PORT = Pattern.compile(
+            "(?:bind (?:for |host port (?:for )?)|listen (?:tcp|udp)[46]? )(?:[0-9.]+|\\[[0-9a-f:.]+])?:(\\d{1,5})(?!\\d)");
     private static final Pattern SHELL_NOT_FOUND = Pattern.compile("(?:^|/)(?:sh|bash):.*: not found");
     private static final Pattern AGENT_MARKER = Pattern.compile("\\[DEOPS_HOST:([A-Z_]{1,24}):([A-Z_]{1,24})\\]");
     private static final String HOST_AGENT = "本机执行组件";
@@ -49,10 +51,11 @@ public final class CommandFailure extends IllegalStateException {
         private String agentAction;
         private AgentProblem agentProblem;
         private String yamlLine;
+        private int busyPort;
         private boolean hasOutput;
 
         public void inspect(String line) {
-            // Keep only a known category and, for YAML, the numeric line number.
+            // Only retain known categories and numeric locations, never raw output or addresses.
             String sample = line.substring(0, Math.min(line.length(), 4096));
             if (agentProblem == null && sample.contains("[DEOPS_HOST:")) {
                 var marker = AGENT_MARKER.matcher(sample);
@@ -70,6 +73,13 @@ public final class CommandFailure extends IllegalStateException {
                 var match = YAML_LINE.matcher(value);
                 if (match.find()) yamlLine = match.group(1);
             }
+            if (found == Problem.PORT_BUSY && busyPort == 0) {
+                var match = BIND_PORT.matcher(value);
+                if (match.find()) {
+                    int port = Integer.parseInt(match.group(1));
+                    if (port > 0 && port <= 65535) busyPort = port;
+                }
+            }
             if (problem == null || found.priority > problem.priority) problem = found;
         }
 
@@ -84,6 +94,9 @@ public final class CommandFailure extends IllegalStateException {
             };
             String reason = diagnosed == Problem.COMPOSE_SYNTAX && yamlLine != null
                     ? "Compose 配置第 " + yamlLine + " 行附近有语法错误。" : diagnosed.reason;
+            if (diagnosed == Problem.PORT_BUSY && busyPort != 0)
+                return new CommandFailure(remote ? "远程命令" : "本机命令", exitCode,
+                        "目标服务器的 " + busyPort + " 端口已被占用。", "请改用空闲端口，或释放该端口后重试。");
             if (diagnosed == Problem.UNKNOWN && !hasOutput)
                 reason = "命令退出时没有返回错误输出。";
             if (diagnosed == Problem.DISK_FULL && remote)

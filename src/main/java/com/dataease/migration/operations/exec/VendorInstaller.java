@@ -2,9 +2,11 @@ package com.dataease.migration.operations.exec;
 
 import static com.dataease.migration.operations.exec.HostCommands.*;
 
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.media.ArchiveSupport;
 import com.dataease.migration.operations.media.DataEaseOfflinePackage;
 import com.dataease.migration.operations.media.MediaService;
+import com.dataease.migration.service.CommandFailure;
 
 import java.io.IOException;
 import java.nio.file.*;
@@ -320,13 +322,55 @@ final class VendorInstaller {
         target.put("installClaim", token);
     }
 
+    private String bootCommand(Map<String, Object> target, String action) throws Exception {
+        String root = path(text(target, "path", ""));
+        String marker = ".ops-install-claim/" + UUID.fromString(text(target, "installClaim", ""));
+        return "cd " + quote(root) + " && test \"$(pwd -P)\" = " + quote(root)
+                + " && test ! -L .ops-install-claim && test -d " + marker + " && test ! -L " + marker
+                + " && test ! -L bin && test ! -L bin/dectl && test -x bin/dectl"
+                + " && test \"$(sha256sum -- bin/dectl | cut -d' ' -f1)\" = " + quote(sha256(vendorDectlProgram()))
+                + " && ./bin/dectl " + quote(action);
+    }
+
+    void configureBoot(Map<String, Object> target, Map<String, String> credentials, Consumer<String> log) throws Exception {
+        log.accept("检查原厂 DataEase 开机启动服务。");
+        try {
+            String command = bootCommand(target, "--enable-boot");
+            target.put("installBootService", true);
+            String result = host.capture(target, credentials, command).strip();
+            if (Set.of("existing", "no-systemd", "unknown-template").contains(result))
+                target.remove("installBootService");
+            log.accept(switch (result) {
+                case "enabled" -> "已启用并核验 dataease.service。重启主机时将启动已核验的容器。";
+                case "existing" -> "已保留已有的 dataease.service，请核对其开机启动配置。";
+                case "no-systemd" -> "当前账号或 Docker 运行方式不支持 systemd，未配置 DataEase 开机启动。";
+                case "unknown-template" -> "离线包缺少已核验的服务模板，未配置 DataEase 开机启动。";
+                default -> throw new IllegalStateException("未确认 DataEase 开机启动状态，请检查 dataease.service。");
+            });
+        } catch (CommandFailure failure) {
+            // A drop-in is visible only while the base unit is loaded. The
+            // pre-start guard rejects it before the service can log anything.
+            String override = host.capture(target, credentials, """
+                    if test -n "$(systemctl show dataease.service -p DropInPaths --value 2>/dev/null)"; then
+                        printf override
+                    fi
+                    """);
+            if ("override".equals(override))
+                throw new OperationDiagnostic("配置开机启动", "dataease.service 存在额外配置，未启用开机启动。",
+                        "请在目标机执行 systemd-analyze cat-config systemd/system/dataease.service，核对并处理冲突配置后重试。", "")
+                        .asFailure(failure);
+            throw new OperationDiagnostic("配置开机启动", "未能启用 DataEase 开机启动服务。",
+                    "请在目标机执行 journalctl -u dataease.service -n 30 --no-pager 查看原因。", "").asFailure(failure);
+        }
+    }
+
     void rollback(Map<String, Object> target, Map<String, String> credentials, Consumer<String> log) throws Exception {
         String root = path(text(target, "path", ""));
         String token = UUID.fromString(text(target, "installClaim", "")).toString();
         String owned = "cd " + quote(root) + " && test \"$(pwd -P)\" = " + quote(root)
                 + " && test ! -L .ops-install-claim && test -d .ops-install-claim/" + token
                 + " && test ! -L .ops-install-claim/" + token;
-        if (!Boolean.TRUE.equals(target.get("installScriptStarted")) && !target.containsKey("installProject"))
+        if (!Boolean.TRUE.equals(target.get("installWritesStarted")) && !target.containsKey("installProject"))
             owned += " && test \"$(ls -A -- .)\" = .ops-install-claim";
         host.run(target, credentials, owned, line -> {});
         String project = text(target, "installProject", "");
@@ -336,6 +380,9 @@ final class VendorInstaller {
             // No compose down: a changed file must never widen the recovery boundary.
             String list = "docker ps -aq --no-trunc --filter " + quote("label=com.docker.compose.project=" + project);
             String verify = "test \"$(docker info --format '{{.ID}}')\" = " + quote(text(target, "hostIdentity", ""));
+            if (Boolean.TRUE.equals(target.get("installBootService"))) {
+                host.run(target, credentials, verify + " && " + bootCommand(target, "--remove-boot"), line -> {});
+            }
             String cleanup = """
                     set -eu
                     ids=$(%s)
@@ -381,7 +428,7 @@ final class VendorInstaller {
                     + quote(root + "/bin/dectl") + "; then rm -- /usr/local/bin/dectl; fi";
             host.run(target, credentials, owned + archive, line -> {});
         }
-        log.accept("本次新建的目录已归档，Docker、Compose 和已有数据均保留。");
+        log.accept("本次安装目录已归档，未卸载主机上的 Docker 或 Compose。");
     }
 
     private void execute(Map<String, Object> pkg, Map<String, Object> target, Map<String, String> credentials,
@@ -416,7 +463,7 @@ final class VendorInstaller {
                 if (!line.startsWith("deops-install:")) return;
                 String event = line.substring("deops-install:".length());
                 events.add(event);
-                if ("configure".equals(event)) target.put("installScriptStarted", true);
+                if ("configure".equals(event)) target.put("installWritesStarted", true);
                 String detail = switch (event) {
                     case "configure" -> "原厂脚本正在生成运行目录和应用配置。";
                     case "configuration-ready" -> "已生成 Compose 配置，应用尚未启动。";
@@ -430,16 +477,31 @@ final class VendorInstaller {
                     log.accept(detail);
                 }
             });
-        } catch (Exception failure) {
-            String event = events.isEmpty() ? "" : events.get(events.size() - 1);
-            throw new IllegalStateException(switch (event) {
-                case "conflict" -> "检测到已有安装或安装目录已变化，未覆盖。";
-                case "offline" -> "缺少原厂离线组件，已禁止在线下载。";
-                case "copy" -> "复制原厂文件失败，请核对磁盘空间和写入权限。";
-                case "runtime", "compose" -> "原厂 Docker 或 Compose 安装失败，请检查 docker.service 和包内运行文件。";
-                case "configure", "configuration" -> "原厂安装配置生成失败，请检查安装目录权限、数据库模板和驱动。";
-                default -> "原厂安装脚本未完成，请核对服务器和介质后重试。";
-            }, failure);
+        } catch (CommandFailure failure) {
+            // The vendor's stdout and stderr are private. Use only verified phase
+            // markers and service state to explain a confirmed nonzero exit.
+            if (failure.hostRefused() || events.isEmpty()) throw failure;
+            String event = events.get(events.size() - 1);
+            if ("runtime".equals(event)) {
+                var detail = docker.serviceFailure(target, credentials);
+                if (detail != null) throw detail.asFailure(failure);
+            }
+            var detail = switch (event) {
+                case "conflict" -> new OperationDiagnostic(RUN, "检测到已有安装或安装目录已变化。",
+                        "请核对目标目录和已有的 dectl。", "");
+                case "offline" -> new OperationDiagnostic(RUN, "离线组件不完整。",
+                        "请更换完整离线包。", "");
+                case "copy" -> new OperationDiagnostic("复制原厂文件", "文件写入失败。",
+                        "请检查磁盘空间和写入权限。", "");
+                case "runtime" -> new OperationDiagnostic("Docker 安装", "原厂脚本未完成运行环境安装。",
+                        "请在目标机检查 docker info 和 docker-compose version。", "");
+                case "compose" -> new OperationDiagnostic("Compose 安装", "原厂脚本未完成 Compose 安装。",
+                        "请在目标机检查 docker-compose version 和安装目录权限。", "");
+                case "configure", "configuration" -> new OperationDiagnostic("生成原厂安装配置", "应用配置未生成。",
+                        "请核对安装目录权限、数据库模板和驱动。", "");
+                default -> throw failure;
+            };
+            throw detail.asFailure(failure);
         }
         if (!events.contains("configure") || !events.contains("configuration-ready")
                 || !events.contains(plan.mode() == OfflineDockerRuntime.Mode.INSTALL ? "runtime" : runtime)

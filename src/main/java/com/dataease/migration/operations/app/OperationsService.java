@@ -197,7 +197,7 @@ public final class OperationsService {
             markStageFailed(task, text(task, "error"));
             if (neverStarted && !map(map(task, "command"), "registeredHostSnapshot").isEmpty())
                 store.saveInstanceAndTask(map(map(task, "command"), "registeredHostSnapshot"), task);
-            else if (!neverStarted || !store.discardPendingMigrationTarget(task)) store.put("tasks", text(task, "id"), task);
+            else if (!neverStarted || !store.discardPendingTarget(task)) store.put("tasks", text(task, "id"), task);
         }
     }
 
@@ -1075,6 +1075,7 @@ public final class OperationsService {
                 target.put("composeProject", command.get("sameHostTargetProject"));
             }
             pending = new LinkedHashMap<>(target);
+            if (command.containsKey("installHostId") && retryId.isBlank()) pending.put("provisionalInstallTask", id);
             pending.put("status", kind.equals("install") || sameHostMigration(command) ? "待安装" : "恢复准备中");
             pending.put("revision", number(registration, "revision") + 1);
             pending.put("credentialRef", command.get("credentialRef"));
@@ -1176,7 +1177,7 @@ public final class OperationsService {
             task.put("error", "任务队列已满或服务正在停止，未执行环境变更。");
             task.put("endedAt", now());
             if (registration.isEmpty()) {
-                if (!store.discardPendingMigrationTarget(task)) store.put("tasks", id, task);
+                if (!store.discardPendingTarget(task)) store.put("tasks", id, task);
             }
             else store.saveInstanceAndTask(registration, task);
             throw conflict("任务队列已满，请稍后重新预检查。");
@@ -1318,6 +1319,10 @@ public final class OperationsService {
                 verifyMigrationProtection(taskId, source, target);
                 updateCurrentStage(taskId, "源端与目标端的整体备份均已通过复核。", true);
                 beginStage(taskId, MIGRATION_WRITE_RECHECK, 53);
+                if (!sameHost) {
+                    execution.holdStoppedServices(source, sourceCredentials, log);
+                    execution.holdStoppedServices(target, targetCredentials, log);
+                }
                 execution.migrate(source, sourceCredentials, target, targetCredentials,
                         bool(command, "copySyncTaskLogs"), log, phase -> {
                             updateCurrentStage(taskId, "", true);
@@ -1571,12 +1576,13 @@ public final class OperationsService {
                 }
                 // Vendor media is staged without replacing active tags. Only the
                 // actual release switch requires database / resource recovery.
-                boolean scripted = kind.equals("install") && ExecutionService.usesVendorInstaller(target);
-                if (!scripted && (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target)))
+                boolean freshInstall = kind.equals("install") && (ExecutionService.usesVendorInstaller(target)
+                        || bool(target, "independentInstall"));
+                if (!freshInstall && (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target)))
                     updateTask(taskId, obj("dataChanged", true));
                 if (kind.equals("install")) {
                     target.put("operationPurpose", "install");
-                    if (scripted) {
+                    if (freshInstall) {
                         freshTarget = target;
                         freshCredentials = targetCredentials;
                     }
@@ -1586,7 +1592,7 @@ public final class OperationsService {
                             target, targetCredentials, log);
                 }
                 execution.install(installationMedia,
-                        target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId, 0, 100, scripted));
+                        target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId, 0, 100, freshInstall));
                 target.remove("operationPurpose");
                 boolean external = "external".equals(target.get("dbMode"));
                 if (external) {
@@ -1958,8 +1964,8 @@ public final class OperationsService {
                                                 : bool(latest, "targetServiceRecovered") && !kind.equals("migrate")
                                                 ? " 已恢复变更前的服务状态，未执行目标写入。"
                                                 : bool(latest, "installRolledBack")
-                                                ? " 已回退本次安装，保留 Docker 和 Compose。" + (bool(latest, "externalDatabaseRetained")
-                                                        ? " 外部数据库未回滚，请核对库内数据后再试。" : " 可修正问题后重新安装。")
+                                                ? " 已回退本次 DataEase 安装。" + (bool(latest, "externalDatabaseRetained")
+                                                        ? " 外部数据库未回滚，请核对库内数据后再试。" : "")
                                                 : !text(latest, "installRollbackError").isBlank()
                                                 ? " 安装回退未完成，请查看回退阶段日志并核对现场。"
                                                 : kind.equals("install")
@@ -1983,7 +1989,10 @@ public final class OperationsService {
                                                 : " 已在目标写入前中止，请核对应用状态后重新预检查。"));
                         markStageFailed(latest, reason);
                         var registration = map(command, "registeredHostSnapshot");
-                        if (sameHostMigration(command) && store.discardPendingMigrationTarget(latest)) {
+                        if (command.containsKey("installHostId") && store.discardPendingTarget(latest)) {
+                            discardSubmissionCredential(text(freshTarget, "initialAdminCredentialRef"));
+                            appendLog(taskId, "已撤销本次同机另装的临时登记，原实例保留。");
+                        } else if (sameHostMigration(command) && store.discardPendingTarget(latest)) {
                             appendLog(taskId, "未创建 V3 部署，已撤销临时登记。处理失败原因后可重新迁移。");
                         } else if (!registration.isEmpty() && !bool(latest, "dataChanged") && !bool(latest, "deploymentStarted")) {
                             store.saveInstanceAndTask(registration, latest);
@@ -2447,6 +2456,8 @@ public final class OperationsService {
                 }
                 execution.precheckTarget(target, credentials,
                         verifiedInstall == null ? Map.of() : verifiedInstall, checks::start, checks::add);
+                // Early SFTP/runtime failures can leave the project and host identity unset.
+                if (!checks.blocked.isEmpty()) return checks;
                 String identity = text(target, "hostIdentity");
                 if (identity.isBlank())
                     checks.add(check("目标主机身份", "无法确认实际Docker主机身份，不能预留新部署目标。", false));
@@ -4662,7 +4673,7 @@ public final class OperationsService {
         target.remove("checkIndependentInstall");
         target.remove("checkVendorInstall");
         target.remove("installClaim");
-        target.remove("installScriptStarted");
+        target.remove("installWritesStarted");
         target.remove("installProject");
         target.remove("installDectl");
         target.remove("installNetwork");
@@ -4680,6 +4691,8 @@ public final class OperationsService {
         ExecutionService.Inspection found =
                 execution.inspect(target, targetCredentials(command, target));
         verifyRegistration(task, original, found);
+        if ("install".equals(text(task, "kind")))
+            execution.configureInstallBoot(original, found.credentials(), line -> appendLog(taskId, line));
         if (ComposeManager.managedExternal(original)
                 && !Objects.equals(original.get("databaseIdentity"), found.instance().get("databaseIdentity")))
             throw conflict("安装后外部 MySQL 身份已变化，请检查数据库连接。");
@@ -4808,14 +4821,14 @@ public final class OperationsService {
         updateCurrentStage(id, result, true);
     }
 
-    private ExecutionService.InstallProgress installProgress(String id, int from, int to, boolean scripted) {
+    private ExecutionService.InstallProgress installProgress(String id, int from, int to, boolean freshInstall) {
         return new ExecutionService.InstallProgress() {
             @Override public void start(String title, int milestone) {
                 beginStage(id, title, from + (to - from) * milestone / 100);
             }
 
             @Override public void directoryClaimed() {
-                if (scripted) updateTask(id, obj("deploymentStarted", true, "dataChanged", true));
+                if (freshInstall) updateTask(id, obj("deploymentStarted", true, "dataChanged", true));
             }
 
             @Override public void beforeVendorSwitch() {

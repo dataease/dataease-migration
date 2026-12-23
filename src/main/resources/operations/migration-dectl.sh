@@ -32,6 +32,7 @@ target_command() {
     local digest
     digest=$(sha256sum -- "$target" | cut -d' ' -f1) || return 1
     [[ "$digest" == "$expected" || "$digest" == f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737 || "$digest" == 60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
+       "$digest" == af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585 ||
        "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
 }
 
