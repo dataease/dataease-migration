@@ -430,6 +430,13 @@ public final class OperationsController {
         return operations.verifyBackup(id);
     }
 
+    @PostMapping("/tasks/{id}/release-protection")
+    public void releaseProtection(@PathVariable String id, @RequestBody Map<String, Object> input,
+            HttpServletRequest request) {
+        authentication.requirePassword(adminPassword(input), request);
+        operations.releaseProtection(id, input);
+    }
+
     @PostMapping("/backups/cleanup")
     public Map<String, Object> cleanupBackups(@RequestBody Map<String, Object> input, HttpServletRequest request)
             throws Exception {

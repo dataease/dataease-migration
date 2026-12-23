@@ -1012,7 +1012,7 @@ public class ComposeManager {
                 String owner = host.capture(i, c, dectlOwner(peer, "/usr/local/bin/dectl", "/usr/bin/dectl"));
                 if ("peer".equals(owner)) return false;
             }
-            throw new IllegalArgumentException("无法确认全局 dectl 属于原实例，请核对命令指向。同机另装不会替换原命令。");
+            throw new IllegalArgumentException("无法确认全局 dectl 属于所选实例。请从该命令管理的实例进入「同机另装」，无需切换命令指向。");
         }
         if ("stale".equals(status)) return true;
         if ("unknown".equals(status)) throw new IllegalArgumentException("发现指向其他目录的失效 dectl 链接。请核对归属后手动处理。");
@@ -1304,9 +1304,10 @@ public class ComposeManager {
         return states;
     }
 
-    void restoreMigrationServices(Map<String, Object> i, Map<String, String> c, List<String> previous,
+    boolean restoreMigrationServices(Map<String, Object> i, Map<String, String> c, List<String> previous,
             Consumer<String> log) throws Exception {
-        if (previous.isEmpty()) return;
+        if (previous.isEmpty()) return false;
+        boolean guarded;
         List<String> services = migrationApplicationServices(i);
         if (!services.containsAll(previous)) throw new IllegalStateException("实例服务清单已变化。");
         if (!applicationStates(i, c).keySet().containsAll(previous))
@@ -1321,7 +1322,8 @@ public class ComposeManager {
             if (!runningMigrationServices(i, c).equals(previous))
                 throw new IllegalStateException("实例未恢复到停服前的运行状态。");
             String app = text(i, "applicationService", "");
-            if (previous.contains(app) && hasGuard(container(i, c, containerId(i, c, app))))
+            guarded = previous.contains(app) && hasGuard(container(i, c, containerId(i, c, app)));
+            if (guarded)
                 awaitGuard(i, c, log, fullEnterprise);
             if (fullEnterprise) awaitEnterprise(i, c, false, log);
             if (previous.contains(app)) managedBoot(i, c, false, log);
@@ -1330,6 +1332,7 @@ public class ComposeManager {
             throw failure;
         }
         log.accept("已核验 " + text(i, "name", "实例") + " 恢复到停服前的服务状态。");
+        return guarded;
     }
 
     private List<String> migrationApplicationServices(Map<String, Object> i) {
@@ -1393,12 +1396,13 @@ public class ComposeManager {
         return new DatabaseContainer(id, running, actual.get("Mounts") instanceof List<?> mounts ? mounts : List.of());
     }
 
-    public void startExisting(Map<String, Object> i, Map<String, String> c, Consumer<String> log)
+    public boolean startExisting(Map<String, Object> i, Map<String, String> c, Consumer<String> log)
             throws Exception {
         String app = text(i, "applicationService", "");
         if (app.isBlank()) throw new IllegalArgumentException("尚未识别应用服务");
         String start = command(i) + " start ";
         boolean enterprise = isManagedEnterprise(i);
+        boolean guarded;
         try {
             if (enterprise) startEnterpriseDependencies(i, c, start, log);
             host.run(i, c, start + quote(app), line -> {});
@@ -1407,14 +1411,16 @@ public class ComposeManager {
             var current = container(i, c, id);
             if (!Boolean.TRUE.equals(((Map<?, ?>) current.get("State")).get("Running")))
                 throw new IllegalStateException("应用未启动");
-            if (hasGuard(current)) awaitGuard(i, c, log, enterprise);
+            guarded = hasGuard(current);
+            if (guarded) awaitGuard(i, c, log, enterprise);
             if (enterprise) awaitEnterprise(i, c, false, log);
             managedBoot(i, c, false, log);
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
             throw failure;
         }
-        log.accept("已启动原有应用容器，保留其既有网络和调度配置");
+        log.accept("已启动原有应用容器。");
+        return guarded;
     }
 
     private static boolean hasGuard(Map<String, Object> current) {

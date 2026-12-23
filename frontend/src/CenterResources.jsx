@@ -97,7 +97,9 @@ export function PackageSummary({ sample, state }) {
       ["数据盘可用", size(disk?.availableBytes), disk?.totalBytes > 0 ? "总容量 " + bytes(disk.totalBytes) : disk?.warning, disk?.warning],
       ["离线包", size(data?.packages), state.packages.length + " 个 · 已校验 " + verified + " 个"],
       ["插件包", size(data?.plugins), state.plugins.length + " 个" + (attention ? " · 待处理 " + attention + " 个" : "")],
-      ["下载临时文件", size(data?.downloads), unfinished ? unfinished + " 个任务未完成" : "暂无未完成任务"],
+      ["传输临时文件", size(data?.downloads), data?.unclaimedBytes > 0
+        ? "另有 " + bytes(data.unclaimedBytes) + " 未登记，请核对"
+        : unfinished ? unfinished + " 个下载未完成" : "上传和下载临时占用"],
     ].map(([label, value, detail, warn]) => <div key={label} className="module-summary-item storage-cell">
       <span>{label}</span><strong className={warn ? "storage-warn" : ""} title={warn}>{value}</strong>
       <small>{detail}</small>

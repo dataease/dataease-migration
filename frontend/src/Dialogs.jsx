@@ -1147,6 +1147,7 @@ function TaskDialogContent({
   onRefresh,
   onRestore,
   onAbort,
+  onReleaseProtection,
   onReconcile,
   onAutomation,
   onInstanceAdmin,
@@ -1223,7 +1224,7 @@ function TaskDialogContent({
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
   if (cleaning && task.canCleanArchive)
     return <ArchiveCleanupDialog task={task} onRefresh={onRefresh} onClose={() => setCleaning(false)} />;
-  const contextActions = (task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
+  const contextActions = (task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
         onClick={() => setCleaning(true)}>清理卸载归档</Button>}
@@ -1234,6 +1235,7 @@ function TaskDialogContent({
           {retryingProtection ? "重试还原目标保护备份" : "还原目标保护备份"}
         </Button>
       )}
+      {task.canReleaseProtection && <Button disabled={busy} onClick={() => onReleaseProtection(task)}>放弃回退保护</Button>}
       {requiresReconciliation && (
         <Button onClick={() => onReconcile(task)}>核查执行状态</Button>
       )}
@@ -1300,6 +1302,13 @@ function TaskDialogContent({
               <TaskIssue task={task} canRecover={canRecover} target={registeredTarget} protection={protection} recoveryProgress={recoveryProgress}
                 retryingProtection={retryingProtection} blockers={blockers} resources={resources} onInspect={onInspect} />
             ) : task.error && <Notice tone="red">{task.error}</Notice>}
+            {task.kind === "backup" && task.backupAutomationNotice && (
+              <Notice tone={task.needsAttention ? "amber" : "blue"}>
+                {task.backupAutomationNotice}
+                {!running && !activeTargetTask && registeredTarget?.canManageAutomation && onAutomation &&
+                  <Button small onClick={() => onAutomation(registeredTarget.id)}>管理自动任务</Button>}
+              </Notice>
+            )}
             <BusinessComparison rows={task.businessComparison} />
             {task.state === "succeeded" && ["migrate", "restore", "install", "upgrade", "plugin"].includes(task.kind) && (
               !currentChange ? (

@@ -25,14 +25,15 @@ export const statusLabel = (status) => status === "待验收" ? "待处理" : st
 
 // A completed inspection can still report an unhealthy instance.
 export const taskResult = (task) =>
-  task.kind === "check" && task.status === "成功" && (task.needsAttention || task.report?.checks?.some((check) => check.status !== "passed"))
+  task.status === "成功" && (task.needsAttention || (task.kind === "check" && task.report?.checks?.some((check) => check.status !== "passed")))
     ? "关注"
     : statusLabel(task.status);
 
 // A rollback still belongs in the failed-task filter.
 export const taskResultLabel = (task) =>
   task.kind === "upgrade" && task.state === "failed" && task.upgradeRecovered
-    ? "失败 · 已回退" : taskResult(task);
+    ? "失败 · 已回退" : task.kind === "backup" && task.needsAttention && task.status === "成功"
+      ? "成功 · 需关注" : taskResult(task);
 
 export function taskActivity(task) {
   if (task.state === "queued") return { title: "等待执行", since: task.createdAt, waiting: true };
