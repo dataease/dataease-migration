@@ -1090,7 +1090,7 @@ export default function App() {
                               <td>{plan.scope === "整体备份" && plan.consistent === "online" &&
                                 state.instances.find((item) => item.id === (plan.instanceId || plan.sourceId))?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
                                 ? "在线归档（仅供导出）" : plan.scope || plan.kind}</td>
-                              <td>{planFrequency(plan)} {plan.time}</td>
+                              <td>{planFrequency(plan)} {plan.time}<NextRun plan={plan} /></td>
                               <td>
                                 <Badge tone={plan.enabled ? "green" : "gray"}>
                                   {plan.enabled ? "已启用" : "已暂停"}
@@ -1580,6 +1580,7 @@ export default function App() {
             if (item) setDialog({ type: "automation", item });
           }}
           onAbort={(task) => setDialog({ type: "abort", item: task, originInstanceId: dialog.originInstanceId })}
+          onReleaseProtection={(task) => setDialog({ type: "release-protection", item: task, previous: dialog })}
           onReconcile={(task) => setDialog({ type: "reconcile", item: task, originInstanceId: dialog.originInstanceId })}
           onInstanceAdmin={(item, type, acceptanceTaskId) => setDialog({
             type, item, acceptanceTaskId, returnTaskId: selectedTask.id, originInstanceId: dialog.originInstanceId,
@@ -1913,6 +1914,8 @@ export default function App() {
       {selectedMedia && (
         <MediaDetail
           item={selectedMedia}
+          onUpload={() => setDialog({ type: "upload", kind: selectedMedia.kind })}
+          onRefresh={refresh}
           onInstall={() => installPlugin(selectedMedia)}
           onClose={() => setDialog(dialog.fromTask || null)}
           onSaved={saved}
@@ -1980,6 +1983,7 @@ export default function App() {
                   <p>
                     {planFrequency(plan)} {plan.time} · {plan.enabled ? "已启用" : "已暂停"}
                   </p>
+                  <NextRun plan={plan} />
                   {(plan.lastScheduledFor || plan.lastRunAt || plan.lastError || plan.lastTaskId) &&
                     <PlanRun plan={plan} tasks={state.tasks} onTask={(id) => setDialog({ type: "task", id })} />}
                 </div>
@@ -2056,6 +2060,7 @@ export default function App() {
       {dialog?.type === "reconcile" && (
         <ConfirmDialog
           title="确认现场核查结果"
+          confirmLabel={dialog.item.canResumeArchive ? "核查并按需归档" : "确认"}
           confirmName={dialog.item.targetName}
           confirmCheckLabel={dialog.item.kind === "uninstall"
             ? "已确认原服务器没有遗留的卸载进程或 SQL 在执行"
@@ -2065,6 +2070,7 @@ export default function App() {
             await post(`/tasks/${dialog.item.id}/reconcile`, {
               confirmTargetName: dialog.item.targetName,
               remoteProcessesStopped: true,
+              resumeArchive: !!dialog.item.canResumeArchive,
             });
             await refresh();
             setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId });
@@ -2073,12 +2079,15 @@ export default function App() {
           <Notice tone="amber">
             「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
             {dialog.item.kind === "uninstall"
-              ? "请检查原主机上的项目容器、安装目录和卸载归档。核查不会继续删除数据。"
+              ? dialog.item.canResumeArchive
+                ? "项目容器已移除且原目录归属核对通过后，将继续归档该目录。不会删除归档或再次卸载。"
+                : "请检查原主机上的项目容器、安装目录和卸载归档。核查不会继续删除数据。"
               : <>请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
                 的后台进程和数据库会话，确认应用已停止。</>}
             {dialog.item.kind === "upgrade" && "保留 MySQL 运行。"}
-            核查通过后解除任务锁，{dialog.item.targetBackupId && dialog.item.dataChanged
-              ? "仍需从任务详情还原保护备份。" : "不会自动续跑。"}
+            {dialog.item.canResumeArchive ? "核查通过后解除任务锁。" :
+              dialog.item.targetBackupId && dialog.item.dataChanged
+                ? "核查通过后解除任务锁，仍需从任务详情还原保护备份。" : "核查通过后解除任务锁，不会自动续跑。"}
           </Notice>
         </ConfirmDialog>
       )}
@@ -2130,6 +2139,21 @@ export default function App() {
           </Notice>
         </ConfirmDialog>
       )}
+      {dialog?.type === "release-protection" && (
+        <ConfirmDialog title="放弃回退保护" confirmLabel="放弃保护" requirePassword
+          onClose={() => setDialog(dialog.previous)}
+          action={async (_, password) => {
+            await post(`/tasks/${dialog.item.id}/release-protection`, {
+              backupId: dialog.item.protectedBackupId, abandonRecovery: true, password,
+            });
+            setDialog(null);
+            notify("已解除本任务的回退保护，备份仍保留");
+            await refresh();
+          }}>
+          <Notice tone="amber">原部署已不在实例列表。放弃保护后，清理操作可能删除回退所需的备份和软件包。请确认无需回退。</Notice>
+          <Facts rows={[["任务", dialog.item.title], ["受保护的备份", dialog.item.protectedBackupId]]} />
+        </ConfirmDialog>
+      )}
       {dialog?.type === "delete-instance" && (
         <ConfirmDialog
           title={removeLabel(dialog.item)}
@@ -2145,6 +2169,7 @@ export default function App() {
               : uninstalled(dialog.item) ? "移除服务器登记、保存的连接和关联计划。" : "删除运维中心的实例登记、保存的连接和关联计划。"}
             服务器上的 DataEase 与数据保持原状，已有备份和任务日志会保留。
           </Notice>
+          {dialog.item.recoveryRequired && <Notice tone="amber">该实例仍待恢复。移除后将无法直接回退，保护备份仍会保留。</Notice>}
           {!dialog.item.localBuiltin && state.tasks.some((task) => task.canCleanArchive &&
             (task.targetId === dialog.item.id || (uninstalled(dialog.item) && task.archiveInstanceIds?.includes(dialog.item.id)))) &&
             <Notice tone="amber">此服务器仍有卸载归档。移除登记后将无法从运维中心清理，建议先在实例详情核对。</Notice>}
@@ -2187,10 +2212,12 @@ function ConfirmDialog({
   command,
   confirmName,
   confirmCheckLabel,
+  requirePassword = false,
   confirmLabel = "确认",
 }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
+    [password, setPassword] = useState(""),
     [confirmation, setConfirmation] = useState(""),
     [checked, setChecked] = useState(false);
   const { progress, submit } = useTaskSubmission();
@@ -2211,6 +2238,7 @@ function ConfirmDialog({
             disabled={
               busy ||
               progress?.state === "uncertain" ||
+              (requirePassword && !password) ||
               (!!confirmName && confirmation !== confirmName) ||
               (!!confirmCheckLabel && !checked)
             }
@@ -2221,7 +2249,7 @@ function ConfirmDialog({
                 if (command) {
                   const result = await submit(command);
                   if (result?.task) await action(result.task);
-                } else await action(confirmation);
+                } else await action(confirmation, password);
               } catch (error) {
                 setError(error);
               } finally {
@@ -2235,6 +2263,8 @@ function ConfirmDialog({
       }
     >
       {children}
+      {requirePassword && <Field type="password" label="运维中心 admin 密码" autoComplete="current-password"
+        value={password} onChange={(event) => setPassword(event.target.value)} />}
       {confirmName && (
         <Field
           label={`输入“${confirmName}”确认目标`}
@@ -2354,11 +2384,16 @@ function planFrequency(plan) {
   return day ? `每${day}` : "每周";
 }
 
+function NextRun({ plan }) {
+  return plan.enabled && plan.nextRunAt ? <small>下次 {plan.nextRunAt.replace("T", " ")}（北京时间）</small> : null;
+}
+
 function PlanRun({ plan, tasks, onTask }) {
   const task = tasks.find((item) => item.id === plan.lastTaskId);
   return <>
     <span>{typeof plan.lastScheduledFor === "string" ? plan.lastScheduledFor.replace("T", " ") : date(plan.lastRunAt)}</span>
-    {plan.lastError ? <details className="check-technical"><summary>查看未提交原因</summary><p>{plan.lastError}</p></details>
+    {plan.lastMissedFor && plan.lastMissedFor === plan.lastScheduledFor ? <small>已错过，未补跑</small>
+      : plan.lastError ? <details className="check-technical"><summary>查看未提交原因</summary><p>{plan.lastError}</p></details>
       : task && <small><button className="link" onClick={() => onTask(task.id)}>{taskResultLabel(task)} · 查看任务</button></small>}
   </>;
 }
@@ -2451,7 +2486,7 @@ function canInstallPlugin(item) {
   return item.kind === "plugin" && item.status === "已校验" && item.installSupported !== false;
 }
 
-function MediaDetail({ item, onClose, onSaved, onInstall }) {
+function MediaDetail({ item, onClose, onSaved, onInstall, onUpload, onRefresh }) {
   const canAttachManifest = item.status !== "已校验" && item.status !== "待校验";
   const [manifest, setManifest] = useState(""),
     [error, setError] = useState(""),
@@ -2467,7 +2502,8 @@ function MediaDetail({ item, onClose, onSaved, onInstall }) {
         <>
           <Button disabled={busy} onClick={onClose}>关闭</Button>
           {canInstallPlugin(item) && <Button primary onClick={onInstall}>安装到实例</Button>}
-          {item.status === "待校验" && (
+          {item.status === "待校验" && <Button primary disabled={busy} onClick={onUpload}>重新上传</Button>}
+          {["待校验", "已校验"].includes(item.status) && (
             <Button disabled={busy} onClick={async () => {
               setBusy(true);
               setError("");
@@ -2476,10 +2512,11 @@ function MediaDetail({ item, onClose, onSaved, onInstall }) {
                 await onSaved();
               } catch (error) {
                 setError(error);
+                await onRefresh().catch(() => {});
               } finally {
                 setBusy(false);
               }
-            }}>校验软件包</Button>
+            }}>重新校验</Button>
           )}
           {canAttachManifest && (
             <Button

@@ -40,7 +40,8 @@ docker compose ps
 
 | 变量 | 用途 |
 | --- | --- |
-| `OPERATIONS_HOST_ADDRESS` | 绑定指定内网 IP，或设为 `127.0.0.1` 仅本机访问 |
+| `OPERATIONS_HOST_ADDRESS` | 默认 `0.0.0.0`。仅本机访问设为 `127.0.0.1`，也可指定内网 IP |
+| `OPERATIONS_IMAGE` | 覆盖 Compose 文件中的镜像地址。升级时核对是否仍指向旧版本 |
 | `OPERATIONS_HOST_PORT` | 修改运维中心端口，默认 8080 |
 | `OPERATIONS_CONTAINER_NAME` | 修改容器名，默认 `dataease-migration` |
 | `OPERATIONS_ALLOWED_ORIGINS` | 反向代理的实际访问来源，如 `https://ops.example.com`。代理保留原始 Host 并传递 `X-Forwarded-For` |
@@ -51,12 +52,18 @@ docker compose ps
 
 ## 更新运维中心或切换模式
 
-1. 等任务结束，记录原部署目录、项目名和数据卷。先备份运维数据卷。
-2. 从旧双容器升级或切换部署方式时，先用原配置执行 `docker compose down`。在原目录替换配置，保留项目名和数据卷。
-3. 确认配置指向所需镜像，执行 `docker compose pull`，再执行 `docker compose up -d`。
-4. 用原账号登录，核对实例、备份和软件包。纯远程模式下，本机记录和计划保留，切回默认模式后恢复显示和执行。
+**先核对监听地址。** 部分旧版仅监听本机。当前两份模板默认监听所有 IPv4 地址。若原来只通过本机或反向代理访问，替换配置前在部署目录的 `.env` 中明确保留原绑定，例如
 
-> `docker compose down -v` 会删除数据卷。更新时请勿使用。原来用过的 `-p`、`-f` 和 `--env-file` 参数也要保留。
+```dotenv
+OPERATIONS_HOST_ADDRESS=127.0.0.1
+OPERATIONS_HOST_PORT=8080
+```
+
+1. 等任务结束。记录原部署目录、项目名、模式、端口和实际数据卷名。后续命令沿用原来的 `-p`、`-f` 和 `--env-file` 参数。
+2. 用原配置执行 `docker compose stop`，备份整个运维数据卷、Compose 文件和 `.env`。从旧双容器升级或切换模式时，再用原配置执行 `docker compose down`。**不要加 `-v`，它会删除数据卷。**
+3. 在原目录替换配置，保留项目名、卷名和本机安装目录。执行 `docker compose config --quiet` 检查语法，再用 `docker compose config --images` 核对最终镜像。若设置了 `OPERATIONS_IMAGE`，同步更新它。
+4. 执行 `docker compose pull` 和 `docker compose up -d`。用 `docker compose ps` 核对状态，在服务器用 `ss -lnt` 核对实际监听地址和端口。用原账号登录，核对实例、备份和软件包。纯远程模式暂停本机计划，切回默认模式后恢复。
+5. 如需回退，停止新服务，保留当前卷副本，再使用原配置、原镜像和升级前的卷备份恢复。不要用旧程序直接写入升级后的数据卷。
 
 ## 直接运行 JAR
 

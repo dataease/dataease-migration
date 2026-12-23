@@ -149,6 +149,7 @@ public final class OperationsService {
 
     @PostConstruct
     public synchronized void recoverInterruptedTasks() {
+        recoverPlanSubmissions();
         for (Map<String, Object> task : store.list("tasks")) {
             String state = text(task, "state");
             if ("checking_acceptance".equals(state)) {
@@ -316,6 +317,7 @@ public final class OperationsService {
                         if ("隔离运行".equals(text(instance, "status"))) instance.put("status", "运行中");
                     }
                     clearLegacyBindings(instance);
+                    if (recoveryRequired(instance, tasks)) instance.put("recoveryRequired", true);
                     var change = latestAcceptanceChange(instance, tasks);
                     instance.put("latestChangeTaskId", text(change, "id"));
                     instance.put("canManageAutomation", automationBlockReason(instance, tasks, change).isEmpty());
@@ -344,7 +346,7 @@ public final class OperationsService {
             } else if (!collection.equals("tasks")) Collections.reverse(records);
             result.put(collection, records.stream().map(record -> switch (collection) {
                 case "downloads" -> com.dataease.migration.operations.media.PackageDownloadService.publicView(record);
-                case "packages" -> publicRecord(media.packageDisplay(record));
+                case "packages", "plugins" -> publicRecord(media.catalogueEntry(record));
                 case "instances" -> instanceView(record);
                 case "tasks" -> {
                     var task = taskView(record, instancesById.get(text(record, "targetId")), instances, true);
@@ -925,7 +927,10 @@ public final class OperationsService {
     private Map<String, Object> checkAndSubmit(Map<String, Object> request,
             Consumer<Map<String, Object>> progress, Map<String, Object> scheduledPlan) throws Exception {
         Map<String, Object> command = normalize(request);
-        if (scheduledPlan != null) command.put("planId", scheduledPlan.get("id"));
+        if (scheduledPlan != null) {
+            command.put("planId", scheduledPlan.get("id"));
+            command.put("planScheduledFor", scheduledPlan.get("lastScheduledFor"));
+        }
         Map<String, Object> snapshot;
         String before;
         boolean reserving = false;
@@ -1431,7 +1436,7 @@ public final class OperationsService {
                             10,
                             () -> {
                                 execution.service(source, sourceCredentials, false, false, log);
-                                setInstance(source, obj("status", "已停止"));
+                                setInstance(source, obj("status", "已停止", "automationCheckedAt", ""));
                             });
                     backupPause = previous;
                 } else {
@@ -1796,8 +1801,10 @@ public final class OperationsService {
                     var previous = store.get("instances", text(command, "dectlSourceId"));
                     execution.restoreDectlBeforeUninstall(previous, secrets(previous), target, targetCredentials, log);
                 }
+                String directoryIdentity = execution.uninstallIdentity(target, targetCredentials);
                 updateTask(taskId, obj("dataChanged", true,
-                        "archiveBinding", obj("machineIdentity", retained.get("machineIdentity"))));
+                        "archiveBinding", obj("machineIdentity", retained.get("machineIdentity"),
+                                "directoryIdentity", directoryIdentity)));
                 String receipt = execution.uninstall(target, targetCredentials, log);
                 String reference = "";
                 if (!receipt.isBlank()) {
@@ -2163,11 +2170,40 @@ public final class OperationsService {
     private void resumeAfterBackup(String taskId, Map<String, Object> source, Map<String, String> credentials,
             BackupPause previous, Consumer<String> log) throws Exception {
         stage(taskId, "恢复备份前应用状态", 90, () -> {
-            if (!previous.services().isEmpty())
-                execution.resumeBackupServices(source, credentials, previous.services(), log);
-        else execution.service(source, credentials, true, false, log);
-            setInstance(source, obj("status", previous.status(), "automationCheckedAt", ""));
+            boolean paused = !previous.services().isEmpty()
+                    ? execution.resumeBackupServices(source, credentials, previous.services(), log)
+                    : execution.service(source, credentials, true, false, log);
+            String notice = recordBackupResume(taskId, text(source, "id"), previous.status(), paused);
+            if (!notice.isEmpty()) log.accept(notice);
         });
+    }
+
+    // Reuse the guard probe already performed by Compose. Never replay a prior authorization.
+    private synchronized String recordBackupResume(String taskId, String instanceId, String status, boolean paused) {
+        var current = store.get("instances", instanceId);
+        var task = store.get("tasks", taskId);
+        current.put("status", status);
+        String notice = "";
+        if (!"已停止".equals(status)) {
+            var flags = map(current, "automation");
+            List<String> enabled = new ArrayList<>();
+            if (bool(flags, "sync")) enabled.add("数据同步");
+            if (bool(flags, "reports")) enabled.add("定时报告");
+            if (bool(flags, "alerts")) enabled.add("告警");
+            current.put("automationCheckedAt", paused ? now() : "");
+            if (paused) {
+                current.put("automation", pausedAutomation());
+                notice = "应用已恢复。核验时数据同步、定时报告和告警均已暂停。";
+                if (!enabled.isEmpty()) notice += "如需继续" + String.join("、", enabled) + "，请重新授权。";
+            } else {
+                current.remove("automation");
+                if (!enabled.isEmpty()) notice = "应用已恢复，未确认自动任务状态。请在 DataEase 核对调度情况。";
+            }
+            if (!notice.isEmpty()) task.put("backupAutomationNotice", notice);
+            if (!enabled.isEmpty()) task.put("needsAttention", true);
+        }
+        store.saveInstanceAndTask(current, task);
+        return notice;
     }
 
     private void createMigrationProtection(String taskId, Map<String, Object> instance,
@@ -2821,7 +2857,7 @@ public final class OperationsService {
                         && !text(command, "targetId").isBlank()
                         && (text(backup, "instanceId").equals(text(target, "id"))
                             || BackupService.readoptedVendorBackup(backup, target))
-                        && !"rehearsal".equals(text(target, "environmentPurpose")))
+                        && !rehearsalTarget(target))
                     checks.add(check("演练目标检查", "演练不能覆盖来源生产实例。", false));
                 if (bool(command, "sourceOffline")
                         && BackupService.matchesSourceHost(map(backup, "instanceSnapshot"), target))
@@ -3141,7 +3177,7 @@ public final class OperationsService {
     }
 
     private boolean currentRecoveryTask(Map<String, Object> target, Map<String, Object> failed, String currentTaskId) {
-        if (!bool(target, "recoveryRequired") || recoveredUpgrade(failed)) return false;
+        if (recoveredUpgrade(failed) || !text(failed, "protectionReleasedAt").isBlank()) return false;
         String id = text(failed, "id");
         var tasks = store.list("tasks");
         Collections.reverse(tasks);
@@ -3194,6 +3230,9 @@ public final class OperationsService {
     private Map<String, Object> taskView(Map<String, Object> task, Map<String, Object> target,
             List<Map<String, Object>> visibleInstances, boolean summary) {
         var result = publicRecord(summary ? taskSummary(task) : task);
+        if ("uninstall".equals(task.get("kind")) && "reconciliation_required".equals(task.get("state"))
+                && !text(map(task, "archiveBinding"), "directoryIdentity").isBlank())
+            result.put("canResumeArchive", true);
         if (retainedArchive(task)) {
             // The inventory hides a vacant slot when another deployment occupies the same host.
             // Link its archive from the visible rows without changing the server used for cleanup.
@@ -3229,6 +3268,11 @@ public final class OperationsService {
         }
         if (!text(task, "targetId").isBlank())
             result.put("currentTarget", target != null && !vacant(target) && currentDeployment(target, task));
+        if (!summary && "failed".equals(task.get("state")) && !bool(result, "currentTarget")
+                && detachedProtection(task)) {
+            result.put("canReleaseProtection", true);
+            result.put("protectedBackupId", protectionPoint(task));
+        }
         if (bool(result, "currentTarget") && "failed".equals(text(task, "state"))
                 && Set.of("install", "restore").contains(text(task, "kind"))
                 && !text(target, "stagedMysqlContainer").isBlank())
@@ -3252,7 +3296,7 @@ public final class OperationsService {
                 "createdAt", "startedAt", "endedAt", "duration", "date", "host", "version", "scope",
                 "instanceId", "targetId", "instanceName", "targetName", "activityStartedAt", "progress",
                 "currentStage", "currentCheck", "currentCheckStartedAt", "stageActivity", "logEnd",
-                "error", "failureStage", "interruptedStage", "dataChanged", "upgradeRecovered", "upgradeRollbackError",
+                "error", "failureStage", "interruptedStage", "needsAttention", "dataChanged", "upgradeRecovered", "upgradeRollbackError",
                 "archiveState", "archiveDetail", "rollbackPackageId", "backupId", "sourceBackupId", "targetBackupId", "targetResourceBackupId",
                 "inheritedProtectionTaskId", "restorePurpose", "sameHostMigration", "apisixUpgrade", "v2ComponentUpgrade");
         // Compact stage markers also power the instance progress panel. Omit check
@@ -3481,6 +3525,19 @@ public final class OperationsService {
         if (port.isBlank() || port.equals(text(actual, "port"))) return "";
         return "确认的端口 " + port + " 与目标实际配置 " + text(actual, "port")
                 + " 不一致，请核对目标配置后重新确认。";
+    }
+
+    private static String restorePurpose(Map<String,Object> command, Map<String,Object> destination) {
+        String requested = text(command, "restorePurpose"), legacy = text(command, "purpose");
+        if (requested.isBlank()) requested = legacy;
+        // Legacy clients may omit the purpose. Never infer authorization for a business rebuild.
+        if (requested.isBlank()) return rehearsalTarget(destination) ? "rehearsal" : "";
+        if (!Set.of("disaster", "rehearsal", "recovery").contains(requested)
+                || !legacy.isBlank() && "rehearsal".equals(legacy) != "rehearsal".equals(requested))
+            throw bad("恢复用途不一致，请重新选择。");
+        if (rehearsalTarget(destination) && !"rehearsal".equals(requested))
+            throw bad("该实例仅用于恢复演练。故障恢复请选择其他业务实例或空服务器。");
+        return requested;
     }
 
     private static boolean rehearsalTarget(Map<String, Object> instance) {
@@ -3756,7 +3813,7 @@ public final class OperationsService {
                         .orElseThrow(() -> OperationDiagnostic.failure("现场核查", "读取实例登记",
                                 "缺少原卸载目标。", "请核对原卸载任务和对应的实例登记。"));
                 check = "核对原主机和卸载结果";
-                var recovered = reconcileUninstall(task, checking);
+                var recovered = reconcileUninstall(task, checking, Boolean.TRUE.equals(input.get("resumeArchive")));
                 if (recovered != null) return recovered;
             }
             for (Map<String, Object> endpoint : endpoints) {
@@ -4173,57 +4230,67 @@ public final class OperationsService {
         String kind=text(uploaded,"kind"), digest=text(uploaded,"sha256");
         var ticket=new CompletableFuture<Void>();
         try {
-            if (kind.equals("package")) {
-                // Share only work on identical bytes. Never hold the service lock while unpacking.
-                CompletableFuture<Void> prior;
-                while ((prior=inspecting.putIfAbsent(digest,ticket))!=null) {
-                    progress.update("等待相同离线包完成校验",0,0,"");
-                    prior.get();
-                }
+            // Serialize only identical uploads. Never hold the service lock while hashing or unpacking.
+            CompletableFuture<Void> prior;
+            while ((prior = inspecting.putIfAbsent(digest, ticket)) != null) {
+                progress.update("等待相同文件完成校验", 0, 0, "");
+                prior.get();
+            }
+            String collection = kind.equals("plugin") ? "plugins" : kind.equals("backup") ? "backups" : "packages";
+            var previous = store.list(collection).stream()
+                    .filter(item -> digest.equals(text(item, "sha256"))
+                            || kind.equals("backup") && digest.equals(text(item, "importSha256")))
+                    .findFirst().orElse(null);
+            if (previous != null && !kind.equals("backup") && media.reusable(previous)) {
+                if (selection != null) selection.check(previous);
                 synchronized (this) {
-                    for (var previous : store.list("packages")) {
-                        if (digest.equals(text(previous,"sha256")) && "已校验".equals(previous.get("status"))) {
-                            var result=publicRecord(media.verifiedPackage(previous));
-                            if (!download) media.delete(uploaded);
-                            return result;
-                        }
-                    }
+                    if (!previous.equals(store.find(collection, text(previous,"id")).orElse(null)))
+                        throw conflict("软件包已变化，请重新上传。");
+                    return publicRecord(media.packageDisplay(previous));
                 }
             }
             var record = new LinkedHashMap<>(media.inspectStaged(uploaded, progress));
             if (kind.equals("package")) record.put("importMethod", download ? "download" : "upload");
-            // Check before deduplication, even when a different catalogue entry supplied the same file.
+            if (previous != null && "operator".equals(previous.get("manifestSource")))
+                record.putAll(media.attachManifest(record, map(previous, "manifest")));
+            if (previous != null && previous.containsKey("upgradeCompatibility")
+                    && !bool(record, "builtinUpgradeCompatibility"))
+                record.putAll(media.declareUpgradeCompatibility(record, previous.get("minimumUpgradeSource")));
             if (selection != null) {
                 selection.check(record);
                 if (!selection.version().isBlank()) record.put("marketVersion", selection.version());
             }
             if (kind.equals("backup")) record = new LinkedHashMap<>(execution.importBackup(record, password));
+            boolean keepBackup = kind.equals("backup") && previous != null && media.reusable(previous);
             progress.update("登记软件包",0,0,"");
-            String collection =
-                    kind.equals("plugin")
-                            ? "plugins"
-                            : kind.equals("backup") ? "backups" : "packages";
             synchronized (this) {
-                for (Map<String, Object> previous : store.list(collection))
-                    if ((!text(record, "sha256").isBlank()
-                            && text(previous, "sha256").equals(text(record, "sha256")))
-                            || kind.equals("backup") && !text(record, "importSha256").isBlank()
-                                && text(previous, "importSha256").equals(text(record, "importSha256"))) {
-                        if (!download) media.delete(record);
-                        return publicRecord(media.packageDisplay(previous));
+                if (previous != null) {
+                    String id = text(previous, "id");
+                    var current = store.find(collection, id).orElseThrow(() -> conflict("入库记录已变化，请重新上传。"));
+                    if (keepBackup && previous.equals(current)) {
+                        return publicRecord(current);
                     }
+                    // A failed file-state check may have marked the old record pending verification.
+                    if (!previous.equals(current) && !("待校验".equals(current.get("status"))
+                            && digest.equals(text(current, "sha256"))
+                            && number(current, "revision") == number(previous, "revision") + 1))
+                        throw conflict("入库记录已变化，请重新上传。");
+                    if (mediaReaders.containsKey(id) || packageChecks.containsKey(id)
+                            || store.taskIndex().stream().anyMatch(t -> ACTIVE.contains(text(t, "state"))
+                            && (List.of("backupId", "packageId", "vendorRollbackPackageId", "targetBackupId").stream()
+                                    .anyMatch(key -> id.equals(text(t, key)) || id.equals(text(map(t,"command"), key))))))
+                        throw conflict("文件正在使用，请等待任务结束后重新上传。");
+                    return publicRecord(media.packageDisplay(media.repair(collection, current, record)));
+                }
                 String id = text(record, "id").isBlank() ? id(kind) : text(record, "id");
                 record.put("id", id);
                 record.put("createdAt", now());
                 return publicRecord(media.packageDisplay(store.put(collection, id, record)));
             }
         } catch (Exception error) {
-            try {
-                if (!download) media.delete(uploaded);
-            } catch (Exception ignored) {
-            }
             throw mediaFailure(error);
         } finally {
+            if (!download) media.finishUpload(text(uploaded, "id"));
             inspecting.remove(digest,ticket);
             ticket.complete(null);
         }
@@ -4317,7 +4384,57 @@ public final class OperationsService {
         }
     }
 
+    // Newest first. Removing or re-registering a host is not evidence of a recovery.
+    private static Set<String> pendingProtection(List<Map<String, Object>> tasks) {
+        record Deployment(String instance, String deployment, String legacyDatabase) {}
+        Set<Deployment> restored = new HashSet<>();
+        Set<String> protectedTasks = new HashSet<>();
+        for (var task : tasks) {
+            if (!bool(task, "dataChanged") || !Set.of("upgrade", "restore", "migrate", "plugin")
+                    .contains(text(task, "kind"))) continue;
+            var snapshot = map(task, "targetInstanceSnapshot");
+            String deployment = text(snapshot, "deploymentId");
+            var key = new Deployment(text(task, "targetId"), deployment,
+                    deployment.isBlank() ? text(snapshot, "databaseIdentity") : "");
+            // Restoring resources alone cannot establish that the database was recovered.
+            if ("restore".equals(task.get("kind")) && "整体备份".equals(task.get("scope"))
+                    && verifiedCompletion(task)) {
+                restored.add(key);
+            } else if ("failed".equals(task.get("state")) && !recoveredUpgrade(task)
+                    && !restored.contains(key) && text(task, "protectionReleasedAt").isBlank()) {
+                protectedTasks.add(text(task, "id"));
+            }
+        }
+        return protectedTasks;
+    }
+
+    private static String protectionPoint(Map<String,Object> task) {
+        for (String field : List.of("targetBackupId", "targetResourceBackupId", "backupId", "sourceBackupId")) {
+            String id = text(task, field);
+            if (id.isBlank()) id = text(map(task,"command"),field);
+            if (!id.isBlank()) return id;
+        }
+        return text(map(task, "backupSnapshot"), "id");
+    }
+
+    private boolean detachedProtection(Map<String, Object> task) {
+        String targetId = text(task, "targetId");
+        return !protectionPoint(task).isBlank() && !isLocked(targetId)
+                && store.find("instances", targetId).filter(i -> !vacant(i) && currentDeployment(i, task)).isEmpty()
+                && pendingProtection(newestTasks()).contains(text(task, "id"));
+    }
+
+    public synchronized void releaseProtection(String id, Map<String, Object> input) {
+        var task = store.get("tasks", id);
+        if (!bool(input, "abandonRecovery") || !required(input, "backupId").equals(protectionPoint(task))
+                || !detachedProtection(task)) throw conflict("回退保护状态已变化，请重新查看任务。");
+        task.put("protectionReleasedAt", now());
+        store.put("tasks", id, task);
+        platformLogs.publish(PlatformLogs.Level.INFO, "备份管理", "管理员已放弃原部署的回退保护 " + id, "");
+    }
+
     private Map<String,String> taskReferences(List<Map<String,Object>> tasks) {
+        var pending = pendingProtection(tasks);
         Map<String,String> refs = new HashMap<>();
         for (var task : tasks) {
             var command = map(task,"command");
@@ -4327,9 +4444,7 @@ public final class OperationsService {
                 markInputs(refs,task,reason);
                 String snapshotId = text(map(task,"packageSnapshot"),"id");
                 if (!snapshotId.isEmpty()) refs.putIfAbsent(snapshotId, reason);
-            } else if ("failed".equals(task.get("state")) && !text(command,"vendorRollbackPackageId").isBlank()
-                    && store.find("instances",text(task,"targetId")).filter(instance -> currentDeployment(instance, task)
-                        && currentRecoveryTask(instance,task,"")).isPresent()) {
+            } else if (pending.contains(text(task, "id")) && !text(command,"vendorRollbackPackageId").isBlank()) {
                 markInputs(refs,command,"升级失败，回退时需要");
             }
         }
@@ -4337,7 +4452,7 @@ public final class OperationsService {
     }
 
     private void assertPackageUnused(String id) {
-        if (taskReferences(store.list("tasks")).containsKey(id))
+        if (taskReferences(newestTasks()).containsKey(id))
             throw conflict("活动任务或待恢复的升级正在引用此介质，不能变更。");
     }
 
@@ -4350,7 +4465,7 @@ public final class OperationsService {
 
     /** Includes stopped deployments and rebuild points, not every past task or download receipt. */
     private Map<String,String> packageReferences(List<Map<String,Object>> library, List<Map<String,Object>> downloads) {
-        var tasks = store.list("tasks");
+        var tasks = newestTasks();
         var refs = taskReferences(tasks);
         mediaReaders.keySet().forEach(id -> refs.put(id,"正在读取软件包"));
         packageChecks.keySet().forEach(id -> refs.put(id,"正在校验"));
@@ -4422,16 +4537,17 @@ public final class OperationsService {
                 else packages += bytes;
             } catch (IOException | OperationsApiException failure) {
                 incomplete = true;
-                reason = "文件无法读取，请重新校验";
+                if (reason.isEmpty()) reason = "文件无法读取，请重新上传相同的软件包";
             }
             entries.add(obj("id",id,"kind",item.get("kind"),"fileName",text(item,"fileName"),
                     "revision",number(item,"revision"),"sha256",text(item,"sha256"),
                     "bytes",bytes,"reason",reason));
         }
-        long transfers;
-        try { transfers = media.transferBytes(downloads,published); }
-        catch (IOException failure) { transfers = -1; }
-        return obj("packages",packages,"plugins",plugins,"incomplete",incomplete,"downloads",transfers,
+        MediaService.TemporaryUsage usage;
+        try { usage = media.temporaryUsage(downloads, published); }
+        catch (IOException failure) { usage = new MediaService.TemporaryUsage(-1, -1); incomplete = true; }
+        return obj("packages",packages,"plugins",plugins,"incomplete",incomplete,
+                "downloads",usage.transfers(),"unclaimedBytes",usage.unclaimed(),
                 "items",entries,"disk",CenterStatus.disk(properties.dataDirectory()));
     }
 
@@ -4460,7 +4576,7 @@ public final class OperationsService {
                             || !Long.toString(number(item,"revision")).equals(text(input,"revision"))))
                         throw conflict("软件包已变化，请刷新后重新选择。");
                     if (refs.containsKey(id)) throw conflict(text(item,"fileName") + " 无法移除。" + refs.get(id) + "。");
-                    media.getPath(item);
+                    media.checkRemovalPath(item);
                 }
                 store.retireMedia(List.copyOf(ids));
             }
@@ -4491,15 +4607,15 @@ public final class OperationsService {
     // saving a protection copy and recording its ID on the producing task.
     private Map<String, String> backupReferences(List<Map<String, Object>> tasks) {
         Map<String, String> refs = new HashMap<>();
+        var pending = pendingProtection(tasks);
         for (var task : tasks) {
             String reason;
             if (ACTIVE.contains(text(task, "state"))) {
                 reason = "任务尚未结束，请先到任务中心查看进度。";
                 refs.put(text(task, "id"), reason);
-            } else if ("failed".equals(task.get("state")) && bool(task, "dataChanged")
-                    && store.find("instances", text(task, "targetId")).filter(i -> currentDeployment(i, task)
-                    && currentRecoveryTask(i, task, "")).isPresent()) {
-                reason = "实例尚未恢复，请保留回退所需的备份。";
+            } else if (pending.contains(text(task, "id"))) {
+                reason = "回退保护中，请查看失败任务 " + text(task, "id") + "。";
+                refs.put(text(task, "id"), reason);
             } else continue;
             for (String field : List.of("backupId", "sourceBackupId", "targetBackupId", "targetResourceBackupId")) {
                 refs.put(text(task, field), reason);
@@ -4658,7 +4774,14 @@ public final class OperationsService {
                         bool(values, "includeImages"),
                         "timezone",
                         PLAN_ZONE.toString());
-        for (String key : List.of("lastScheduledFor", "lastRunAt", "lastTaskId", "lastError"))
+        if (bool(plan, "enabled")) {
+            boolean unchanged = bool(previous, "enabled") && !text(previous, "nextRunAt").isBlank()
+                    && time.equals(previous.get("time")) && frequency.equals(previous.get("frequency"))
+                    && dayOfWeek == number(previous, "dayOfWeek");
+            plan.put("nextRunAt", unchanged ? previous.get("nextRunAt") :
+                    nextPlanRun(plan, LocalDateTime.now(PLAN_ZONE)).toString());
+        }
+        for (String key : List.of("lastScheduledFor", "lastRunAt", "lastTaskId", "lastError", "lastMissedFor", "submitting"))
             if (previous.containsKey(key)) plan.put(key, previous.get(key));
         return publicRecord(store.put(planCollection(plan), text(plan, "id"), plan));
     }
@@ -4680,31 +4803,99 @@ public final class OperationsService {
             throw conflict("计划在提交前已修改、暂停或删除，本次没有创建任务。");
     }
 
-    @Scheduled(fixedDelay = 30000, initialDelay = 30000)
+    // All plan timestamps use the same wall clock displayed in the UI (Asia/Shanghai).
+    private static LocalDateTime nextPlanRun(Map<String,Object> plan, LocalDateTime after) {
+        LocalDate date = after.toLocalDate();
+        boolean weekly = "weekly".equals(plan.get("frequency"));
+        if (weekly) date = date.with(java.time.temporal.TemporalAdjusters.nextOrSame(
+                DayOfWeek.of((int) number(plan, "dayOfWeek"))));
+        var candidate = date.atTime(LocalTime.parse(text(plan, "time")));
+        return candidate.isAfter(after) ? candidate : candidate.plusDays(weekly ? 7 : 1);
+    }
+
+    private List<Map<String,Object>> allPlans() {
+        var plans = new ArrayList<>(store.list("plans"));
+        plans.addAll(store.list("healthPlans"));
+        return plans;
+    }
+
+    private void recoverPlanSubmissions() {
+        var current = LocalDateTime.now(PLAN_ZONE).withSecond(0).withNano(0);
+        for (var plan : allPlans()) {
+            boolean changed = false;
+            if (bool(plan, "submitting")) {
+                var submitted = store.taskIndex().stream().filter(task -> {
+                    var command = map(task, "command");
+                    return plan.get("id").equals(command.get("planId"))
+                            && text(plan, "lastScheduledFor").equals(command.get("planScheduledFor"));
+                }).findFirst();
+                if (submitted.isPresent()) plan.put("lastTaskId", submitted.get().get("id"));
+                else plan.put("lastError", "运维中心重启，计划未提交。请核对后按需手动执行。");
+                plan.remove("submitting");
+                changed = true;
+            }
+            if (bool(plan, "enabled")) {
+                try {
+                    var next = nextPlanRun(plan, current.minusMinutes(1));
+                    if (text(plan, "nextRunAt").isBlank()) {
+                        if (next.toString().equals(plan.get("lastScheduledFor"))) next = nextPlanRun(plan, current);
+                        plan.put("nextRunAt", next.toString());
+                        changed = true;
+                    } else LocalDateTime.parse(text(plan, "nextRunAt"));
+                } catch (DateTimeException invalid) {
+                    // One unreadable legacy schedule must not block startup or the other plans.
+                    plan.put("enabled", false);
+                    plan.remove("nextRunAt");
+                    plan.put("lastError", "计划时间无效，已暂停。请修改执行时间后重新启用。");
+                    changed = true;
+                }
+            }
+            if (changed) store.put(planCollection(plan), text(plan, "id"), plan);
+        }
+    }
+
+    @Scheduled(fixedDelay = 30000, initialDelay = 1000)
     public void schedule() {
-        ZonedDateTime current = ZonedDateTime.now(PLAN_ZONE);
-        String minute =
-                current.toLocalDate() + "T" + current.toLocalTime().withSecond(0).withNano(0);
-        List<Map<String, Object>> allPlans = new ArrayList<>(store.list("plans"));
-        allPlans.addAll(store.list("healthPlans"));
-        for (Map<String, Object> plan : allPlans) {
-            if (!bool(plan, "enabled")
-                    || !text(plan, "time")
-                            .equals(current.toLocalTime().withSecond(0).withNano(0).toString()))
-                continue;
-            if ("weekly".equals(text(plan, "frequency"))
-                    && number(plan, "dayOfWeek") != current.getDayOfWeek().getValue()) continue;
+        scheduleAt(LocalDateTime.now(PLAN_ZONE).withSecond(0).withNano(0));
+        cleanupExpired();
+    }
+
+    private void scheduleAt(LocalDateTime minute) {
+        for (var plan : allPlans()) {
+            if (!bool(plan, "enabled") || text(plan, "nextRunAt").isBlank()) continue;
+            var due = LocalDateTime.parse(text(plan, "nextRunAt"));
+            if (due.isAfter(minute)) continue;
             if (HostCommands.REMOTE_ONLY && store.find("instances", text(plan, "instanceId"))
                     .map(instance -> "local".equals(instance.get("connection"))).orElse(false)) continue;
             synchronized (this) {
                 var latest = store.find(planCollection(plan), text(plan, "id")).orElse(null);
-                if (!plan.equals(latest) || minute.equals(text(latest, "lastScheduledFor"))) continue;
-                latest.put("lastScheduledFor", minute);
-                latest.put("lastRunAt", now());
+                if (!plan.equals(latest)) continue;
+                if (minute.toString().equals(latest.get("lastScheduledFor"))) {
+                    latest.put("nextRunAt", nextPlanRun(plan, minute).toString());
+                    store.put(planCollection(plan), text(plan, "id"), latest);
+                    continue;
+                }
+                boolean dueNow = nextPlanRun(plan, minute.minusMinutes(1)).equals(minute);
+                latest.put("nextRunAt", nextPlanRun(plan, minute).toString());
                 latest.remove("lastTaskId");
                 latest.remove("lastError");
+                if (due.isBefore(minute)) {
+                    latest.put("lastMissedFor", due.toString());
+                    String missed = "已错过 " + due.toString().replace('T',' ') + " 的计划，未补跑。请按需手动执行。";
+                    platformLogs.publish(PlatformLogs.Level.WARN, "定时计划", missed, text(plan, "id"));
+                    if (!dueNow) {
+                        latest.put("lastScheduledFor", due.toString());
+                        latest.put("lastError", missed);
+                        latest.remove("lastRunAt");
+                        latest.remove("submitting");
+                        store.put(planCollection(plan), text(plan, "id"), latest);
+                        continue;
+                    }
+                }
+                latest.put("lastScheduledFor", minute.toString());
+                latest.put("lastRunAt", now());
+                latest.put("submitting", true);
                 store.put(planCollection(plan), text(plan, "id"), latest);
-                // A slow remote precheck must not hold up the next scheduler tick.
                 try {
                     executor.execute(() -> runPlan(latest));
                 } catch (RejectedExecutionException busy) {
@@ -4712,13 +4903,14 @@ public final class OperationsService {
                 }
             }
         }
-        cleanupExpired();
     }
 
     private void runPlan(Map<String, Object> plan) {
         var command = obj("kind", text(plan, "kind"), "sourceId", plan.get("instanceId"),
                 "scope", plan.get("scope"), "consistent", plan.get("consistent"), "includeImages", plan.get("includeImages"));
         try {
+            if (!LocalDateTime.now(PLAN_ZONE).withSecond(0).withNano(0).toString().equals(plan.get("lastScheduledFor")))
+                throw conflict("排队期间已错过执行时间，未补跑。请按需手动执行。");
             var result = checkAndSubmit(command, event -> {}, plan);
             if (!bool(result, "passed")) throw conflict(firstBlocked(maps(result.get("checks"))));
             savePlanOutcome(plan, "lastTaskId", text(map(result, "task"), "id"));
@@ -4734,6 +4926,7 @@ public final class OperationsService {
         store.find(planCollection(plan), text(plan, "id"))
                 .filter(latest -> text(plan, "lastScheduledFor").equals(text(latest, "lastScheduledFor")))
                 .ifPresent(latest -> {
+                    latest.remove("submitting");
                     latest.put(field, value);
                     store.put(planCollection(plan), text(plan, "id"), latest);
                 });
@@ -5417,8 +5610,12 @@ public final class OperationsService {
             String modeFromIds = vacantTarget ? "vacant" : registered ? "managed" : "manual";
             if (!selectedMode.isBlank() && !selectedMode.equals(modeFromIds))
                 throw bad("恢复方式与所选目标不一致，请重新选择恢复目标。");
-            if (registered && vacant(store.get("instances", text(command, "targetId"))))
+            var destination = registered ? store.get("instances", text(command, "targetId")) : Map.<String,Object>of();
+            if (registered && vacant(destination))
                 throw conflict("所选实例已卸载。请选择整体备份，改用空服务器重建。");
+            String purpose = restorePurpose(command, destination);
+            command.put("restorePurpose", purpose);
+            command.put("purpose", purpose);
         }
         if (command.containsKey("installHostId")) {
             if (!kind.equals("install") || command.containsKey("vacantTargetId") || command.containsKey("sourceId")
@@ -5932,7 +6129,8 @@ public final class OperationsService {
     }
 
     // Also handle legacy tasks interrupted after the remote move but before the local commit.
-    private Map<String, Object> reconcileUninstall(Map<String, Object> task, Map<String, Object> target) throws Exception {
+    private Map<String, Object> reconcileUninstall(Map<String, Object> task, Map<String, Object> target,
+            boolean resumeArchive) throws Exception {
         var original = map(task, "targetInstanceSnapshot");
         String machine = text(map(task, "archiveBinding"), "machineIdentity");
         if (machine.isBlank()) machine = text(original, "machineIdentity");
@@ -5962,7 +6160,13 @@ public final class OperationsService {
         bound.put("machineIdentity", machine);
         var ssh = sshCredentials(secrets(target));
         verifyRegisteredHost(bound, ssh);
-        if (!execution.verifyUninstalled(bound, ssh)) return null;
+        var result = execution.verifyUninstalled(bound, ssh, text(map(task, "archiveBinding"), "directoryIdentity"),
+                resumeArchive, line -> appendLog(text(task, "id"), line));
+        if (!result.removed()) return null;
+        if (!result.receipt().isBlank()) {
+            String reference = vault.put(Map.of("receipt", result.receipt()));
+            updateTask(text(task, "id"), obj("archiveCredentialRef", reference, "archiveState", "retained"));
+        }
         var retained = vacantAfterUninstall(bound, ssh);
         synchronized (this) {
             var latest = store.get("tasks", text(task, "id"));
@@ -6230,7 +6434,7 @@ public final class OperationsService {
                                                 "releasemode", "releaseconfirmed", "isolationsupported",
                                                 "isolatewithoutports", "artifactpath",
                                                 "command",
-                                                "archivebinding",
+                                                "archivebinding", "mediarepairid",
                                                 "fingerprint",
                                                 "machineidentity",
                                                 "peerproject", "peerdirectory",

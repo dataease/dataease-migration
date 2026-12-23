@@ -99,7 +99,13 @@ case "$action" in
         rm -rf -- "$patch/mysql-upgraded" "$patch/mysql-next"
         ;;
     archive)
+        exec 9<"$root"
+        flock -n 9
         real_dir .ops-install-claim
+        while read -r _ _ _ _ mount _; do
+            printf -v mount '%b' "$mount"
+            [[ "$mount" != "$root/"* ]]
+        done < /proc/self/mountinfo
         archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
         mkdir -- "$archive/${root##*/}"
         shopt -s dotglob nullglob

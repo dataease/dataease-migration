@@ -47,7 +47,7 @@ public final class MediaService {
         try {
             return inspectStaged(record, MediaProgress.NONE);
         } catch (Exception failure) {
-            delete(record);
+            finishUpload(text(record.get("id")));
             throw failure;
         }
     }
@@ -61,8 +61,71 @@ public final class MediaService {
 
     @PostConstruct
     void resumeCleanup() {
+        // OperationsProperties holds the exclusive process lock. A registered file always wins
+        // over an upload receipt left between catalogue commit and acknowledgement.
+        for (var repair : store.list("mediaRepairs")) finishRepair(repair);
+        Set<String> reserved = new HashSet<>();
+        for (var task : store.list("downloads")) reserved.add(text(task.get("reservedMediaId")));
+        for (var receipt : store.list("stagedUploads")) {
+            String id = text(receipt.get("id"));
+            if (!reserved.contains(id)) finishUpload(id);
+        }
         for (var retired : store.list("retiredMedia")) finishCleanup(text(retired.get("id")));
         for (var retired : store.list("retiredBackups")) finishBackupCleanup(text(retired.get("id")));
+    }
+
+    // Resolve only swaps that we prepared. A directory name alone never authorizes deletion.
+    private void finishRepair(Map<String,Object> repair) {
+        String id = text(repair.get("id")), source = text(repair.get("sourceId"));
+        String collection = text(repair.get("collection"));
+        if (!id.matches(UUID_PATTERN) || !source.matches(UUID_PATTERN) || source.equals(id)
+                || !Set.of("backups","plugins","packages").contains(collection) || Files.isSymbolicLink(root)) return;
+        Path destination = root.resolve(id), incoming = root.resolve(source), previous = root.resolve(".replaced-" + id);
+        try {
+            var record = store.get(collection, id);
+            if (Files.isSymbolicLink(destination) || Files.isSymbolicLink(previous)
+                    || Files.isSymbolicLink(incoming) || registered(source)) throw new IOException();
+            if (source.equals(record.get("mediaRepairId"))) {
+                getPath(record);
+                ArchiveSupport.deleteTree(previous);
+            } else {
+                // Roll back an uncommitted swap before normal upload cleanup or download resume.
+                if (Files.notExists(incoming, LinkOption.NOFOLLOW_LINKS)
+                        && Files.isDirectory(destination, LinkOption.NOFOLLOW_LINKS)
+                        && (!Boolean.TRUE.equals(repair.get("hadOriginal"))
+                            || Files.isDirectory(previous, LinkOption.NOFOLLOW_LINKS)))
+                    Files.move(destination, incoming, StandardCopyOption.ATOMIC_MOVE);
+                if (Files.exists(previous, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!Files.notExists(destination, LinkOption.NOFOLLOW_LINKS)) throw new IOException();
+                    Files.move(previous, destination, StandardCopyOption.ATOMIC_MOVE);
+                }
+            }
+            store.remove("mediaRepairs", id);
+        } catch (IOException | RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("软件包修复 {} 未清理，请检查数据卷权限后重启。", id);
+        }
+    }
+
+    private boolean registered(String id) {
+        return store.find("packages", id).isPresent() || store.find("plugins", id).isPresent()
+                || store.find("backups", id).isPresent() || store.find("retiredMedia", id).isPresent()
+                || store.find("retiredBackups", id).isPresent();
+    }
+
+    public void finishUpload(String id) {
+        if (!id.matches(UUID_PATTERN) || Files.isSymbolicLink(root)) return;
+        try {
+            if (store.find("stagedUploads", id).isEmpty()) return;
+            if (!registered(id)) {
+                Path directory = root.resolve(id);
+                if (Files.isSymbolicLink(directory)) throw new IOException();
+                ArchiveSupport.deleteTree(directory);
+                if (!Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) throw new IOException();
+            }
+            store.remove("stagedUploads", id);
+        } catch (IOException | RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("上传临时文件 {} 未清理，重启后重试。", id);
+        }
     }
 
     // Missing files may be removed from the catalogue. Never accept an arbitrary path or symlink.
@@ -122,21 +185,124 @@ public final class MediaService {
         }
     }
 
-    // Report the original file, extracted contents and manifests. Never follow links,
-    // accept client paths, or count imported backups in the software library.
-    public long storageBytes(Map<String,Object> record) throws IOException {
-        return directoryBytes(getPath(record).getParent());
+    public void checkRemovalPath(Map<String,Object> record) throws IOException {
+        String id = text(record.get("id"));
+        if (!id.matches(UUID_PATTERN) || Files.isSymbolicLink(root) || store.find("backups", id).isPresent()
+                || store.find("retiredBackups", id).isPresent())
+            throw bad("软件包存放位置异常，无法安全移除。");
+        Path path = checkedPath(record, "软件包存放位置异常，无法安全移除。");
+        if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+            throw bad("软件包文件类型异常，无法安全移除。");
     }
 
-    public long transferBytes(List<Map<String,Object>> downloads, Set<String> published) throws IOException {
-        long size = directoryBytes(root.resolveSibling("downloads"));
-        for (var record : downloads) {
-            String id = text(record.get("reservedMediaId"));
-            if (id.matches(UUID_PATTERN) && !published.contains(id)
-                    && !Set.of("completed", "cancelled").contains(text(record.get("state"))))
-                size += directoryBytes(root.resolve(id));
+    // A cheap presence check for the catalogue. Full hashes are verified on admission and recheck.
+    public Map<String,Object> catalogueEntry(Map<String,Object> record) {
+        if ("已校验".equals(record.get("status"))) {
+            try {
+                Path file = getPath(record);
+                if (record.get("sizeBytes") instanceof Number n && Files.size(file) != n.longValue()
+                        || !Files.isDirectory(file.resolveSibling("content"), LinkOption.NOFOLLOW_LINKS)
+                        || !Files.isRegularFile(file.resolveSibling("extracted.sha256"), LinkOption.NOFOLLOW_LINKS))
+                    throw bad("软件包不完整。");
+            } catch (IOException | OperationsApiException failure) {
+                var missing = new LinkedHashMap<>(record);
+                missing.put("status", "待校验");
+                missing.put("validationMessage", "文件缺失或不完整，请重新上传相同的软件包。");
+                return missing;
+            }
         }
-        return size;
+        return packageDisplay(record);
+    }
+
+    public boolean reusable(Map<String,Object> record) throws Exception {
+        try {
+            if ("package".equals(record.get("kind"))) {
+                verifiedPackage(record);
+                return true;
+            }
+            if ("plugin".equals(record.get("kind"))) {
+                if (!"已校验".equals(catalogueEntry(record).get("status"))) return false;
+                var checked = verifyContents(record);
+                return "已校验".equals(checked.get("status"))
+                        && Objects.equals(checked.get("manifest"), record.get("manifest"))
+                        && Objects.equals(checked.get("installSupported"), record.get("installSupported"));
+            }
+            return "已校验".equals(record.get("status"))
+                    && ArchiveSupport.sha256(getPath(record)).equals(record.get("sha256"));
+        } catch (OperationsApiException | IOException invalid) {
+            return false;
+        }
+    }
+
+    // Both trees live on the same filesystem. Keep the original ID for task and deployment references.
+    public Map<String,Object> repair(String collection, Map<String,Object> old, Map<String,Object> staged)
+            throws Exception {
+        String id = text(old.get("id"));
+        boolean backup = "backups".equals(collection);
+        if (backup) {
+            if (!old.containsKey("importedAt") || !Objects.equals(old.get("importSha256"), staged.get("importSha256")))
+                throw bad("原备份无法读取，请核对备份库。");
+            backupForCleanup(old);
+        } else checkRemovalPath(old);
+        if (!"已校验".equals(staged.get("status")) && (backup
+                || !"待补充清单".equals(staged.get("status")) || !staged.get("status").equals(old.get("status"))))
+            throw bad("新文件未通过校验，未替换原记录。请核对介质和清单。");
+        Path incoming = getPath(staged).getParent(), destination = root.resolve(id);
+        Path previous = root.resolve(".replaced-" + id);
+        var result = new LinkedHashMap<>(staged);
+        result.put("id", id);
+        result.put("artifactPath", destination.resolve("artifact").toString());
+        if (old.containsKey("createdAt")) result.put("createdAt", old.get("createdAt"));
+        if (backup) {
+            result.put("verificationRevision", UUID.randomUUID().toString());
+            result.put("importedAt", old.get("importedAt"));
+        } else {
+            result.put("revision", old.get("revision") instanceof Number r ? r.longValue() + 1 : 1L);
+            if (staged.get("contentRoot") instanceof String content) {
+                Path path = Path.of(content).normalize();
+                if (!path.startsWith(incoming.resolve("content"))) throw bad("解包路径异常。");
+                result.put("contentRoot", destination.resolve(incoming.relativize(path)).toString());
+            }
+        }
+        if (!Files.notExists(previous, LinkOption.NOFOLLOW_LINKS) || store.find("mediaRepairs",id).isPresent())
+            throw bad("上次修复未清理完毕，请重启运维中心后重试。");
+        boolean saved = Files.exists(destination, LinkOption.NOFOLLOW_LINKS);
+        String source = text(staged.get("id"));
+        result.put("mediaRepairId",source);
+        var receipt = store.put("mediaRepairs", id, Map.of("sourceId",source,"collection",collection,"hadOriginal",saved));
+        try {
+            if (saved) Files.move(destination, previous, StandardCopyOption.ATOMIC_MOVE);
+            Files.move(incoming, destination, StandardCopyOption.ATOMIC_MOVE);
+            return store.put(collection, id, result);
+        } finally {
+            finishRepair(receipt);
+        }
+    }
+
+    public long storageBytes(Map<String,Object> record) throws IOException {
+        // Count leftover extracted files even when the archive itself has disappeared.
+        checkRemovalPath(record);
+        return directoryBytes(root.resolve(text(record.get("id"))));
+    }
+
+    public record TemporaryUsage(long transfers, long unclaimed) {}
+
+    public TemporaryUsage temporaryUsage(List<Map<String,Object>> downloads, Set<String> published) throws IOException {
+        long transfers = directoryBytes(root.resolveSibling("downloads")), unclaimed = 0;
+        Set<String> inProgress = new HashSet<>();
+        for (var record : downloads) inProgress.add(text(record.get("reservedMediaId")));
+        for (var record : store.list("stagedUploads")) inProgress.add(text(record.get("id")));
+        for (var backup : store.list("backups")) published.add(text(backup.get("id")));
+        // Older releases did not track unfinished uploads. Account for unknown data without deleting it.
+        try (var entries = Files.list(root)) {
+            for (Path entry : entries.toList()) {
+                String id = entry.getFileName().toString();
+                if (published.contains(id)) continue;
+                if (inProgress.contains(id)) transfers += directoryBytes(entry);
+                else unclaimed += directoryBytes(entry);
+            }
+        }
+        return new TemporaryUsage(transfers, unclaimed);
     }
 
     private static long directoryBytes(Path directory) throws IOException {
@@ -189,8 +355,10 @@ public final class MediaService {
             throw bad("不支持的介质类型");
         String id = UUID.randomUUID().toString();
         Path directory = root.resolve(id), file = directory.resolve("artifact");
-        OperationsFiles.createPrivateDirectory(directory);
+        if (!Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) throw bad("上传目录冲突，请重试。");
+        store.put("stagedUploads", id, Map.of("kind", kind));
         try {
+            OperationsFiles.createPrivateDirectory(directory);
             MessageDigest checksum = MessageDigest.getInstance("SHA-256");
             try (InputStream input = source;
                     OutputStream output =
@@ -209,7 +377,7 @@ public final class MediaService {
             }
             return staged(id,kind,filename,file,HexFormat.of().formatHex(checksum.digest()));
         } catch (Exception exception) {
-            ArchiveSupport.deleteTree(directory);
+            finishUpload(id);
             throw exception;
         }
     }
@@ -237,7 +405,7 @@ public final class MediaService {
         try {
             return verifyContents(record);
         } catch (Exception failure) {
-            store.invalidatePackage(record, "离线包校验未通过，请检查文件并重新校验。");
+            store.invalidatePackage(record, "软件包校验失败。请检查文件或重新上传相同的软件包。");
             throw failure;
         }
     }
@@ -252,7 +420,7 @@ public final class MediaService {
         if ("package".equals(record.get("kind")) && ("已校验".equals(record.get("status")) || before != null)
                 && record.get("files") instanceof Map<?, ?> files
                 && !files.isEmpty() && !files.equals(verified.get("files")))
-            throw bad("解包文件与原校验清单不一致，请移除后重新上传离线包。");
+            throw bad("解包文件与原校验清单不一致，请重新上传相同的离线包。");
         if (before != null) {
             if (!before.equals(verified.get(FILE_STATE)))
                 throw bad("介质在校验期间发生变化，请核对后重新校验。");
@@ -356,7 +524,7 @@ public final class MediaService {
                 for (Path path : paths.sorted().toList()) addFileState(state, directory, path, unix);
             }
         } catch (IOException | UncheckedIOException missing) {
-            throw bad("离线包或解包文件无法读取，请在软件包库移除后重新上传。");
+            throw bad("离线包或解包文件无法读取，请重新上传相同的离线包。");
         }
         return HexFormat.of().formatHex(state.digest());
     }
@@ -836,8 +1004,11 @@ public final class MediaService {
         String label = type + (version.matches("v?[23]\\.\\d+\\.\\d+") ? " " + version + " " : "");
         String action = backup ? "请在备份详情重新校验。" : "请在软件包管理中重新校验或上传。";
         Path expected = checkedPath(record, label + "的存放位置与登记不符。" + action);
-        if (Files.notExists(expected, LinkOption.NOFOLLOW_LINKS))
-            throw bad("运维中心找不到" + label.stripTrailing() + "。" + action);
+        if (Files.notExists(expected, LinkOption.NOFOLLOW_LINKS)) {
+            String recovery = backup ? "请检查数据卷挂载，恢复备份文件后再校验。"
+                    : "请检查数据卷挂载，文件丢失时重新上传相同的" + type + "。";
+            throw bad("运维中心找不到" + label.stripTrailing() + "。" + recovery);
+        }
         if (!Files.isRegularFile(expected, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(expected))
             throw bad(label + "无法读取。请检查运维中心数据卷的挂载和权限。");
         return expected;

@@ -271,7 +271,30 @@ func permitsFiles(dir, action string) bool {
 		return false
 	}
 	if action == "archive" {
-		return len(items) == 0
+		if len(items) != 0 {
+			return false
+		}
+		// Include stopped containers. Only the supervisor's own deployment bind is expected.
+		var containers []struct {
+			ID     string
+			Mounts []struct{ Source, Destination string }
+		}
+		if !inspect("containers/json?all=1", &containers) {
+			return false
+		}
+		self := setupContainer()
+		for _, c := range containers {
+			for _, mount := range c.Mounts {
+				if mount.Source == dir && mount.Destination == dir && strings.HasPrefix(c.ID, self) {
+					continue
+				}
+				if mount.Source == "/" || mount.Source == dir || strings.HasPrefix(mount.Source, dir+"/") ||
+					(mount.Source != "" && strings.HasPrefix(dir, mount.Source+"/")) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	role, source, dest := "etcd", "/data/etcd_data", "/bitnami/etcd"
 	if strings.HasPrefix(action, "mysql-") {

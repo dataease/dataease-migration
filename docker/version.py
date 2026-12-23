@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--sync", action="store_true", help="update references from pom.xml")
     parser.add_argument("--tag", help="check the requested Docker tag")
     parser.add_argument("--latest", action="store_true", help="require a stable release tag")
+    parser.add_argument("--platforms", help="comma-separated build platforms")
     args = parser.parse_args()
 
     # Direct child only. The parent and dependency versions are independent.
@@ -33,13 +34,18 @@ def main():
     if args.tag is not None:
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", args.tag):
             sys.exit("镜像标签无效")
-        release = re.match(r"^[vV]?([0-9]+(?:\.[0-9]+)+)(?:$|[-_])", args.tag)
-        if release and release[1] != version:
-            sys.exit(f"镜像标签 {args.tag} 与项目版本 {version} 不一致")
-        if args.tag == "latest":
-            sys.exit("请使用项目版本标签并勾选同步更新 latest")
-    if args.latest and args.tag not in (version, "v" + version):
-        sys.exit(f"仅正式版本 v{version} 可同时更新主版本和 latest")
+        tag = args.tag
+        if tag.lower() == "latest" or re.fullmatch(r"[vV]?[0-9]+", tag):
+            sys.exit("主版本和 latest 标签由正式版本自动生成，请勿直接指定")
+        if re.match(r"^[vV][0-9]|^[0-9]+[._-]", tag):
+            release = re.fullmatch(rf"[vV]?({NUMBER})(?:[-_][A-Za-z0-9][A-Za-z0-9_.-]*)?", tag)
+            if not release or release[1] != version:
+                sys.exit(f"镜像标签应与项目版本 {version} 一致，预发布版本请使用 v{version}-rc.1 格式")
+    if args.latest:
+        if args.tag not in (version, "v" + version):
+            sys.exit(f"仅正式版本 v{version} 可同时更新主版本和 latest")
+        if sorted((args.platforms or "").split(",")) != ["linux/amd64", "linux/arm64"]:
+            sys.exit("更新主版本和 latest 必须同时构建 linux/amd64 和 linux/arm64")
 
     changes = {}
     for name, patterns in REFERENCES.items():

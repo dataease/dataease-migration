@@ -115,16 +115,17 @@ public final class OperationsStore {
 
     // An execution may still hold a snapshot after another request reverified or removed the package.
     public synchronized void invalidatePackage(Map<String, Object> snapshot, String reason) {
-        if (!(snapshot.get("id") instanceof String id) || !"package".equals(snapshot.get("kind"))
-                || !"已校验".equals(snapshot.get("status"))) return;
-        var current = find("packages", id).orElse(null);
+        if (!(snapshot.get("id") instanceof String id) || !"已校验".equals(snapshot.get("status"))) return;
+        String collection = "plugin".equals(snapshot.get("kind")) ? "plugins" : "packages";
+        if (!"plugins".equals(collection) && !"package".equals(snapshot.get("kind"))) return;
+        var current = find(collection, id).orElse(null);
         if (current == null || !"已校验".equals(current.get("status"))) return;
         for (String field : List.of("sha256", "packageFileState", "revision"))
             if (!java.util.Objects.equals(current.get(field), snapshot.get(field))) return;
         current.put("status", "待校验");
         current.put("validationMessage", reason);
         current.put("revision", current.get("revision") instanceof Number value ? value.longValue() + 1 : 1L);
-        put("packages", id, current);
+        put(collection, id, current);
     }
 
     // Verification can outlive a retention run or a concurrent recheck. Never upsert a

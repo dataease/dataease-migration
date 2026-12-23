@@ -1405,7 +1405,8 @@ public class ExecutionService {
         }
     }
 
-    public void service(
+    /** True only if this start verified the scheduler guard in standby. */
+    public boolean service(
             Map<String, Object> i,
             Map<String, String> c,
             boolean start,
@@ -1414,11 +1415,11 @@ public class ExecutionService {
             throws Exception {
         if (!start) {
             compose.stop(i, c, log);
-            return;
+            return false;
         }
         var observed = Boolean.TRUE.equals(i.get("migrationDatabaseStopped"))
                 ? verifyStoppedMigrationSource(i, c) : null;
-        startServices(i, c, applyGuard, log, observed);
+        return startServices(i, c, applyGuard, log, observed);
     }
 
     /** A manual start observes the deployment once under the task lock. */
@@ -1432,7 +1433,7 @@ public class ExecutionService {
         return true;
     }
 
-    private void startServices(Map<String, Object> i, Map<String, String> c, boolean applyGuard,
+    private boolean startServices(Map<String, Object> i, Map<String, String> c, boolean applyGuard,
             Consumer<String> log, Inspection observed) throws Exception {
         boolean databaseStarted = false;
         try {
@@ -1447,7 +1448,9 @@ public class ExecutionService {
             if (applyGuard) {
                 validateDatabaseAutomation(i, c);
                 compose.startGuarded(i, c, log);
-            } else compose.startExisting(i, c, log);
+                return true;
+            }
+            return compose.startExisting(i, c, log);
         } catch (Exception failure) {
             if (databaseStarted && !uncertainCompletion(failure)) {
                 try {
@@ -1498,11 +1501,11 @@ public class ExecutionService {
         });
     }
 
-    public void resumeBackupServices(Map<String, Object> instance, Map<String, String> credentials,
+    public boolean resumeBackupServices(Map<String, Object> instance, Map<String, String> credentials,
             List<String> running, Consumer<String> log) throws Exception {
         var observed = inspectBackupSource(instance, credentials, "资源备份");
         validateBackupIdentity(instance, observed, "资源备份");
-        compose.restoreMigrationServices(instance, credentials, running, log);
+        return compose.restoreMigrationServices(instance, credentials, running, log);
     }
 
     public Inspection inspectBackupSource(Map<String, Object> i, Map<String, String> c, String scope) throws Exception {
@@ -2298,6 +2301,13 @@ public class ExecutionService {
         }
     }
 
+    public String uninstallIdentity(Map<String,Object> i, Map<String,String> c) throws Exception {
+        String proof = host.capture(i, c, archiveCommand("identify", path(text(i, "path", "")),
+                text(i, "composeProject", ""))).strip();
+        if (!proof.matches("[0-9a-f]{64}")) throw new IllegalStateException("无法记录卸载目录身份。");
+        return proof;
+    }
+
     // Only the task can supply the receipt and original root. Recheck the live engine
     // even if this server has since been reused for another DataEase installation.
     public String purgeArchive(Map<String, Object> original, Map<String, Object> server,
@@ -2326,7 +2336,10 @@ public class ExecutionService {
 
     // Reconciliation must never run Compose from an archived installation or infer removal
     // from a missing folder alone. The caller has already revalidated the original machine.
-    public boolean verifyUninstalled(Map<String, Object> i, Map<String, String> c) throws Exception {
+    public record UninstallCheck(boolean removed, String receipt) {}
+
+    public UninstallCheck verifyUninstalled(Map<String, Object> i, Map<String, String> c, String identity,
+            boolean resume, Consumer<String> log) throws Exception {
         String project = text(i, "composeProject", "");
         if (!project.matches("[a-z0-9][a-z0-9_-]*") || !hostIdentity(i, c).equals(i.get("hostIdentity")))
             throw OperationDiagnostic.failure("核对卸载目标", "Docker 主机和 Compose 项目",
@@ -2339,11 +2352,37 @@ public class ExecutionService {
                 + "remaining=$(docker ps -aq --filter " + quote("label=com.docker.compose.project=" + project)
                 + ") || exit 1; if test -n \"$remaining\"; then printf present; "
                 + "elif " + removed + "; then printf removed; else printf incomplete; fi");
-        if ("present".equals(result)) return false;
-        if (!"removed".equals(result)) throw OperationDiagnostic.failure("核对卸载结果", "核对项目容器和安装目录",
-                "项目容器已移除，安装目录仍有内容或无法读取。", "请核对原服务器上的卸载进程和归档状态。");
+        if ("present".equals(result)) return new UninstallCheck(false, "");
         host.run(i, c, COMPOSE + " version --short", line -> {});
-        return true;
+        if ("removed".equals(result)) return new UninstallCheck(true, "");
+        if (!"incomplete".equals(result) || !identity.matches("[0-9a-f]{64}"))
+            throw OperationDiagnostic.failure("核对卸载结果", "原目录归属",
+                    "容器已移除，缺少原目录的归属凭据。", "请在原服务器人工核对并归档旧目录，再核查执行状态。");
+        if (!resume) throw OperationDiagnostic.failure("核对卸载结果", "继续归档",
+                "容器已移除，原目录还未归档。", "请确认残留进程已结束，再选择继续归档。");
+        requireSeparateDockerPaths(i, c, true);
+        log.accept("项目容器已移除，正在核对原安装目录和挂载占用。");
+        boolean local = managedLocal(i);
+        String value = host.capture(i, c, archiveCommand(local ? "check-mounted" : "resume",
+                path(text(i, "path", "")), project) + " " + quote(identity)).strip();
+        if (local && value.equals("ready")) {
+            value = host.capture(i, c, localFiles(i, "archive")).strip();
+            host.run(i, c, HostCommands.localDectl(path(text(i, "path", "")), "unlink"), line -> {});
+        }
+        if (!value.matches(ARCHIVE_RECEIPT) && !(local && value.equals("untracked"))) {
+            String reason = switch (value) {
+                case "changed" -> "安装目录、部署标识或 Compose 文件已变化。";
+                case "busy" -> "原卸载进程未结束或项目容器仍存在。";
+                case "mounted" -> "安装目录仍被挂载。";
+                default -> "未确认原目录已归档。";
+            };
+            throw OperationDiagnostic.failure("继续卸载归档", "核对目录归属与占用", reason,
+                    "请检查原服务器的卸载进程、目录及容器挂载，排除占用后重新核查。");
+        }
+        log.accept("已继续归档原目录，未重复移除容器或清理镜像。");
+        var resultAfterMove = verifyUninstalled(i, c, identity, false, log);
+        if (!resultAfterMove.removed()) throw new IllegalStateException("归档后检测到同名项目容器，请重新核查。");
+        return new UninstallCheck(true, value.matches(ARCHIVE_RECEIPT) ? value : "");
     }
 
     public String uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
@@ -2363,8 +2402,9 @@ public class ExecutionService {
             host.upload(i, c, local, staged);
             host.run(i, c, "test \"$(sha256sum " + quote(staged) + " | cut -d' ' -f1)\" = " + quote(expected)
                     + " && chmod 700 " + quote(staged) + (community ? "" : " && mv -fT -- " + quote(staged) + " " + quote(script))
-                    + " && printf '%s\\n' " + quote(project) + " | " + quote(community ? staged : script) + " uninstall"
-                    + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : ""),
+                    + " && (exec 9<" + quote(root) + "; if command -v flock >/dev/null; then flock -n 9 || exit 1; fi; "
+                    + "printf '%s\\n' " + quote(project) + " | " + quote(community ? staged : script) + " uninstall"
+                    + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : "") + ")",
                     line -> {
                         if (line.startsWith("已清理 ")) log.accept(line);
                         if (line.startsWith(prefix)) suffixes.add(line.substring(prefix.length()));

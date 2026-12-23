@@ -253,7 +253,10 @@ export default function Workflow({
     : kind === "upgrade" || kind === "plugin" ? source
     : kind === "restore" && targetMode === "manual" ? config : target;
   const environment = instanceEnvironment(operationTarget);
-  const rehearsal = purpose === "rehearsal" || operationTarget?.environmentPurpose === "rehearsal" || operationTarget?.tag === "演练";
+  const drillTarget = (item) => item?.environmentPurpose === "rehearsal" || item?.tag === "演练";
+  const lockedDrill = kind === "restore" && targetMode === "managed" && drillTarget(target);
+  const restorePurpose = lockedDrill ? "rehearsal" : purpose;
+  const rehearsal = restorePurpose === "rehearsal" || drillTarget(operationTarget);
   const vacantIntent = kind === "install" || kind === "restore" && targetMode === "vacant";
   const reuseHost = vacantIntent && (additionalInstall ? target?.canInstallAlongside && !target.archivedByMigrationTo : emptyHost(target));
   const freshRestore = kind === "restore" && targetMode !== "managed";
@@ -261,8 +264,8 @@ export default function Workflow({
     && (Boolean(flow.protectionTaskId) || (originalEnterprise && !allowsEmptyRestore));
   const managedRestoreMismatch = (item) =>
     (!flow.protectionTaskId && restoreMismatch(item)) ||
-    (purpose === "rehearsal" && item.id === backupInstanceId(backup) &&
-      (item.environmentPurpose !== "rehearsal" || backup?.instanceSnapshot?.environmentPurpose !== "rehearsal") ?
+    ((purpose === "rehearsal" || drillTarget(item)) && item.id === backupInstanceId(backup) &&
+      (!drillTarget(item) || backup?.instanceSnapshot?.environmentPurpose !== "rehearsal") ?
         "演练不能覆盖备份来源实例" : "");
   const protectionBusy = flow.protectionTaskId && !busy && taskByInstance.get(targetId);
   let targetError = "";
@@ -419,8 +422,8 @@ export default function Workflow({
     takeOverPort: sameHostMigration && takeOverPort,
     restoreToExisting: kind === "restore" && originalEnterprise && !freshRestore
       && !flow.protectionTaskId && Boolean(target && target.id !== backupInstanceId(backup)),
-    restorePurpose: purpose,
-    purpose,
+    restorePurpose,
+    purpose: restorePurpose,
     consistent: metadataOnly ? "online" : consistent,
     targetMode,
     targetInstanceId: targetId,
@@ -559,7 +562,7 @@ export default function Workflow({
     setBusy(true);
     try {
       if (scheduled && ["backup", "check"].includes(kind)) {
-        await post("/plans", {
+        const savedPlan = await post("/plans", {
           ...command(),
           instanceId: sourceId,
           frequency: "daily",
@@ -569,7 +572,8 @@ export default function Workflow({
         });
         onComplete(
           null,
-          `计划已保存，将于每天 ${time}（北京时间）执行，本次不会立即运行。`,
+          savedPlan?.nextRunAt ? `计划已保存，下次执行时间为 ${savedPlan.nextRunAt.replace("T", " ")}（北京时间）。`
+            : "计划已保存。",
         );
         return;
       }
@@ -602,9 +606,10 @@ export default function Workflow({
         {items.map((item) => {
           const task = !scheduled && taskByInstance.get(item.id);
           const reason = task ? `${task.status} · 请先处理当前任务` : unavailable(item);
+          const drillOnly = kind === "restore" && targetMode === "managed" && drillTarget(item);
           return (
             <option key={item.id} value={item.id} disabled={!!reason}>
-              {[item.name, item.connection === "local" ? "本机管理" : item.host, item.version, item.dbType].filter(Boolean).join(" · ")} ·{" "}
+              {[item.name, drillOnly && "仅限恢复演练", item.connection === "local" ? "本机管理" : item.host, item.version, item.dbType].filter(Boolean).join(" · ")} ·{" "}
               {item.status}
               {reason ? ` · ${reason}` : ""}
             </option>
@@ -1152,11 +1157,13 @@ export default function Workflow({
                     ["副本位置", backupLocation(backup || {})],
                   ]}
                 />
+                {lockedDrill && <Notice>当前目标仅用于恢复演练。故障恢复请另选业务实例或空服务器。</Notice>}
                 {!fixedRestore && (!originalEnterprise || allowsEmptyRestore) && (
                   <Field label="恢复用途">
                     <Select
                       aria-label="恢复用途"
-                      value={purpose}
+                      value={restorePurpose}
+                      disabled={lockedDrill}
                       onChange={(event) => {
                         change(setPurpose, event.target.value);
                         if (event.target.value === "rehearsal" && !flow.targetId && targetMode === "managed") {
@@ -1250,7 +1257,7 @@ export default function Workflow({
                 </Field>
                 <Notice tone={consistent === "pause" ? "blue" : "amber"}>
                   {consistent === "pause"
-                    ? `备份前暂停运行中的 ${applicationServices(source)}，结束后恢复原状态。数据库不停止。`
+                    ? `备份前暂停运行中的 ${applicationServices(source)}，结束后恢复原有服务，数据库不停止。${source?.canManageAutomation ? "应用重启后自动任务暂停，需重新授权。" : ""}`
                     : vendorWholeBackup(source, scope)
                       ? "不改变应用状态。归档不含网关状态，不能用于整体还原。"
                       : scope === "整体备份"
@@ -1369,7 +1376,8 @@ export default function Workflow({
                         : "覆盖目标数据库、资源与部署配置。"}
                   {!originalEnterprise && backup?.scope !== "整体备份" &&
                     "此备份不能重建完整环境，须选择已有兼容实例。"}
-                {rehearsal && "演练前请在网络侧限制访问，自动任务保持暂停。"}
+                {lockedDrill ? "当前目标仅用于恢复演练，自动任务保持暂停。故障恢复请更换目标。"
+                  : rehearsal && "演练前请在网络侧限制访问，自动任务保持暂停。"}
                 </Notice>
               </>
             )}
@@ -1393,6 +1401,7 @@ export default function Workflow({
                   targetName,
                 ],
                 ["目标服务器", targetServer?.connection === "local" ? "运维中心所在服务器" : targetServer?.host],
+                ...(kind === "restore" ? [["恢复用途", rehearsal ? "恢复演练" : "故障恢复"]] : []),
                 ...(sameHostMigration ? [["V3 安装目录", installationPath]] : []),
                 ...(kind === "migrate" ? [["V3 环境", sameHostMigration && takeOverPort ? `${environment} · 临时端口 ${config.port} → 业务端口 ${source?.port}` : migrationTarget?.port
                   ? `${environment} · 业务端口 ${migrationTarget.port}` : `${environment} · 业务端口由目标配置识别`]] : []),
@@ -1443,7 +1452,7 @@ export default function Workflow({
                 </div>
               </div>
             )}
-            {additionalInstall && <Notice>只新增部署，保留原实例。现有全局 dectl 不会切换。</Notice>}
+            {additionalInstall && <Notice>若服务器已有全局 dectl，请从它管理的实例发起同机另装。新实例使用自身安装目录下的 bin/dectl。</Notice>}
             {kind === "install" && !additionalInstall && media?.adapter === builtinAdapter && (
               <Notice>使用原厂安装脚本。已有的 Docker 和 Compose 会直接复用，缺少时从离线包安装。首次启动前会暂停自动任务。</Notice>
             )}

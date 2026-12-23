@@ -106,7 +106,10 @@ public final class PackageDownloadService {
                     resumed.put(savedUrl(record), id);
                     continue;
                 }
-                if ("pausing".equals(state) || "cancelling".equals(state)) {
+                if ("verifying".equals(state) && !str(record,"mediaId").isBlank()) {
+                    // The admission receipt was committed before cleanup. Never download it again.
+                    completeImport(new Transfer(id), record);
+                } else if ("pausing".equals(state) || "cancelling".equals(state)) {
                     Transfer stopped = new Transfer(id);
                     stopped.stop.set("pausing".equals(state) ? "pause" : "cancel");
                     finishStopped(stopped);
@@ -255,7 +258,8 @@ public final class PackageDownloadService {
     }
     public synchronized void remove(String id) throws Exception {
         var r=store.get("downloads",id);
-        if (live.containsKey(id) || ACTIVE.contains(str(r,"state"))) throw conflict("请先取消下载，等待执行结束后再移除记录");
+        if (STOPPABLE.contains(str(r,"state"))) throw conflict("请先取消下载，再移除记录。");
+        if (live.containsKey(id) || ACTIVE.contains(str(r,"state"))) throw conflict("任务正在收尾，请稍后再移除记录。");
         discardReservation(r); ArchiveSupport.deleteTree(directory(id)); vault.delete(str(r,"credentialRef")); store.remove("downloads",id);
     }
     // This is a soft retention target. Never evict a resumable job or its published media.
@@ -365,7 +369,7 @@ public final class PackageDownloadService {
                 var fields=new LinkedHashMap<String,Object>(Map.of("state","failed","status","失败","error",message,
                         "receivedBytes",actualReceived(t),"speedBytesPerSecond",0,"restartRequired",failure instanceof Failure own && own.restart));
                 if (verify && t.started != 0) fields.put("verificationElapsedMs", (System.nanoTime()-t.started)/1_000_000L);
-                change(id,fields);
+                finish(t,fields);
             }
         } finally {
             t.requests.forEach(HttpGet::cancel);
@@ -377,7 +381,11 @@ public final class PackageDownloadService {
         var selection = str(r,"marketAppId").isBlank() && str(r,"marketVersion").isBlank() ? null
                 : new PluginMarketplace.Selection(str(r,"marketAppId"), str(r,"sourceLabel"), str(r,"marketVersion"));
         String sha=str(r,"verifiedSha256");
-        var published=store.find("plugin".equals(kind)?"plugins":"packages",reserved);
+        String collection="plugin".equals(kind)?"plugins":"packages";
+        var published=store.find(collection,reserved);
+        // A repaired file was moved under the original catalogue ID before the receipt was written.
+        if (published.isEmpty() && !sha.isBlank() && t.positions==null)
+            published=store.list(collection).stream().filter(item -> reserved.equals(item.get("mediaRepairId"))).findFirst();
         if (published.isEmpty()) {
             if (t.positions==null) load(t,r,true);
             sha=verifyRanges(t, number(r,"totalBytes"));
@@ -391,20 +399,37 @@ public final class PackageDownloadService {
         t.report("核对已有软件包",0,0,"");
         Map<String,Object> imported;
         try {
-            imported=operations.addDownloadedPackage(kind,str(r,"fileName"),reserved,sha,selection,t::report);
+            String admittedId=published.map(item -> str(item,"id")).orElse(reserved);
+            imported=operations.addDownloadedPackage(kind,str(r,"fileName"),admittedId,sha,selection,t::report);
         } catch (OperationsApiException failure) {
             throw new Failure(failure.getMessage(),selection!=null);
         }
         boolean reused=!reserved.equals(imported.get("id"));
-        change(t.id,Map.ofEntries(Map.entry("state","completed"),Map.entry("status","已入库"),Map.entry("sha256",sha),
+        // Persist the receipt while still verifying. A reused package may no longer have
+        // a staging file after cleanup, so recovery must not depend on that file.
+        change(t.id,Map.ofEntries(Map.entry("verificationStage","清理临时文件"),Map.entry("sha256",sha),
                 Map.entry("mediaId",imported.get("id")),Map.entry("mediaStatus",imported.get("status")),
                 Map.entry("mediaName",Objects.toString(imported.get("name"),str(imported,"fileName"))),Map.entry("endedAt",now()),
                 Map.entry("verificationElapsedMs",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-t.started)),
                 Map.entry("reused",reused),Map.entry("error","")));
+        completeImport(t,store.get("downloads",t.id));
+    }
+    private void completeImport(Transfer t, Map<String,Object> record) {
+        boolean pending=false;
         try {
-            if (reused) discardReservation(r);
+            if (Boolean.TRUE.equals(record.get("reused"))) discardReservation(record);
             ArchiveSupport.deleteTree(directory(t.id));
-        } catch (IOException cleanup) { change(t.id,Map.of("cleanupPending",true)); }
+        } catch (IOException cleanup) { pending=true; }
+        finish(t,Map.of("state","completed","status","已入库","cleanupPending",pending));
+    }
+
+    // Actions and removal use the same lock. Once a terminal state is visible,
+    // neither a stale progress update nor the old transfer can block the next action.
+    private synchronized void finish(Transfer t, Map<String,?> fields) {
+        synchronized(t) {
+            try { change(t.id,fields); }
+            finally { live.remove(t.id,t); }
+        }
     }
 
     // Each range was written at its final offset. Recheck the committed ranges and hash the
@@ -462,12 +487,12 @@ public final class PackageDownloadService {
             String cleanupError="";
             try { discardReservation(store.get("downloads",t.id)); clearParts(t.id); }
             catch(IOException cleanup) { cleanupError="下载已停止，临时文件未完全清理，可移除记录重试。"; }
-            change(t.id,Map.of("state","cancelled","status","已取消","receivedBytes",0L,"downloadComplete",false,"speedBytesPerSecond",0,"error",cleanupError));
+            finish(t,Map.of("state","cancelled","status","已取消","receivedBytes",0L,"downloadComplete",false,"speedBytesPerSecond",0,"error",cleanupError));
         } else if ("shutdown".equals(t.stop.get())) {
             boolean complete=Boolean.TRUE.equals(store.get("downloads",t.id).get("downloadComplete"));
             change(t.id,Map.of("state",complete ? "waiting_verification" : "queued",
                     "status",complete ? "等待校验" : "排队中","receivedBytes",actualReceived(t),"speedBytesPerSecond",0));
-        } else change(t.id,Map.of("state","paused","status","已暂停","receivedBytes",actualReceived(t),"speedBytesPerSecond",0));
+        } else finish(t,Map.of("state","paused","status","已暂停","receivedBytes",actualReceived(t),"speedBytesPerSecond",0));
     }
     private Metadata inspect(String url,String kind,String supplied,boolean hashBound,Transfer t) throws Exception {
         try (var response=http.open(url,"bytes=0-0",null,t.requests)) {
@@ -599,7 +624,7 @@ public final class PackageDownloadService {
     }
     private void updateProgress(Transfer t) {
         synchronized(t) {
-        if(t.positions==null || !store.find("downloads",t.id).map(r->Set.of("checking","downloading").contains(str(r,"state"))).orElse(false))return;
+        if(live.get(t.id)!=t || t.positions==null || !store.find("downloads",t.id).map(r->Set.of("checking","downloading").contains(str(r,"state"))).orElse(false))return;
         long now=System.nanoTime(),received=t.received(),elapsed=now-t.lastTime;
         long speed=elapsed>0?(long)((received-t.lastReceived)*1_000_000_000d/elapsed):0;
         t.lastTime=now;t.lastReceived=received;
