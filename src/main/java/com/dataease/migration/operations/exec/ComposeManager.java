@@ -941,13 +941,31 @@ public class ComposeManager {
                     throw new IllegalArgumentException("原厂内置 MySQL 网络名称与应用配置不一致。");
             }
         }
+        verifyNewProject(instance, credentials, project, networks);
+    }
+
+    void validateIndependentCommunity(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        var cfg = config(instance, credentials);
+        String project = text(cfg, "name", "");
+        if (!project.matches("deops-extra-[0-9a-f]{12}") || !project.equals(instance.get("composeProject"))
+                || !(cfg.get("services") instanceof Map<?, ?> services)
+                || !services.keySet().equals(Set.of("dataease", "mysql"))
+                || !(cfg.get("networks") instanceof Map<?, ?> networks) || networks.size() != 1
+                || !(networks.get("default") instanceof Map<?, ?> network)
+                || Boolean.TRUE.equals(network.get("external")) || !(project + "_default").equals(network.get("name")))
+            throw new IllegalArgumentException("同机另装的社区版项目、服务或独立网络与预检查不一致。");
+        verifyNewProject(instance, credentials, project, networks);
+    }
+
+    private void verifyNewProject(Map<String, Object> instance, Map<String, String> credentials,
+            String project, Map<?, ?> networks) throws Exception {
         if (!project.matches("[a-z0-9][a-z0-9_-]*"))
             throw new IllegalArgumentException("无法确认原厂 Compose 项目名称。");
         String active = host.capture(instance, credentials, "docker ps -a --filter "
                 + quote("label=com.docker.compose.project=" + project) + " --format '{{.ID}}'");
         if (!active.isBlank())
             throw new IllegalArgumentException("目标机已有同名 Compose 项目，请选择独立安装目录。");
-        if (VendorInstaller.ordinary(instance)
+        if (instance.containsKey("installClaim")
                 && networks.values().iterator().next() instanceof Map<?, ?> definition
                 && !Boolean.TRUE.equals(definition.get("external"))
                 && definition.get("name") instanceof String network && network.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]*")) {
@@ -955,9 +973,12 @@ public class ComposeManager {
             if (existing.lines().noneMatch(network::equals)) {
                 instance.put("installNetwork", network);
                 instance.put("installNewNetwork", true);
+            } else if (Boolean.TRUE.equals(instance.get("independentInstall"))) {
+                throw new IllegalArgumentException("同机另装的独立网络已被占用，请重新检查部署。");
             }
         }
         instance.put("composeProject", project);
+        if (instance.containsKey("installClaim")) instance.put("installProject", project);
     }
 
     // Older managed deployments may still have a second network attached to MySQL.
@@ -974,6 +995,16 @@ public class ComposeManager {
             if ("available".equals(status)) return false;
             if ("occupied".equals(status)) {
                 String peer = path(text(i, "peerDirectory", ""));
+                String project = text(i, "peerProject", "");
+                // A native install has a regular /usr/local/bin/dectl and may also
+                // have /usr/bin/dectl pointing to it. Inspect it without taking it over.
+                if (peer.matches(".+/dataease[23][.]0") && project.matches("[a-z0-9][a-z0-9_-]{0,62}")) {
+                    var original = new LinkedHashMap<>(i);
+                    original.put("path", peer);
+                    original.put("composeProject", project);
+                    String result = host.nativeLauncher(original, c, "check-native", "");
+                    if ("managed".equals(result) || result.matches("[a-f0-9]{64}")) return false;
+                }
                 if (HostCommands.managedLocal(i)) {
                     host.run(i, c, HostCommands.localDectl(peer, "verify-link"), line -> {});
                     return false;
@@ -1181,6 +1212,32 @@ public class ComposeManager {
         return applicationStates(i, c).containsValue(true);
     }
 
+    // Only persistent stops and cross-host migrations need a boot hold. A
+    // temporary backup stop must not change the host's startup configuration.
+    void managedBoot(Map<String, Object> i, Map<String, String> c, boolean hold, Consumer<String> log)
+            throws Exception {
+        if (managedLocal(i) || Boolean.TRUE.equals(i.get("nativeInstallation"))
+                || !(isVendorEnterprise(i) || managedCommunity(i))) return;
+        String project = text(i, "composeProject", "");
+        if (!project.matches("[a-z0-9][a-z0-9_-]*")) throw new IllegalArgumentException("无法核对实例的 Compose 项目。");
+        try (var script = ComposeManager.class.getResourceAsStream("/operations/managed-boot.sh")) {
+            if (script == null) throw new IllegalStateException("缺少实例开机启动管理程序。");
+            String command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
+                    + " managed-boot " + (hold ? "hold " : "resume ") + quote(path(text(i, "path", "")))
+                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram()));
+            String result = host.capture(i, c, command).strip();
+            String name = text(i, "name", "实例");
+            if (hold && "held".equals(result)) log.accept(name + " 已暂停开机自启，重启服务器后仍保持停服。");
+            else if (!hold && "restored".equals(result)) log.accept(name + " 已恢复停服前的开机启动设置。");
+            else if (hold && "unmanaged".equals(result)) log.accept(name + " 的开机启动由主机管理，请核对自启设置。");
+            else if (hold || !result.isEmpty()) throw new IllegalStateException("未确认实例的开机启动设置。");
+        } catch (CommandFailure failure) {
+            throw new OperationDiagnostic("核对开机启动", hold ? "未能暂停实例自启，服务器重启后应用可能重新启动。"
+                    : "未能恢复停服前的自启设置。", "请检查 dataease.service、dectl 归属及 Docker 重启策略。", "")
+                    .asFailure(failure);
+        }
+    }
+
     private void stopAfterFailedStart(Map<String, Object> i, Map<String, String> c, Consumer<String> log,
             Exception failure) {
         if (uncertainCompletion(failure)) return;
@@ -1264,6 +1321,7 @@ public class ComposeManager {
             if (previous.contains(app) && hasGuard(container(i, c, containerId(i, c, app))))
                 awaitGuard(i, c, log, fullEnterprise);
             if (fullEnterprise) awaitEnterprise(i, c, false, log);
+            if (previous.contains(app)) managedBoot(i, c, false, log);
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
             throw failure;
@@ -1348,6 +1406,7 @@ public class ComposeManager {
                 throw new IllegalStateException("应用未启动");
             if (hasGuard(current)) awaitGuard(i, c, log, enterprise);
             if (enterprise) awaitEnterprise(i, c, false, log);
+            managedBoot(i, c, false, log);
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
             throw failure;
@@ -1427,6 +1486,7 @@ public class ComposeManager {
                 host.run(i, c, "if grep -Fq '.ops-runtime/cli-open' " + quote(home + "/bin/dectl")
                         + "; then umask 077; touch -- " + quote(home + "/.ops-runtime/cli-open") + "; fi", line -> {});
             }
+            managedBoot(i, c, false, log);
             log.accept("已核对业务端口 " + text(i, "port", "") + "，自动任务保持暂停。");
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
@@ -1635,7 +1695,8 @@ public class ComposeManager {
             throw new IllegalStateException("找不到 etcd 或截图服务容器，无法检查网关连接。");
         // Bitnami starts a temporary server that can pass both health checks before
         // being shut down. Wait until its entrypoint has exec'd the final etcd.
-        boolean bitnami = text(container(i, c, etcd), "Path", "").startsWith("/opt/bitnami/");
+        var etcdContainer = container(i, c, etcd);
+        boolean bitnami = text(etcdContainer, "Path", "").startsWith("/opt/bitnami/");
         String probe = "docker exec " + quote(api)
                 + " curl -sS --max-time 4 -o /dev/null -w '%{http_code}' http://apisix-etcd:2379/version";
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
@@ -1643,7 +1704,14 @@ public class ComposeManager {
             if ((!bitnami || "etcd".equals(probeService(i, c, "docker exec " + quote(etcd) + " cat /proc/1/comm")))
                     && "200".equals(probeService(i, c, probe)) && etcdReady(i, c, etcd)) {
                 log.accept("etcd 已就绪，启动 APISIX 网关。");
-                host.run(i, c, start + "apisix", line -> {});
+                var ids = serviceContainerIds(i, c, List.of("apisix"));
+                if (!ids.isEmpty() && needsGatewayRecreation(i, ids.get(0), container(i, c, ids.get(0)), etcdContainer)) {
+                    log.accept("APISIX 容器已丢失网络连接，按原 Compose 配置重建网关。");
+                    String up = start.endsWith(" start ") ? command(i) + " up -d --pull never --no-deps " : start;
+                    host.run(i, c, up + "--force-recreate apisix", line -> {});
+                } else {
+                    host.run(i, c, start + "apisix", line -> {});
+                }
                 awaitEnterprise(i, c, true, log);
                 return;
             }
@@ -1651,6 +1719,36 @@ public class ComposeManager {
         }
         throw new OperationDiagnostic("启动 APISIX 网关", "etcd 在 60 秒内未就绪，网关未启动。",
                 "请检查 etcd 日志和容器到 apisix-etcd:2379 的连接。", "").readinessFailure();
+    }
+
+    // A failed published-port bind can strip the Docker endpoint. Compose start/up
+    // then reuses the disconnected container and APISIX cannot resolve apisix-etcd.
+    private static boolean disconnectedGateway(Map<String, Object> gateway) {
+        return gateway.get("NetworkSettings") instanceof Map<?, ?> settings
+                && settings.get("Networks") instanceof Map<?, ?> networks && networks.isEmpty()
+                && gateway.get("HostConfig") instanceof Map<?, ?> hostConfig
+                && hostConfig.get("NetworkMode") instanceof String network && !network.isBlank()
+                && !Set.of("none", "bridge", "host", "default").contains(network);
+    }
+
+    static boolean needsGatewayRecreation(Map<String, Object> instance, String id,
+            Map<String, Object> gateway, Map<String, Object> etcd) {
+        if (!disconnectedGateway(gateway)) return false;
+        if (!id.equals(gateway.get("Id")) || !Boolean.FALSE.equals(mapState(gateway).get("Running"))
+                || !(gateway.get("Config") instanceof Map<?, ?> config)
+                || !(config.get("Labels") instanceof Map<?, ?> labels)
+                || !Objects.equals(instance.get("composeProject"), labels.get("com.docker.compose.project"))
+                || !Objects.equals(instance.get("path"), labels.get("com.docker.compose.project.working_dir"))
+                || !"apisix".equals(labels.get("com.docker.compose.service"))
+                || !(gateway.get("Mounts") instanceof List<?> mounts)
+                || mounts.stream().anyMatch(m -> !(m instanceof Map<?, ?> mount) || !"bind".equals(mount.get("Type")))
+                || !(etcd.get("NetworkSettings") instanceof Map<?, ?> settings)
+                || !(settings.get("Networks") instanceof Map<?, ?> networks)
+                || !networks.containsKey(((Map<?, ?>) gateway.get("HostConfig")).get("NetworkMode"))) {
+            throw new OperationDiagnostic("启动 APISIX 网关", "网关已脱离容器网络，无法安全重建。",
+                    "请检查网关容器归属、挂载和 etcd 所在的 Compose 网络。", "").readinessFailure();
+        }
+        return true;
     }
 
     private boolean etcdReady(Map<String, Object> i, Map<String, String> c, String id) throws Exception {
@@ -1702,8 +1800,14 @@ public class ComposeManager {
         Map<String, String> ids = new LinkedHashMap<>();
         for (String service : ENTERPRISE_SUPPORT) {
             String id = containerId(i, c, service);
-            var state = id.isBlank() ? Map.of() : mapState(container(i, c, id));
-            if ("apisix".equals(service)) checkGatewayExit(state);
+            Map<String, Object> actual = id.isBlank() ? Map.of() : container(i, c, id);
+            var state = mapState(actual);
+            if ("apisix".equals(service)) {
+                if (disconnectedGateway(actual))
+                    throw new OperationDiagnostic("核对 APISIX 网关", "网关未连接容器网络，无法访问 etcd。",
+                            "请确认网关端口未被占用，再重新启动实例。", "").readinessFailure();
+                checkGatewayExit(state);
+            }
             if (!Boolean.TRUE.equals(state.get("Running")) || Boolean.TRUE.equals(state.get("Restarting")))
                 throw new IllegalStateException(enterpriseLabel(service) + "未运行，请查看容器启动日志。");
             ids.put(service, id);

@@ -9,6 +9,7 @@ import com.dataease.migration.service.SshCommandExecutor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -142,6 +143,33 @@ public class HostCommands {
         throw OperationDiagnostic.failure("连接本机执行组件", "运维中心本机管理",
                 "本机执行组件未就绪，无法访问宿主机 Docker。",
                 logs + "，检查 Docker 服务和本机挂载。");
+    }
+
+    String nativeLauncher(Map<String, Object> instance, Map<String, String> credentials, String action, String original) throws Exception {
+        String root = path(text(instance, "path", "")), project = text(instance, "composeProject", "");
+        if (!project.matches("[a-z0-9][a-z0-9_-]{0,62}") || !root.matches(".+/dataease[23][.]0"))
+            throw new IllegalArgumentException("无法核对 dectl 对应的项目名和原厂安装目录。");
+        String command;
+        if (HostCommands.managedLocal(instance))
+            command = HostCommands.localDectl(root, action + "?project=" + project + "&original=" + original);
+        else try (var script = HostCommands.class.getResourceAsStream("/operations/migration-dectl.sh")) {
+            if (script == null) throw new IllegalStateException("缺少 dectl 接管程序。");
+            command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
+                    + " dectl " + quote(action) + " " + quote(root) + " " + quote(root)
+                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram())) + " /usr/local/bin /usr/bin " + quote(original);
+        }
+        return capture(instance, credentials, command).strip();
+    }
+
+    static byte[] vendorDectlProgram() throws java.io.IOException {
+        try (var resource = HostCommands.class.getResourceAsStream("/operations/vendor-dectl.sh")) {
+            if (resource == null) throw new IllegalStateException("缺少受管 dectl 程序。");
+            return resource.readAllBytes();
+        }
+    }
+
+    static String sha256(byte[] content) throws java.security.NoSuchAlgorithmException {
+        return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(content));
     }
 
     static String localDectl(String root, String action) {

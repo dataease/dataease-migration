@@ -2,6 +2,7 @@ package com.dataease.migration.operations.exec;
 
 import static com.dataease.migration.operations.exec.HostCommands.*;
 
+import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.media.DataEaseOfflinePackage;
 import com.dataease.migration.operations.media.MediaService;
 
@@ -137,6 +138,26 @@ final class OfflineDockerRuntime {
         this.host = host;
     }
 
+    // Only diagnose the system service for its own socket. A rootless or custom
+    // endpoint can be unavailable independently of the system daemon.
+    OperationDiagnostic serviceFailure(Map<String, Object> i, Map<String, String> c) throws Exception {
+        if (managedLocal(i)) return null;
+        String state = host.capture(i, c, """
+                systemctl show docker.service -p LoadState -p ActiveState -p ConditionResult 2>/dev/null || :
+                """);
+        var fields = state.lines().toList();
+        if (!fields.contains("LoadState=loaded")) return null;
+        if (fields.contains("ActiveState=failed"))
+            return new OperationDiagnostic("Docker 服务启动", "docker.service 启动报错。",
+                    "在目标机执行 journalctl -u docker -n 50 --no-pager 查看原因，修复后启动 Docker 再试。", "");
+        if (!fields.contains("ActiveState=inactive")) return null;
+        if (fields.contains("ConditionResult=no"))
+            return new OperationDiagnostic("Docker 服务启动", "未满足 systemd 启动条件，Docker 未运行。",
+                    "在目标机执行 systemctl status docker --no-pager 查看未满足的条件，处理后启动 Docker 再试。", "");
+        return new OperationDiagnostic("Docker 服务连接", "目标机的 Docker 服务未启动。",
+                "请在目标机执行 systemctl start docker，确认 docker info 正常后重试。", "");
+    }
+
     Plan probe(Map<String, Object> i, Map<String, String> c, Map<String, Object> pkg) throws Exception {
         String[] system = host.capture(i, c, "uname -s && uname -m").split("\\R");
         if (system.length != 2) throw new IllegalArgumentException("无法识别目标系统和架构。");
@@ -156,6 +177,8 @@ final class OfflineDockerRuntime {
                         unix://*)
                             if identity=$(docker info --format '{{.ID}}' 2>/dev/null) && [ -n "$identity" ]; then
                                 printf '%s' "$identity"
+                            elif [ "$endpoint" = unix:///var/run/docker.sock ] || [ "$endpoint" = unix:///run/docker.sock ]; then
+                                printf docker-service-unavailable
                             else printf docker-unavailable; fi ;;
                         *) printf docker-context ;;
                     esac
@@ -166,7 +189,11 @@ final class OfflineDockerRuntime {
         if (runtime.equals("docker-context-unavailable"))
             throw new IllegalArgumentException("找到了 Docker，但无法读取当前 Docker Context。请检查 Docker 命令和本机 Docker Context 配置。");
         if (!runtime.equals("docker-missing")) {
-            if (runtime.isBlank() || runtime.equals("docker-unavailable"))
+            if (runtime.equals("docker-service-unavailable")) {
+                var detail = serviceFailure(i, c);
+                if (detail != null) throw detail.asFailure();
+            }
+            if (runtime.isBlank() || runtime.equals("docker-unavailable") || runtime.equals("docker-service-unavailable"))
                 throw new IllegalArgumentException("找到了 Docker，但当前账号无法访问 Docker 服务，请检查服务状态和权限。");
             String version = host.capture(i, c, COMPOSE + " version --short 2>/dev/null || printf compose-missing");
             if ("compose-missing".equals(version) && VendorInstaller.ordinary(i) && Boolean.TRUE.equals(pkg.get("bundledDocker"))

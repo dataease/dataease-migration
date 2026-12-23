@@ -22,6 +22,7 @@ import java.util.function.Consumer;
 public class ExecutionService {
     public static final String NO_PLUGIN_REGISTRY_DETAIL = "按本次操作的插件覆盖范围，此环境未启用插件登记模块";
     private static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585",
             "f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737",
             "60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca",
             "bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b",
@@ -1015,22 +1016,6 @@ public class ExecutionService {
         new OfflineComposeInstaller(host, compose, json, database).verifyVendorUpgrade(before, after, target, credentials, rollback);
     }
 
-    private String nativeLauncher(Map<String, Object> instance, Map<String, String> credentials, String action, String original) throws Exception {
-        String root = path(text(instance, "path", "")), project = text(instance, "composeProject", "");
-        if (!project.matches("[a-z0-9][a-z0-9_-]{0,62}") || !root.matches(".+/dataease[23][.]0"))
-            throw new IllegalArgumentException("接管升级需要能核实项目名和原厂安装目录。");
-        String command;
-        if (HostCommands.managedLocal(instance))
-            command = HostCommands.localDectl(root, action + "?project=" + project + "&original=" + original);
-        else try (var script = ExecutionService.class.getResourceAsStream("/operations/migration-dectl.sh")) {
-            if (script == null) throw new IllegalStateException("缺少 dectl 接管程序。");
-            command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
-                    + " dectl " + quote(action) + " " + quote(root) + " " + quote(root)
-                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram())) + " /usr/local/bin /usr/bin " + quote(original);
-        }
-        return host.capture(instance, credentials, command).strip();
-    }
-
     static String originalLauncherDigest(Path original, String root) throws Exception {
         if (!java.nio.file.Files.isRegularFile(original, java.nio.file.LinkOption.NOFOLLOW_LINKS)
                 || java.nio.file.Files.size(original) > 1024 * 1024)
@@ -1049,7 +1034,7 @@ public class ExecutionService {
                 "docker-compose-task.yml", "docker-compose-mysql.yml")) || !"builtin".equals(instance.get("dbMode")))
             throw new IllegalArgumentException("原厂接管仅支持完整单机企业版和内置 MySQL。");
         String root = path(text(instance, "path", ""));
-        String actual = nativeLauncher(instance, credentials, "check-native", "");
+        String actual = host.nativeLauncher(instance, credentials, "check-native", "");
         if ("managed".equals(actual)) return true;
         if (!actual.equals(originalLauncherDigest(Path.of(text(before, "contentRoot", "")).resolve("dectl"), root)))
             throw new IllegalArgumentException("主机上的 dectl 与当前版本离线包不符，未接管。请核对原包和安装目录。");
@@ -1072,7 +1057,7 @@ public class ExecutionService {
         String original = originalLauncherDigest(Path.of(text(before, "contentRoot", "")).resolve("dectl"), text(instance, "path", ""));
         compose.verifyStopped(instance, credentials);
         new OfflineComposeInstaller(host, compose, json, database).prepareNativeLauncher(instance, credentials);
-        if (!"managed".equals(nativeLauncher(instance, credentials, "adopt-native", original)))
+        if (!"managed".equals(host.nativeLauncher(instance, credentials, "adopt-native", original)))
             throw new IllegalStateException("未能切换原厂 dectl，未切换应用版本。");
         log.accept("已保留原厂 dectl。新命令会加载当前版本配置和自动任务保护，未接管卸载。");
     }
@@ -1892,6 +1877,12 @@ public class ExecutionService {
         service(target, credentials, true, true, log);
     }
 
+    public void configureInstallBoot(Map<String, Object> target, Map<String, String> credentials, Consumer<String> log)
+            throws Exception {
+        if (VendorInstaller.ordinary(target) && target.containsKey("installClaim") && !managedLocal(target))
+            new VendorInstaller(host).configureBoot(target, credentials, log);
+    }
+
     public Connection lockExternalSchema(Map<String, Object> target, Map<String, String> credentials) throws SQLException {
         if (!ComposeManager.managedExternal(target))
             throw new IllegalStateException("未确认外部 MySQL 部署，未初始化数据库。");
@@ -1900,6 +1891,11 @@ public class ExecutionService {
 
     public void verifyServicesStopped(Map<String, Object> i, Map<String, String> c) throws Exception {
         compose.verifyStopped(i, c);
+    }
+
+    public void holdStoppedServices(Map<String, Object> instance, Map<String, String> credentials,
+            Consumer<String> log) throws Exception {
+        compose.managedBoot(instance, credentials, true, log);
     }
 
     public List<String> runningMigrationServices(Map<String, Object> source, Map<String, String> credentials)
@@ -1946,6 +1942,7 @@ public class ExecutionService {
         if (compose.hasRunningApplicationServices(actual.instance(), actual.credentials()))
             service(actual.instance(), actual.credentials(), false, false, log);
         else log.accept("应用及配套服务已停止，跳过停服命令。");
+        holdStoppedServices(actual.instance(), actual.credentials(), log);
     }
 
     /** Stopping only application containers must also work during a database outage. */
@@ -2289,17 +2286,6 @@ public class ExecutionService {
                 || !service.equals(labels.get("com.docker.compose.service")))
             throw new IllegalStateException("容器归属无法核对，禁止卸载。");
         return app;
-    }
-
-    private static byte[] vendorDectlProgram() throws java.io.IOException {
-        try (var resource = ExecutionService.class.getResourceAsStream("/operations/vendor-dectl.sh")) {
-            if (resource == null) throw new IllegalStateException("缺少受管 dectl 程序。");
-            return resource.readAllBytes();
-        }
-    }
-
-    private static String sha256(byte[] content) throws java.security.NoSuchAlgorithmException {
-        return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(content));
     }
 
     public void uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {

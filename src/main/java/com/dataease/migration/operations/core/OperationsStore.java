@@ -217,19 +217,25 @@ public final class OperationsStore {
         }
     }
 
-    // Drop only this job's provisional row. The target directory and credentials of
-    // the original host are never touched. A claimed or registered deployment is retained.
-    public synchronized boolean discardPendingMigrationTarget(Map<String, Object> task) {
+    // Only remove a provisional row from this task, before writes or after confirmed rollback.
+    public synchronized boolean discardPendingTarget(Map<String, Object> task) {
         if (!(task.get("command") instanceof Map<?, ?> command)
-                || !"failed".equals(task.get("state")) || !"migrate".equals(task.get("kind"))
-                || !"same-host".equals(command.get("targetMode")) || Boolean.TRUE.equals(task.get("dataChanged"))
+                || !"failed".equals(task.get("state")) || Boolean.TRUE.equals(task.get("dataChanged"))
                 || Boolean.TRUE.equals(task.get("deploymentStarted"))
-                || !(command.get("newTargetId") instanceof String id) || !id.equals(task.get("targetId"))
-                || id.equals(task.get("instanceId")) || !(command.get("sameHostTargetProject") instanceof String project)
-                || project.isBlank()) return false;
+                || !(command.get("newTargetId") instanceof String id) || !id.equals(task.get("targetId"))) return false;
         var row = find("instances", id).orElse(Map.of());
-        if (!"待安装".equals(row.get("status")) || !project.equals(row.get("composeProject"))
-                || row.containsKey("connectionProfile") || row.containsKey("databaseIdentity")) return false;
+        if (!"待安装".equals(row.get("status")) || row.containsKey("connectionProfile")) return false;
+        if ("install".equals(task.get("kind"))) {
+            if (!(command.get("installHostId") instanceof String peer) || peer.isBlank() || id.equals(peer)
+                    || !(task.get("id") instanceof String job) || !job.equals(row.get("provisionalInstallTask"))
+                    || !(command.get("independentProject") instanceof String project)
+                    || !project.matches("deops-extra-[0-9a-f]{12}") || !project.equals(row.get("composeProject"))
+                    || ((row.containsKey("databaseIdentity") || row.containsKey("stagedMysqlContainer"))
+                        && !Boolean.TRUE.equals(task.get("installRolledBack")))) return false;
+        } else if (!"migrate".equals(task.get("kind")) || !"same-host".equals(command.get("targetMode"))
+                || id.equals(task.get("instanceId")) || !(command.get("sameHostTargetProject") instanceof String project)
+                || project.isBlank() || !project.equals(row.get("composeProject")) || row.containsKey("databaseIdentity"))
+            return false;
         try {
             database.setAutoCommit(false);
             try {

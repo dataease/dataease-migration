@@ -535,6 +535,10 @@ final class OfflineComposeInstaller {
                         host.capture(config, credentials, "cd " + quote(parent) + " && pwd -P");
                 target = canonicalParent + "/" + Path.of(target).getFileName();
                 config.put("path", target);
+                if ("install".equals(config.get("operationPurpose")) && Boolean.TRUE.equals(config.get("independentInstall"))) {
+                    new VendorInstaller(host).claim(config, credentials);
+                    config.put("installWritesStarted", true);
+                }
                 if (enterprise.isEmpty())
                     createDeployment(config, credentials, content, target, generation, appImage, dbImage);
                 else {
@@ -571,8 +575,9 @@ final class OfflineComposeInstaller {
                     if (!external) expectedImages.put(dbService, dbImage.get("reference"));
                     enterprise.forEach((name, image) -> expectedImages.put(name, image.get("reference")));
                     compose.validateVendorDeployment(config, credentials, expectedImages);
-                    if (scripted) config.put("installProject", config.get("composeProject"));
                     installVendorDectl(config, credentials, target);
+                } else if (config.containsKey("installClaim")) {
+                    compose.validateIndependentCommunity(config, credentials);
                 } else if (config.containsKey("sameHostSourceProject")) {
                     host.run(config, credentials, "umask 077; mkdir -p -- " + quote(target + "/bin"), line -> {});
                     installVendorDectl(config, credentials, target);
@@ -783,7 +788,8 @@ final class OfflineComposeInstaller {
         String launcher = target + "/bin/dectl";
         host.run(config, credentials, "umask 077; mkdir -p " + quote(target + "/.ops-runtime"), line -> {});
         if (stale) uploadText(config, credentials, target, ".ops-runtime/dectl-link.bak", launcher + "\n");
-        if (config.containsKey("installClaim") && !stale) config.put("installDectl", true);
+        if (config.containsKey("installClaim") && !stale && !config.containsKey("peerDirectory"))
+            config.put("installDectl", true);
         updateVendorDectl(config, credentials, target);
         uploadText(config, credentials, target, ".ops-runtime/compose-project", text(config, "composeProject", "") + "\n");
         host.run(config, credentials, "chmod 700 " + quote(launcher)

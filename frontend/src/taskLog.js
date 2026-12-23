@@ -67,6 +67,23 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
     };
   }
   if (recoveryProgress) return { summary: recoveryProgress };
+  if (task.kind === "install" && task.installRollbackError) {
+    return {
+      summary: "安装回退未完成。" + task.installRollbackError,
+      action: "先核对本次安装的容器和目录，处理回退错误后再试。",
+    };
+  }
+  if (task.kind === "install" && task.installRolledBack) {
+    return {
+      summary: task.externalDatabaseRetained
+        ? "已回退 DataEase 安装，外部数据库未回滚。"
+        : task.pendingTargetRemoved
+          ? "已回退同机另装并撤销临时登记，原实例保留。"
+          : "已回退本次 DataEase 安装，安装目录已归档。",
+      action: [failureSummary(task).advice, task.externalDatabaseRetained && "重试前请核对外部数据库。"]
+        .filter(Boolean).join(""),
+    };
+  }
   if (task.kind !== "upgrade") return null;
   const version = backup?.version ? ` ${backup.version}` : "升级前版本";
   if (task.upgradeRecovered) return { summary: `已自动回退到${version}，数据已恢复，自动任务保持暂停。` };

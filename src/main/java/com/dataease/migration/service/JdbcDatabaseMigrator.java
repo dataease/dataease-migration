@@ -13,6 +13,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -39,13 +41,15 @@ public class JdbcDatabaseMigrator {
             MySqlSchema.useUtc(targetDb);
             sourceDb.setAutoCommit(false);
             MySqlSchema.preserveZeroIds(targetDb);
+            List<String> tables = findObjects(sourceDb, sourceConnection.database(), "BASE TABLE");
+            String licenseSelect = preserveTargetLicense(sourceDb, targetDb, sourceConnection.database(),
+                    targetConnection.database(), tables);
             recreateDatabase(targetDb, targetConnection, job);
             targetDb.setAutoCommit(false);
             execute(targetDb, "SET FOREIGN_KEY_CHECKS = 0");
             job.log("JDBC 批量写入已启用：每批 " + BATCH_SIZE + " 行，每 "
                     + COMMIT_INTERVAL + " 行提交一次。");
             try {
-                List<String> tables = findObjects(sourceDb, sourceConnection.database(), "BASE TABLE");
                 job.log("正在迁移 " + tables.size() + " 个数据表结构。");
                 for (String table : tables) {
                     try {
@@ -57,6 +61,16 @@ public class JdbcDatabaseMigrator {
 
                 for (String table : tables) {
                     try {
+                        if ("license".equals(table) && licenseSelect != null) {
+                            if (licenseSelect.isEmpty()) {
+                                job.log("目标没有 V3 授权记录，未复制 V2 授权。企业版请在迁移后导入 V3 授权。");
+                            } else {
+                                execute(targetDb, "INSERT INTO " + MySqlSchema.qualifiedName(targetConnection.database(), table)
+                                        + " (" + LICENSE_COLUMNS + ") " + licenseSelect);
+                                job.log("已保留目标原有的 V3 授权记录，请登录 DataEase 核对授权状态。");
+                            }
+                            continue;
+                        }
                         copyTableData(sourceDb, targetDb, sourceConnection.database(), targetConnection.database(), table, job);
                     } catch (SQLException failure) {
                         throw tableFailure("复制表数据", table, failure);
@@ -75,6 +89,38 @@ public class JdbcDatabaseMigrator {
                 execute(targetDb, "SET FOREIGN_KEY_CHECKS = 1");
                 targetDb.setAutoCommit(true);
             }
+        }
+    }
+
+    private static final String LICENSE_COLUMNS = "`id`, `update_time`, `license`, `f2c_license`";
+
+    // Keep the original V3 record entirely inside the target MySQL session across DROP/CREATE.
+    // DataEase still validates the unmodified license itself. No license goes through the job log or driver.
+    private String preserveTargetLicense(Connection source, Connection target, String sourceDb, String targetDb,
+                                         List<String> tables) throws SQLException {
+        if (!tables.contains("license") || !tables.contains("per_user")) return null;
+        if (!findObjects(target, targetDb, "BASE TABLE").contains("license")) return "";
+        String table = MySqlSchema.qualifiedName(targetDb, "license");
+        try (Statement query = target.createStatement();
+             ResultSet rows = query.executeQuery("SELECT COUNT(*) FROM " + table)) {
+            rows.next();
+            long count = rows.getLong(1);
+            if (count == 0) return "";
+            var expected = Set.of(new MySqlSchema.Column("id", "bigint"), new MySqlSchema.Column("update_time", "bigint"),
+                    new MySqlSchema.Column("license", "longtext"), new MySqlSchema.Column("f2c_license", "longtext"));
+            if (!expected.equals(Set.copyOf(MySqlSchema.writableColumns(source, sourceDb, "license")))
+                    || !expected.equals(Set.copyOf(MySqlSchema.writableColumns(target, targetDb, "license"))))
+                throw new OperationDiagnostic("保留目标授权", "授权表结构不兼容，未重建 V3 数据库。",
+                        "请核对两端企业版版本和授权表结构。", "").asSqlFailure(null);
+            if (count == 1) {
+                String values = "@deops_lic_id, @deops_lic_time, @deops_lic, @deops_f2c_lic";
+                execute(target, "SELECT " + LICENSE_COLUMNS + " INTO " + values + " FROM " + table);
+                return "SELECT " + values;
+            }
+            // Do not pick a winner or discard historical rows on older installations.
+            String temp = MySqlSchema.qualifiedName(targetDb, "deops_" + UUID.randomUUID());
+            execute(target, "CREATE TEMPORARY TABLE " + temp + " AS SELECT " + LICENSE_COLUMNS + " FROM " + table);
+            return "SELECT " + LICENSE_COLUMNS + " FROM " + temp;
         }
     }
 

@@ -75,6 +75,55 @@ project_containers() {
     docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project"
 }
 
+# The vendor unit follows the primary dectl link, including after a V2 -> V3 switch.
+# Never install a unit supplied by an unrecognised package or replace an existing one.
+unit=/etc/systemd/system/dataease.service
+owns_boot_service() {
+    [[ -L /usr/local/bin/dectl && "$(readlink -- /usr/local/bin/dectl)" == "$root/bin/dectl" &&
+       -f "$unit" && ! -L "$unit" &&
+       "$(sha256sum -- "$unit" | cut -d' ' -f1)" == b349f8632fad28eda33f1b18f25941cbaebaa1393e65fbb746f868be8cc92e87 ]]
+}
+
+enable_boot_service() (
+    local template=bin/dataease/dataease.service tmp
+    [[ "$native" == false && "$script" == "$root/bin/dectl" && "$(readlink -- /usr/local/bin/dectl)" == "$script" ]]
+    if [[ ! -d /run/systemd/system || "$EUID" != 0 ]] || ! systemctl is-active --quiet docker.service; then
+        echo no-systemd
+        return
+    fi
+    if [[ ! -f "$template" || -L "$template" ||
+          "$(sha256sum -- "$template" | cut -d' ' -f1)" != 9aa7352af82fb42bf96fc473c0b7dd360e8b6ad4b9e61b6f3e9f76298a3ef80a ]]; then
+        echo unknown-template
+        return
+    fi
+    if [[ -e "$unit" || -L "$unit" || -L "${unit%/*}/multi-user.target.wants/dataease.service" ||
+          "$(systemctl show dataease.service -p LoadState --value)" != not-found ]]; then
+        echo existing
+        return
+    fi
+    tmp=$(mktemp "${unit}.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    sed -e 's|=/usr/bin/dectl |=/usr/local/bin/dectl |g' -e 's|dectl start$|dectl start --boot|' "$template" >"$tmp"
+    chmod 644 "$tmp"
+    ln -T -- "$tmp" "$unit"
+    owns_boot_service
+    systemctl daemon-reload
+    [[ "$(systemctl show dataease.service -p FragmentPath --value)" == "$unit" &&
+       -z "$(systemctl show dataease.service -p DropInPaths --value)" ]]
+    systemctl enable --now dataease.service >&2
+    systemctl is-enabled --quiet dataease.service
+    systemctl is-active --quiet dataease.service
+    echo enabled
+)
+
+remove_boot_service() {
+    owns_boot_service || return 0
+    systemctl disable --now dataease.service
+    owns_boot_service
+    rm -- "$unit"
+    systemctl daemon-reload
+}
+
 verify_runtime_paths() {
     local docker_root docker_path compose_path protected
     docker_root=$(docker info --format '{{.DockerRootDir}}')
@@ -155,6 +204,7 @@ uninstall() {
         fi
     done
     # Preserve all volumes and use the verified project as the teardown boundary.
+    remove_boot_service
     compose down --remove-orphans || [[ -z "$(project_containers)" ]]
     ids=$(project_containers)
     if [[ -n "$ids" ]]; then
@@ -210,6 +260,8 @@ case "$action" in
     version)
         compose config --images dataease | sed -n 's|^.*/dataease:\(v[23]\.[0-9]*\.[0-9]*\)$|\1|p'
         ;;
+    --enable-boot) enable_boot_service ;;
+    --remove-boot) remove_boot_service ;;
     start|stop|restart|reload)
         verify_project
         if [[ "$action" != stop ]]; then
@@ -224,6 +276,16 @@ case "$action" in
         case "$action" in
             stop) compose stop ;;
             restart) compose stop; compose up -d --pull never ;;
+            start)
+                if [[ "${2:-}" == --boot ]]; then
+                    # Resume the exact containers verified at installation. A second
+                    # compose up can recreate the app, losing its guard mounts.
+                    [[ -n "$(project_containers)" ]]
+                    compose start
+                else
+                    compose up -d --pull never
+                fi
+                ;;
             *) compose up -d --pull never ;;
         esac
         ;;
