@@ -125,7 +125,9 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated, onUpload 
   };
   return <Modal title="在线获取软件包" helpTopic="packages" busy={submitting} onClose={onClose} actions={<><Button disabled={submitting} onClick={onClose}>取消</Button><Button primary disabled={submitting || (source === "market" ? !version : !url.trim())} onClick={submit}>{submitting ? "创建中…" : "加入下载任务"}</Button></>}>
     <div className="tabs pd-source-tabs">{[["url", "下载地址"], ["market", "应用市场插件"]].map(([value, label]) => <button key={value} className={source === value ? "selected" : ""} onClick={() => { setSource(value); setError(""); }}>{label}</button>)}</div>
-    <ErrorNotice error={error} action={error?.diagnostic?.code === "DOWNLOAD_ORIGIN" && onUpload &&
+    <ErrorNotice error={error} action={error?.activeDownloadId
+      ? <button type="button" className="link" onClick={() => onCreated({ id: error.activeDownloadId })}>查看已有任务</button>
+      : error?.diagnostic?.code === "DOWNLOAD_ORIGIN" && onUpload &&
       <button type="button" className="link" onClick={() => onUpload(source === "market" ? "plugin" : kind)}>
         改为本地上传
       </button>} />
@@ -150,7 +152,7 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated, onUpload 
     </>}
   </Modal>;
 }
-export function DownloadDetailDialog({ item, items, media, onClose, onRefresh, onMedia }) {
+export function DownloadDetailDialog({ item, items, media, onClose, onRefresh, onMedia, onOpen }) {
   const [waiting, setWaiting] = useState(false), [error, setError] = useState(""), [updating, setUpdating] = useState(false), [url, setUrl] = useState(""), [confirm, setConfirm] = useState("");
   const action = async (name) => {
     setWaiting(true); setError("");
@@ -160,6 +162,8 @@ export function DownloadDetailDialog({ item, items, media, onClose, onRefresh, o
     } catch (failure) { setError(failure); }
     finally { setWaiting(false); }
   };
+  const related = error?.activeDownloadId || (!error && items.find(other => other.id === item.duplicateOf)?.id);
+  const relatedLink = related && <button type="button" className="link" onClick={() => onOpen(related)}>查看已有任务</button>;
   const awaitingVerification = item.state === "waiting_verification";
   const stoppable = awaitingVerification || ["queued", "checking", "downloading"].includes(item.state), resumable = ["paused", "failed"].includes(item.state);
   const active = isDownloadActive(item);
@@ -202,9 +206,9 @@ export function DownloadDetailDialog({ item, items, media, onClose, onRefresh, o
     {item.state === "completed" && (media
       ? <Notice>{item.reused ? "文件相同，已复用库中软件包。" : "已完成下载并入库。"}当前状态为{media.status}。</Notice>
       : <Notice tone="amber">该软件包已从库中移除。需要再次使用时，请在软件包管理中重新获取。</Notice>)}
-    {item.error && <Notice tone="red">{item.error}</Notice>}
+    {item.error && !error && <Notice tone={item.duplicateOf ? "amber" : "red"}>{item.error}{relatedLink}</Notice>}
     {item.cleanupPending && <Notice tone="amber">临时文件未完全清理，可移除下载记录后重试清理。</Notice>}
-    <ErrorNotice error={error} />
+    <ErrorNotice error={error} action={relatedLink} />
     {updating && <Field label="新的下载地址" type="url" autoFocus autoComplete="off" value={url} onChange={(e) => setUrl(e.target.value)} hint={item.downloadComplete ? "文件已下载完整，更换地址后需重新下载。" : "继续时会重新核对文件身份；源文件变化后须重新下载。"} />}
   </Modal>;
 }

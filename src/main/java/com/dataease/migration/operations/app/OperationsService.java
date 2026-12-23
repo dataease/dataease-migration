@@ -89,6 +89,8 @@ public final class OperationsService {
                     "reconciling");
     private static final Set<String> SCOPES = Set.of("整体备份", "数据备份", "资源备份");
     private static final String NOT_INSTALLED = "未安装";
+    private static final String UNINSTALL_RECHECK = "核对卸载目标与安装归属";
+    private static final String UNINSTALL_REMOVE = "移除实例容器与闲置镜像，归档数据";
     private static final String ARCHIVE_CLEANUP = "清理本次卸载归档";
     private static final String ARCHIVE_BLOCKED = "请核对原服务器、Docker 服务和归档权限，确认没有容器或挂载占用后重试。";
     private static final List<String> HOST_FIELDS =
@@ -176,6 +178,13 @@ public final class OperationsService {
                 store.put("tasks", text(task, "id"), task);
                 continue;
             }
+            // Teardown, the vacant slot and the archive receipt were committed together.
+            // Do not inspect the old Compose directory or replay permanent deletion on restart.
+            if ("uninstall".equals(task.get("kind")) && bool(task, "uninstallCommitted")) {
+                finishInterruptedCleanup(task);
+                store.put("tasks", text(task, "id"), task);
+                continue;
+            }
             boolean neverStarted = "queued".equals(state) && !hasExecutionEvidence(task);
             if (MUTATIONS.contains(text(task, "kind")) && !neverStarted && !readOnlyStage(task)) {
                 markReconciliationRequired(
@@ -223,7 +232,7 @@ public final class OperationsService {
         result.put("localManagement", execution.localManagement());
         result.put("remoteOnly", HostCommands.REMOTE_ONLY);
         if (execution.localManagement()) result.put("localInstallPaths", execution.localInstallPaths());
-        var tasks = store.list("tasks");
+        var tasks = store.taskIndex();
         Collections.reverse(tasks);
         var inventory = instanceInventory(HostCommands.REMOTE_ONLY);
         var instances = inventory.instances();
@@ -293,6 +302,11 @@ public final class OperationsService {
                 for (var instance : records) {
                     if (vacant(instance)) {
                         if (needsHostConnection(instance)) instance.put("needsHostConnection", true);
+                        var slots = inventory.byServer().get(serverKey(instance));
+                        if (slots.size() > 1 && !bool(instance, "localBuiltin")) {
+                            instance.put("registrationCount", slots.size());
+                            instance.put("removalRevision", removalRevision(slots));
+                        }
                         continue;
                     }
                     normalizeHealth(instance);
@@ -333,7 +347,7 @@ public final class OperationsService {
                 case "packages" -> publicRecord(media.packageDisplay(record));
                 case "instances" -> instanceView(record);
                 case "tasks" -> {
-                    var task = taskView(record, instancesById.get(text(record, "targetId")), instances);
+                    var task = taskView(record, instancesById.get(text(record, "targetId")), instances, true);
                     var source = instancesById.get(text(record, "instanceId"));
                     if (source != null && !text(record, "instanceId").equals(text(record, "targetId")))
                         task.put("currentSource", sameTaskDeployment(source, map(record, "instanceSnapshot")));
@@ -559,7 +573,17 @@ public final class OperationsService {
         return NOT_INSTALLED.equals(text(instance, "status"));
     }
 
-    private record InstanceInventory(List<Map<String, Object>> instances, int serverCount) {}
+    private record InstanceInventory(List<Map<String, Object>> instances,
+            Map<String, List<Map<String, Object>>> byServer) {
+        int serverCount() { return byServer.size(); }
+    }
+
+    private String removalRevision(List<Map<String, Object>> slots) {
+        if (slots.size() == 1) return "";
+        var revisions = new TreeMap<String, Long>();
+        for (var slot : slots) revisions.put(text(slot, "id"), number(slot, "revision"));
+        return fingerprint(obj("registrations", revisions));
+    }
 
     // Always include hidden local records in duplicate and deployment conflict checks.
     private InstanceInventory instanceInventory() {
@@ -571,8 +595,10 @@ public final class OperationsService {
     private InstanceInventory instanceInventory(boolean remoteOnly) {
         var records = store.list("instances");
         if (remoteOnly) records.removeIf(record -> "local".equals(record.get("connection")));
+        var byServer = new HashMap<String, List<Map<String, Object>>>();
         var representatives = new HashMap<String, Map<String, Object>>();
         for (var record : records) {
+            byServer.computeIfAbsent(serverKey(record), key -> new ArrayList<>()).add(record);
             representatives.merge(serverKey(record), record, (first, next) -> {
                 if (!vacant(first)) return first;
                 if (!vacant(next) || bool(next, "localBuiltin") && !bool(first, "localBuiltin")) return next;
@@ -580,7 +606,7 @@ public final class OperationsService {
             });
         }
         records.removeIf(record -> vacant(record) && representatives.get(serverKey(record)) != record);
-        return new InstanceInventory(records, representatives.size());
+        return new InstanceInventory(records, byServer);
     }
 
     private static void requireManagementMode(Map<String, Object> instance) {
@@ -802,7 +828,22 @@ public final class OperationsService {
         requireRevision(instance, request);
         if (!text(instance, "name").equals(required(request, "confirmTargetName")))
             throw conflict("实例名称或配置已变化，请刷新并重新确认。");
-        String reference = text(instance, "credentialRef");
+        // A visible vacant row represents the whole empty server. Recheck every
+        // registration under the task lock before changing any of them.
+        var slots = vacant(instance) ? instanceInventory().byServer().get(serverKey(instance)) : List.of(instance);
+        if (!removalRevision(slots).equals(text(request, "removalRevision")))
+            throw conflict("同机登记已变化，请刷新后重新确认移除范围。");
+        var ids = new LinkedHashSet<String>();
+        var references = new LinkedHashSet<String>();
+        for (var slot : slots) {
+            String slotId = text(slot, "id");
+            if (!slotId.equals(id)) requireUnlocked(slotId);
+            if (vacant(instance) && (!vacant(slot) || bool(slot, "localBuiltin") || bool(slot, "recoveryRequired")))
+                throw conflict("同机仍有部署或待恢复记录，不能移除整台服务器。");
+            ids.add(slotId);
+            String reference = text(slot, "credentialRef");
+            if (!reference.isBlank()) references.add(reference);
+        }
         var replacement = new LinkedHashMap<String, Object>();
         if (bool(instance, "localBuiltin")) {
             copyHostFields(instance, replacement);
@@ -813,8 +854,8 @@ public final class OperationsService {
                     "hostIdentity", text(instance, "hostIdentity")));
             replacement.put("connectionProfile", profile(replacement, revision));
         }
-        store.removeInstance(id, reference, replacement);
-        if (!reference.isBlank()) removeRetiredConnection(reference);
+        store.removeInstances(ids, references, replacement);
+        references.forEach(this::removeRetiredConnection);
     }
 
     public Map<String, Object> precheck(Map<String, Object> request) throws Exception {
@@ -1742,67 +1783,46 @@ public final class OperationsService {
                 updateCurrentStage(taskId, "", true);
                 succeed(taskId);
             } else if (kind.equals("uninstall")) {
-                var retained = new LinkedHashMap<String, Object>();
                 var ssh = sshCredentials(targetCredentials);
-                stage(taskId, "核对卸载目标与安装归属", 10, "服务器、安装目录及 Compose 项目归属已核对。",
+                var retained = new LinkedHashMap<String, Object>();
+                stage(taskId, UNINSTALL_RECHECK, 10, "服务器、安装目录及 Compose 项目归属已核对。",
                         () -> {
                             execution.validateUninstall(target, targetCredentials);
                             verifyRegisteredHost(target, ssh);
-                            copyHostFields(target, retained);
-                            if (!retained.containsKey("machineIdentity"))
-                                retained.putAll(execution.inspectHost(target, ssh));
-                            retained.putAll(obj("id", target.get("id"), "name", target.get("name"),
-                                    "environment", target.get("environment"), "status", NOT_INSTALLED,
-                                    "createdAt", target.getOrDefault("createdAt", now()),
-                                    "revision", number(target, "revision") + 1,
-                                    "credentialRef", vault.put(ssh)));
-                            retained.put("connectionProfile", profile(retained, number(retained, "revision")));
+                            retained.putAll(vacantAfterUninstall(target, ssh));
                         });
-                stage(taskId, "移除实例容器与闲置镜像，归档数据", 45, "实例数据已归档，Docker 与 Compose 仍可用。",
-                        () -> {
-                            if (!text(command, "dectlSourceId").isBlank()) {
-                                var previous = store.get("instances", text(command, "dectlSourceId"));
-                                execution.restoreDectlBeforeUninstall(previous, secrets(previous), target, targetCredentials, log);
-                            }
-                            updateTask(taskId, obj("dataChanged", true));
-                            String receipt = execution.uninstall(target, targetCredentials, log);
-                            String reference = "";
-                            if (!receipt.isBlank()) {
-                                try {
-                                    reference = vault.put(Map.of("receipt", receipt));
-                                } catch (RuntimeException unavailable) {
-                                    log.accept("归档凭据保存失败，已保留数据。");
-                                }
-                            }
-                            updateTask(taskId, obj("archiveCredentialRef", reference,
-                                    "archiveBinding", obj("machineIdentity", retained.get("machineIdentity")),
-                                    "archiveState", reference.isBlank() ? "untracked" : "retained"));
-                        });
-                // Teardown has succeeded. Even when cleanup fails, keep the server
-                // available and the receipt intact so the user can retry just that step.
-                if (bool(command, "purgeArchive")) {
-                    beginStage(taskId, ARCHIVE_CLEANUP, 90);
-                    var archive = store.get("tasks", taskId);
-                    var result = purgeUninstallArchive(archive, retained, ssh);
-                    updateTask(taskId, obj("archiveState", result.state(), "archiveDetail", result.detail()));
-                    if (result.failed()) markStageFailed(taskId, result.detail());
-                    else updateCurrentStage(taskId, result.detail(), true);
+                beginStage(taskId, UNINSTALL_REMOVE, 45);
+                if (!text(command, "dectlSourceId").isBlank()) {
+                    var previous = store.get("instances", text(command, "dectlSourceId"));
+                    execution.restoreDectlBeforeUninstall(previous, secrets(previous), target, targetCredentials, log);
                 }
-                synchronized (this) {
+                updateTask(taskId, obj("dataChanged", true,
+                        "archiveBinding", obj("machineIdentity", retained.get("machineIdentity"))));
+                String receipt = execution.uninstall(target, targetCredentials, log);
+                String reference = "";
+                if (!receipt.isBlank()) {
+                    try {
+                        reference = vault.put(Map.of("receipt", receipt));
+                    } catch (RuntimeException unavailable) {
+                        log.accept("归档凭据保存失败，已保留数据。");
+                    }
+                }
+                var checkpoint = store.get("tasks", taskId);
+                checkpoint.putAll(obj("archiveCredentialRef", reference,
+                        "archiveState", reference.isBlank() ? "untracked" : "retained"));
+                finishStage(checkpoint, "passed", "实例已卸载，Docker 与 Compose 仍可用。");
+                boolean purge = bool(command, "purgeArchive");
+                if (!purge) completeUninstall(checkpoint);
+                commitUninstall(retained, checkpoint, ssh);
+                if (purge) {
+                    beginStage(taskId, ARCHIVE_CLEANUP, 90);
+                    var result = purgeUninstallArchive(checkpoint, retained, ssh);
                     var finished = store.get("tasks", taskId);
-                    String archiveState = text(finished, "archiveState");
-                    boolean failed = bool(command, "purgeArchive")
-                            && Set.of("cleanup_failed", "untracked").contains(archiveState);
-                    finished.putAll(obj("state", failed ? "failed" : "succeeded", "status", failed ? "失败" : "成功",
-                            "progress", 100, "endedAt", now(), "duration", duration(finished)));
-                    if (failed) finished.putAll(obj("failureStage", ARCHIVE_CLEANUP, "error", text(finished, "archiveDetail")));
-                    String pendingId = text(command, "pendingInstallId");
-                    Map<String, Object> pending = pendingId.isBlank() ? null : store.get("tasks", pendingId);
-                    if (pending != null)
-                        pending.putAll(obj("state", "failed", "status", "失败", "endedAt", now(),
-                                "failureStage", "目标已卸载", "error", "目标实例已卸载，安装任务已终止。"));
-                    store.finishUninstall(retained, finished, pending);
-                    if (Set.of("removed", "absent").contains(archiveState)) discardArchiveReceipt(finished);
+                    finished.putAll(obj("archiveState", result.state(), "archiveDetail", result.detail()));
+                    finishStage(finished, result.failed() ? "failed" : "passed", result.detail());
+                    completeUninstall(finished);
+                    store.put("tasks", taskId, finished);
+                    if (!result.failed()) discardArchiveReceipt(finished);
                 }
             } else if (kind.equals("service")) {
                 boolean start = "start".equals(text(command, "action"));
@@ -1836,6 +1856,11 @@ public final class OperationsService {
             try {
                 String sourceRecovery = "";
                 var failedTask = store.get("tasks", taskId);
+                if ("uninstall".equals(kind) && bool(failedTask, "uninstallCommitted")) {
+                    finishInterruptedCleanup(failedTask);
+                    store.put("tasks", taskId, failedTask);
+                    return;
+                }
                 boolean changed = bool(failedTask, "dataChanged");
                 boolean upgradeRecovered = false;
                 boolean uncertain = uncertainCompletion(failure);
@@ -1952,7 +1977,8 @@ public final class OperationsService {
                         markStageFailed(taskId, "恢复目标服务失败：" + detail);
                     }
                 }
-                boolean needsReconciliation = MUTATIONS.contains(kind) && (uncertainCompletion(failure) || rollbackInterrupted)
+                boolean needsReconciliation = MUTATIONS.contains(kind) && (uncertainCompletion(failure) || rollbackInterrupted
+                        || kind.equals("uninstall") && changed && !bool(failedTask, "uninstallCommitted"))
                         && !readOnlyStage(store.get("tasks", taskId));
                 String retained = stageDiagnostic == null ? "请在任务中查看失败原因。" : stageDiagnostic.retainedMessage();
                 boolean logged = platformLogs.publishFailure(
@@ -3132,8 +3158,24 @@ public final class OperationsService {
     }
 
     public Map<String, Object> task(String id) {
+        return task(id, null);
+    }
+
+    public Map<String, Object> task(String id, Long logFrom) {
         var task = store.get("tasks", id);
-        return taskView(task, store.find("instances", text(task, "targetId")).orElse(null), List.of());
+        if (logFrom != null) {
+            if (logFrom < 0) throw bad("日志位置不能为负数。");
+            var logs = strings(task.get("logs"));
+            long offset = number(task, "logOffset");
+            long end = offset + logs.size();
+            // An expired cursor gets the full retained window. Stage anchors stay absolute.
+            long from = logFrom >= offset && logFrom <= end ? logFrom : offset;
+            task.put("logs", logs.subList((int) (from - offset), logs.size()));
+            task.put("logFrom", from);
+            task.put("logEnd", end);
+            task.put("logOffset", offset);
+        }
+        return taskView(task, store.find("instances", text(task, "targetId")).orElse(null), List.of(), false);
     }
 
     private static String migrationImpact(Map<String, Object> task, String sourceRecovery, boolean targetRestored) {
@@ -3150,8 +3192,8 @@ public final class OperationsService {
     }
 
     private Map<String, Object> taskView(Map<String, Object> task, Map<String, Object> target,
-            List<Map<String, Object>> visibleInstances) {
-        var result = publicRecord(task);
+            List<Map<String, Object>> visibleInstances, boolean summary) {
+        var result = publicRecord(summary ? taskSummary(task) : task);
         if (retainedArchive(task)) {
             // The inventory hides a vacant slot when another deployment occupies the same host.
             // Link its archive from the visible rows without changing the server used for cleanup.
@@ -3197,6 +3239,37 @@ public final class OperationsService {
             result.put("restoredAdminAccount", restoreReplacesAdmin(text(task, "scope"), map(task, "targetInstanceSnapshot")));
         }
         return result;
+    }
+
+    private static Map<String, Object> selectFields(Map<String, Object> record, String... keys) {
+        var result = new LinkedHashMap<String, Object>();
+        for (String key : keys) if (record.containsKey(key)) result.put(key, record.get(key));
+        return result;
+    }
+
+    private static Map<String, Object> taskSummary(Map<String, Object> task) {
+        var summary = selectFields(task, "id", "title", "kind", "state", "status", "operationLabel",
+                "createdAt", "startedAt", "endedAt", "duration", "date", "host", "version", "scope",
+                "instanceId", "targetId", "instanceName", "targetName", "activityStartedAt", "progress",
+                "currentStage", "currentCheck", "currentCheckStartedAt", "stageActivity", "logEnd",
+                "error", "failureStage", "interruptedStage", "dataChanged", "upgradeRecovered", "upgradeRollbackError",
+                "archiveState", "archiveDetail", "rollbackPackageId", "backupId", "sourceBackupId", "targetBackupId", "targetResourceBackupId",
+                "inheritedProtectionTaskId", "restorePurpose", "sameHostMigration", "apisixUpgrade", "v2ComponentUpgrade");
+        // Compact stage markers also power the instance progress panel. Omit check
+        // payloads, diagnostic traces, logs and full configuration snapshots.
+        if (task.containsKey("stages")) summary.put("stages", maps(task.get("stages")).stream()
+                .map(row -> "running".equals(row.get("status"))
+                        ? selectFields(row, "title", "name", "status", "startedAt", "detail")
+                        : selectFields(row, "title", "name", "status", "startedAt")).toList());
+        if (task.containsKey("packageSnapshot"))
+            summary.put("packageSnapshot", selectFields(map(task, "packageSnapshot"), "id", "version", "arch", "edition", "sha256"));
+        if (task.containsKey("instanceSnapshot"))
+            summary.put("instanceSnapshot", selectFields(map(task, "instanceSnapshot"), "name", "host"));
+        if (task.containsKey("reconciliation"))
+            summary.put("reconciliation", selectFields(map(task, "reconciliation"), "status", "confirmedAt"));
+        if ("check".equals(task.get("kind")) && maps(map(task, "report").get("checks")).stream()
+                .anyMatch(check -> !"passed".equals(check.get("status")))) summary.put("needsAttention", true);
+        return summary;
     }
 
     public List<String> logs(String id) {
@@ -3623,7 +3696,7 @@ public final class OperationsService {
      */
     public Map<String, Object> reconcile(String id, Map<String, Object> input) throws Exception {
         Map<String, Object> task;
-        List<Map<String, Object>> endpoints;
+        Set<String> ids;
         synchronized (this) {
             task = store.get("tasks", id);
             if (!"reconciliation_required".equals(text(task, "state")))
@@ -3634,12 +3707,14 @@ public final class OperationsService {
             Map<String, Object> target =
                     targetId.isBlank()
                             ? map(task, "targetInstanceSnapshot")
-                            : store.get("instances", targetId);
+                            : store.find("instances", targetId).orElse(Map.of());
             String targetName = text(target, "name");
             if (targetName.isBlank()) targetName = text(task, "targetName");
             if (targetName.isBlank() || !targetName.equals(text(input, "confirmTargetName")))
                 throw bad("请输入完整目标实例名称以确认本次现场核查。");
-            endpoints = reconciliationEndpoints(task);
+            ids = operationIds(map(task, "command"));
+            for (String key : List.of("instanceId", "targetId"))
+                if (!text(task, key).isBlank()) ids.add(text(task, key));
             task.put("state", "reconciling");
             task.put("status", "核查中");
             task.put(
@@ -3658,19 +3733,44 @@ public final class OperationsService {
             store.put("tasks", id, task);
             beginStage(id, RECONCILE_STAGE, 95);
         }
+        List<Map<String, Object>> endpoints = new ArrayList<>();
         List<Map<String, Object>> observations = new ArrayList<>();
+        Map<String, Object> checking = Map.of();
+        String check = "读取实例登记";
         boolean sourceStopAttempted = completesSameHostMigration(task)
                 && maps(task.get("stages")).stream().anyMatch(stage ->
                         STOP_SOURCE_MYSQL_STAGE.equals(text(stage, "title")) && !text(stage, "startedAt").isBlank());
         try {
+            if (ids.isEmpty()) throw OperationDiagnostic.failure("现场核查", check,
+                    "任务缺少关联实例。", "请按任务编号核对原实例登记。");
+            for (String instanceId : ids) {
+                boolean target = instanceId.equals(text(task, "targetId"));
+                checking = obj("id", instanceId, "name", text(task, target ? "targetName" : "instanceName"));
+                endpoints.add(store.find("instances", instanceId).orElseThrow(() ->
+                        OperationDiagnostic.failure("现场核查", "读取实例登记", "找不到原实例登记。",
+                                "请核对实例登记和原任务记录，勿用同名实例替代。")));
+            }
+            if ("uninstall".equals(task.get("kind")) && bool(task, "dataChanged")) {
+                String targetId = text(task, "targetId");
+                checking = endpoints.stream().filter(endpoint -> targetId.equals(endpoint.get("id"))).findFirst()
+                        .orElseThrow(() -> OperationDiagnostic.failure("现场核查", "读取实例登记",
+                                "缺少原卸载目标。", "请核对原卸载任务和对应的实例登记。"));
+                check = "核对原主机和卸载结果";
+                var recovered = reconcileUninstall(task, checking);
+                if (recovered != null) return recovered;
+            }
             for (Map<String, Object> endpoint : endpoints) {
                 boolean checkDatabaseState = bool(endpoint, "migrationDatabaseStopped")
                         || sourceStopAttempted && text(endpoint, "id").equals(text(task, "instanceId"));
+                checking = endpoint;
+                check = "读取连接凭据";
+                var credentials = secrets(endpoint);
+                check = checkDatabaseState ? "核对迁移源端的应用和 MySQL 状态" : "核对应用停止状态";
                 ExecutionService.Inspection inspected = checkDatabaseState
-                        ? execution.verifyStoppedMigrationSource(endpoint, secrets(endpoint))
+                        ? execution.verifyStoppedMigrationSource(endpoint, credentials)
                         : text(endpoint, "databaseIdentity").isBlank()
-                                ? execution.inspect(endpoint, secrets(endpoint))
-                                : execution.inspectRecoveryTarget(endpoint, secrets(endpoint));
+                                ? execution.inspect(endpoint, credentials)
+                                : execution.inspectRecoveryTarget(endpoint, credentials);
                 Map<String, Object> actual = inspected.instance();
                 boolean stopped = "已停止".equals(text(actual, "status"));
                 var observation = obj(
@@ -3689,9 +3789,12 @@ public final class OperationsService {
                 if (checkDatabaseState) observation.put("migrationDatabaseStopped", bool(actual, "migrationDatabaseStopped"));
                 observations.add(observation);
                 if (!stopped)
-                    throw conflict(
-                            "平台检查发现 " + text(endpoint, "name") + " 的应用尚未停止。实例锁保留，请完成现场处理后重新核查。");
+                    throw OperationDiagnostic.failure("现场核查", check,
+                            "运行中".equals(actual.get("status")) ? "DataEase 应用仍在运行。" : "无法确认 DataEase 应用已停止。",
+                            "请在该服务器检查并停止应用及配套服务，再重新核查。");
             }
+            checking = Map.of();
+            check = "保存现场核查结果";
             synchronized (this) {
                 task = store.get("tasks", id);
                 if (!"reconciling".equals(text(task, "state"))) throw conflict("核查状态已变化，未解除实例锁。");
@@ -3727,35 +3830,65 @@ public final class OperationsService {
         } catch (Exception error) {
             boolean interrupted = Thread.interrupted() || hasInterruptCause(error);
             try {
+                var diagnostic = reconciliationDiagnostic(error, checking, check);
+                String reference = UUID.randomUUID().toString();
+                if (!platformLogs.publishFailure("现场核查", id + " · " + diagnostic.retainedMessage(), reference, error))
+                    reference = "";
+                String reason = diagnostic.reason();
                 synchronized (this) {
-                    markStageFailed(id, "现场核查未通过，实例锁保留。");
                     task = store.get("tasks", id);
-                    Map<String, Object> reconciliation =
-                            new LinkedHashMap<>(map(task, "reconciliation"));
+                    var reconciliation = new LinkedHashMap<>(map(task, "reconciliation"));
+                    if (!checking.isEmpty() && observations.stream().noneMatch(row -> "blocked".equals(row.get("status"))))
+                        observations.add(obj("instanceId", checking.get("id"), "instanceName", checking.get("name"),
+                                "status", "blocked", "checkedAt", now()));
                     reconciliation.put("status", "blocked");
                     reconciliation.put("applicationChecks", observations);
                     reconciliation.put("lastCheckedAt", now());
+                    reconciliation.put("diagnostic", diagnostic.view(reference));
                     task.put("reconciliation", reconciliation);
                     task.put("state", "reconciliation_required");
                     task.put("status", "状态待确认");
-                    task.put("error", "尚未确认相关应用均已停止，实例仍锁定。请核对现场进程、SQL 和连接后重试。");
+                    task.put("error", reason);
+                    markStageFailed(task, diagnostic.check() + " · " + reason + " " + diagnostic.advice()
+                            + (reference.isEmpty() ? "" : " 诊断编号 " + reference));
                     store.put("tasks", id, task);
                 }
+                throw new OperationsApiException(HttpStatus.CONFLICT, reason, diagnostic, reference);
             } finally {
                 if (interrupted) Thread.currentThread().interrupt();
             }
-            throw conflict("现场核查未通过，实例锁继续保留；请确认两端应用停止且连接可读后重试。");
         }
     }
 
-    private List<Map<String, Object>> reconciliationEndpoints(Map<String, Object> task) {
-        Set<String> ids = operationIds(map(task, "command"));
-        for (String key : List.of("instanceId", "targetId"))
-            if (!text(task, key).isBlank()) ids.add(text(task, key));
-        if (ids.isEmpty()) throw conflict("任务缺少明确的环境记录，无法核查应用状态，实例锁未解除。");
-        List<Map<String, Object>> endpoints = new ArrayList<>();
-        for (String instanceId : ids) endpoints.add(store.get("instances", instanceId));
-        return endpoints;
+    private static OperationDiagnostic reconciliationDiagnostic(Exception error, Map<String,Object> endpoint, String check) {
+        var detail = error instanceof ComposeManager.InstallationFilesUnavailable missing
+                ? missing.diagnostic() : OperationDiagnostic.find(error);
+        // Exception messages can contain raw command output, database URLs and
+        // credentials. Only carry a classified reason into task and platform logs.
+        if (detail == null || !detail.retainDetails()) {
+            String message = Objects.toString(error.getMessage(), "");
+            if (check.equals("读取连接凭据") || message.contains("连接凭据") || message.startsWith("Cannot decrypt saved connection"))
+                detail = new OperationDiagnostic("读取连接凭据", "无法读取已保存的连接凭据。",
+                        "请核对运维中心的数据卷和原凭据文件。", "");
+            else if (message.contains("身份") || message.contains("标识") || message.contains("部署已变化"))
+                detail = new OperationDiagnostic("现场核查", "服务器或数据库身份与登记不符。",
+                        "请核对原服务器、安装目录和 MySQL 实例，确认连接指向原部署。", "", true, check);
+            else if (message.contains("MySQL"))
+                detail = new OperationDiagnostic("现场核查", "未能确认部署与 MySQL 的状态。",
+                        "请核对 Compose 项目及 MySQL 服务的运行状态和连接配置。", "", true, check);
+            else
+                detail = new OperationDiagnostic(check, "未能完成“" + check + "”。",
+                        "请在平台日志中按诊断编号查看异常类型和调用堆栈。", "");
+        }
+        String name = text(endpoint, "name");
+        String host = text(endpoint, "host");
+        if (name.isBlank()) name = host;
+        else if (!host.isBlank() && !name.contains(host)) name += " · " + host;
+        String step = "现场核查".equals(detail.step()) ? check : detail.step();
+        String reason = (name.isBlank() ? "" : "「" + name + "」") + detail.reason();
+        if (!reason.endsWith("。") && !reason.endsWith("！")) reason += "。";
+        return new OperationDiagnostic("现场核查", reason + "实例锁保留。", detail.advice(), detail.code(), true,
+                detail.check().isBlank() || step.equals(detail.check()) ? step : step + " · " + detail.check());
     }
 
     private synchronized void markReconciliationRequired(
@@ -3829,6 +3962,7 @@ public final class OperationsService {
             case "migrate" -> MIGRATION_ENDPOINT_RECHECK.equals(stage)
                     && !bool(task, "sameHostMigration") && !sameHostMigration(command);
             case "backup" -> BACKUP_RECHECK.equals(stage);
+            case "uninstall" -> UNINSTALL_RECHECK.equals(stage);
             case "automation" -> !text(task, "automationPausedAt").isBlank()
                     || ((AUTOMATION_RECHECK.equals(stage) || AUTOMATION_PAUSE.equals(stage)) && !bool(task, "automationChangeStarted"));
             default -> false;
@@ -4337,9 +4471,17 @@ public final class OperationsService {
         return Map.of("removed",ids.size());
     }
 
-    public Path packagePath(String id) throws Exception {
-        return media.getPath(store.find("packages", id).orElseGet(() -> store.get("plugins", id)));
+    public void downloadPackage(String id, PackageDownload download) throws Exception {
+        // Acquire before resolving the file. Cleanup checks the same reference
+        // counter, including for concurrent range requests and client disconnects.
+        try (var ignored = readMedia(id)) {
+            var item = store.find("packages", id).orElseGet(() -> store.get("plugins", id));
+            download.write(media.getPath(item), MediaService.downloadName(item));
+        }
     }
+
+    @FunctionalInterface
+    public interface PackageDownload { void write(Path file, String fileName) throws Exception; }
 
     private static String backupRevision(Map<String, Object> backup) {
         return text(backup, "sha256") + "/" + text(backup, "verificationRevision") + "/" + text(backup, "status");
@@ -5169,7 +5311,7 @@ public final class OperationsService {
                     ? List.of(AUTOMATION_PAUSE, AUTOMATION_VERIFY)
                     : List.of(AUTOMATION_RECHECK, AUTOMATION_RESTORE));
             case "uninstall" -> {
-                titles.addAll(List.of("核对卸载目标与安装归属", "移除实例容器与闲置镜像，归档数据"));
+                titles.addAll(List.of(UNINSTALL_RECHECK, UNINSTALL_REMOVE));
                 if (bool(command, "purgeArchive")) titles.add(ARCHIVE_CLEANUP);
             }
             case "service" -> titles.add("start".equals(text(command, "action")) ? "启动应用" : "停止应用");
@@ -5732,6 +5874,114 @@ public final class OperationsService {
             throw conflict("未能完成管理员密码重置。请核对实例连接和运行状态，再尝试查看已验证的密码。");
         } finally {
             adminOperations.remove(id);
+        }
+    }
+
+    private Map<String, Object> vacantAfterUninstall(Map<String, Object> target,
+            Map<String, String> ssh) throws Exception {
+        var retained = new LinkedHashMap<String, Object>();
+        copyHostFields(target, retained);
+        if (text(retained, "machineIdentity").isBlank()) retained.putAll(execution.inspectHost(target, ssh));
+        retained.putAll(obj("id", target.get("id"), "name", target.get("name"),
+                "environment", target.get("environment"), "status", NOT_INSTALLED,
+                "createdAt", target.getOrDefault("createdAt", now()), "revision", number(target, "revision") + 1));
+        retained.put("connectionProfile", profile(retained, number(retained, "revision")));
+        return retained;
+    }
+
+    private synchronized void commitUninstall(Map<String, Object> retained, Map<String, Object> task,
+            Map<String, String> ssh) {
+        String pendingId = text(map(task, "command"), "pendingInstallId");
+        var pending = pendingId.isBlank() ? null : store.get("tasks", pendingId);
+        if (pending != null)
+            pending.putAll(obj("state", "failed", "status", "失败", "endedAt", now(),
+                    "failureStage", "目标已卸载", "error", "目标实例已卸载，安装任务已终止。"));
+        task.put("uninstallCommitted", true);
+        retained.put("credentialRef", vault.put(ssh));
+        store.finishUninstall(retained, task, pending);
+    }
+
+    private void completeUninstall(Map<String, Object> task) {
+        boolean failed = bool(map(task, "command"), "purgeArchive")
+                && !Set.of("removed", "absent").contains(text(task, "archiveState"));
+        task.putAll(obj("state", failed ? "failed" : "succeeded", "status", failed ? "失败" : "成功",
+                "progress", 100, "endedAt", now(), "duration", duration(task)));
+        if (failed) task.putAll(obj("failureStage", ARCHIVE_CLEANUP, "error", text(task, "archiveDetail")));
+    }
+
+    private void finishInterruptedCleanup(Map<String, Object> task) {
+        if (bool(map(task, "command"), "purgeArchive")
+                && !Set.of("removed", "absent").contains(text(task, "archiveState"))) {
+            boolean tracked = !text(task, "archiveCredentialRef").isBlank();
+            String detail = tracked ? "实例已卸载，归档清理中断。请在任务详情重试清理。"
+                    : "实例已卸载，未取得归档凭据。请在原服务器核对保留的数据。";
+            task.putAll(obj("archiveState", tracked ? "cleanup_failed" : "untracked", "archiveDetail", detail));
+            if (!ARCHIVE_CLEANUP.equals(text(task, "currentStage"))) {
+                var stages = maps(task.get("stages"));
+                long anchor = appendLog(task, "── 失败 · " + ARCHIVE_CLEANUP + " ──\n" + detail);
+                stages.stream().filter(row -> ARCHIVE_CLEANUP.equals(text(row, "title"))).findFirst()
+                        .ifPresent(row -> {
+                            row.put("status", "failed");
+                            row.put("detail", detail);
+                            row.putIfAbsent("logStart", anchor);
+                        });
+                task.put("stages", stages);
+            } else markStageFailed(task, detail);
+        }
+        completeUninstall(task);
+    }
+
+    // Also handle legacy tasks interrupted after the remote move but before the local commit.
+    private Map<String, Object> reconcileUninstall(Map<String, Object> task, Map<String, Object> target) throws Exception {
+        var original = map(task, "targetInstanceSnapshot");
+        String machine = text(map(task, "archiveBinding"), "machineIdentity");
+        if (machine.isBlank()) machine = text(original, "machineIdentity");
+        if (machine.isBlank())
+            throw OperationDiagnostic.failure("核对卸载目标", "原服务器身份",
+                    "未保存卸载前的服务器身份，无法确认原主机。", "请核对原任务记录与实例登记，不能仅凭目录缺失确认卸载。");
+        if ((!text(target, "machineIdentity").isBlank() && !machine.equals(text(target, "machineIdentity")))
+                || (!text(original, "machineIdentity").isBlank() && !machine.equals(text(original, "machineIdentity"))))
+            throw OperationDiagnostic.failure("核对卸载目标", "原服务器身份",
+                    "服务器身份与卸载时的记录不一致。", "请核对当前连接是否指向原服务器。");
+        if (!currentDeployment(target, task))
+            throw OperationDiagnostic.failure("核对卸载目标", "部署标识",
+                    "当前部署与卸载任务不匹配。", "请核对原部署和数据库，勿对新部署继续旧任务。");
+        for (String field : List.of("path", "composeProject", "hostIdentity")) {
+            if (!text(original, field).isBlank() && text(original, field).equals(text(target, field))) continue;
+            String label = switch (field) {
+                case "path" -> "安装目录";
+                case "composeProject" -> "Compose 项目名";
+                default -> "Docker 服务标识";
+            };
+            throw OperationDiagnostic.failure("核对卸载目标", label, label + "缺失或与原登记不一致。",
+                    "请核对卸载前的部署信息与当前连接。");
+        }
+        // A legacy registration may only have captured machine identity in the
+        // uninstall checkpoint. Verify it against the live server before adopting it.
+        var bound = new LinkedHashMap<>(target);
+        bound.put("machineIdentity", machine);
+        var ssh = sshCredentials(secrets(target));
+        verifyRegisteredHost(bound, ssh);
+        if (!execution.verifyUninstalled(bound, ssh)) return null;
+        var retained = vacantAfterUninstall(bound, ssh);
+        synchronized (this) {
+            var latest = store.get("tasks", text(task, "id"));
+            if (!"reconciling".equals(text(latest, "state"))) throw conflict("任务状态已变化，请刷新。");
+            latest.put("reconciliation", obj("status", "resolved", "completedAt", now(),
+                    "administrator", "admin", "remoteProcessesStopped", true));
+            latest.remove("error");
+            latest.remove("failureStage");
+            latest.remove("failureReason");
+            latest.remove("failureDiagnostic");
+            latest.remove("failureLogReference");
+            finishStage(latest, "passed", "已核对原主机、Docker 和项目容器，确认部署已移除。");
+            if (text(latest, "archiveState").isBlank()) {
+                latest.put("archiveState", "untracked");
+                appendLog(latest, "未取得归档凭据，未删除任何归档。请在原服务器核对保留的数据。");
+            }
+            finishInterruptedCleanup(latest);
+            commitUninstall(retained, latest, ssh);
+            return publicRecord(latest);
         }
     }
 

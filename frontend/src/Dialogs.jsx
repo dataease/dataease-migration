@@ -1,7 +1,7 @@
 import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge, ManualLink } from "./ui";
 import { currentProtection } from "./backupProtection";
-import { blockedAcceptance, failureSummary, migrationImpact, recoveryGuide } from "./taskLog";
+import { mergeTaskDetail, blockedAcceptance, failureSummary, migrationImpact, recoveryGuide } from "./taskLog";
 import {
   Button,
   Select,
@@ -969,7 +969,9 @@ export function BusinessComparison({ rows }) {
 
 function TaskIssue({ task, canRecover, target, protection, recoveryProgress, retryingProtection, blockers, resources, onInspect }) {
   const openLogs = useContext(OpenPlatformLogs);
-  const reference = task.failureDiagnostic?.reference || task.failureLogReference;
+  const reference = task.reconciliation?.status === "blocked"
+    ? task.reconciliation.diagnostic?.reference
+    : task.failureDiagnostic?.reference || task.failureLogReference;
   const { reason, advice } = failureSummary(task);
   const uncertain = task.state === "reconciliation_required";
   const checkFailed = blockers.length > 0;
@@ -1029,7 +1031,7 @@ function ArchiveConfirmation({ name, value, onChange, disabled }) {
 
 function ArchiveResult({ task }) {
   if (task.archiveState === "untracked")
-    return <Notice tone="amber">无法确认归档归属，已保留数据。</Notice>;
+    return <Notice tone="amber">无法确认归档归属，已保留数据。请在原服务器核对。</Notice>;
   if (task.archiveState === "removed" || task.archiveState === "absent")
     return <Notice>
       {task.archiveState === "removed" ? "本次卸载归档已清理。" : "原归档已不存在。"}
@@ -1038,7 +1040,7 @@ function ArchiveResult({ task }) {
   if (!task.canCleanArchive)
     return <Notice tone="amber">原服务器登记已变化，无法从此处清理归档。</Notice>;
   if (task.archiveState === "cleanup_failed")
-    return <Notice tone="red">服务已卸载，清理未完成。{task.archiveDetail} 可单独重试清理。</Notice>;
+    return <Notice tone="red">{task.archiveDetail || "实例已卸载，归档清理失败。请重试清理。"}</Notice>;
   return <Notice>安装数据已在原服务器归档。确认不再需要后可清理。</Notice>;
 }
 
@@ -1084,7 +1086,57 @@ function ArchiveCleanupDialog({ task, onClose, onRefresh }) {
   </Modal>;
 }
 
-export function TaskDialog({
+// Only the open dialog follows the detail endpoint. Coalesce ticks while a
+// request is in flight so slow connections cannot reorder or starve updates.
+export function TaskDialog(props) {
+  const { task, onClose } = props;
+  const [detail, setDetail] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const refresh = useRef();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let last = null, pending = false, again = false;
+    refresh.current = async () => {
+      if (pending) {
+        again = true;
+        return;
+      }
+      pending = true;
+      do {
+        again = false;
+        try {
+          const next = await api("/tasks/" + encodeURIComponent(task.id) + "?logFrom=" + (last?.logEnd ?? 0), { signal });
+          if (signal.aborted) return;
+          last = mergeTaskDetail(last, next);
+          setDetail(last);
+          setLoadError(null);
+        } catch (e) {
+          if (!signal.aborted) setLoadError(e);
+        }
+      } while (again && !signal.aborted);
+      pending = false;
+    };
+    return () => controller.abort();
+  }, [task.id]);
+  useEffect(() => { refresh.current(); }, [task]);
+
+  const retry = () => refresh.current();
+  if (detail?.id !== task.id) return (
+    <Modal title={task.title || task.kind} className="task-dialog" onClose={onClose}
+      footer={<OperationFooter busyLabel={!loadError && "正在读取任务详情"}>
+        <Button onClick={onClose}>关闭</Button>
+        {loadError && <Button primary onClick={retry}>重试</Button>}
+      </OperationFooter>}>
+      <ErrorNotice error={loadError} />
+    </Modal>
+  );
+  return <TaskDialogContent {...props} task={detail} loadError={loadError} retryLoad={retry} />;
+}
+
+function TaskDialogContent({
+  loadError,
+  retryLoad,
   task,
   state,
   activeTargetTask,
@@ -1240,6 +1292,7 @@ export function TaskDialog({
           </div>
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
+            {loadError && <Notice tone="amber">详情更新失败，当前显示上次结果。<Button onClick={retryLoad}>重试</Button></Notice>}
             {task.kind === "uninstall" && !running && task.archiveState &&
               (task.state === "succeeded" || task.failureStage === "清理本次卸载归档") ? (
               <ArchiveResult task={task} />

@@ -914,6 +914,13 @@ public final class MediaService {
         return name;
     }
 
+    public static String downloadName(Map<String, Object> record) {
+        String name = filename(text(record.get("fileName")));
+        if (name.equals(".") || name.equals("..") || name.equals("archive") || name.equals("artifact"))
+            return "plugin".equals(record.get("kind")) ? "DataEase-plugin.jar" : "DataEase-package";
+        return name;
+    }
+
     private static String filename(String value) {
         if (value == null || value.isBlank()) return "archive";
         String name = value.replace('\\', '/');

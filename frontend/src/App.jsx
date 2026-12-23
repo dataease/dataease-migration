@@ -370,7 +370,7 @@ export default function App() {
   const removeInstance = async (item, name) => {
     await api(`/instances/${encodeURIComponent(item.id)}`, {
       method: "DELETE",
-      body: { confirmTargetName: name, instanceRevision: item.revision ?? 0 },
+      body: { confirmTargetName: name, instanceRevision: item.revision ?? 0, removalRevision: item.removalRevision },
     });
     appliedRefresh.current = refreshSequence.current;
     setState((current) => ({
@@ -1530,7 +1530,8 @@ export default function App() {
         onCreated={async (task) => { await refresh(); setMediaTab("downloads"); setQuery(""); setFilter("全部"); setDialog({ type: "download-detail", id: task.id }); }} />}
       {dialog?.type === "download-settings" && <DownloadSettingsDialog onClose={() => setDialog(null)}
         onSaved={() => { setDialog(null); notify("下载设置已生效"); }} />}
-      {selectedDownload && <DownloadDetailDialog item={selectedDownload} items={state.downloads}
+      {selectedDownload && <DownloadDetailDialog key={selectedDownload.id} item={selectedDownload} items={state.downloads}
+        onOpen={async id => { await refresh(); setDialog({ type: "download-detail", id }); }}
         media={[...state.packages, ...state.plugins].find((item) => item.id === selectedDownload.mediaId)}
         onClose={() => setDialog(null)} onRefresh={refresh} onMedia={(id) => setDialog({ type: "media", id })} />}
       {dialog?.type === "upload" && (
@@ -2056,7 +2057,9 @@ export default function App() {
         <ConfirmDialog
           title="确认现场核查结果"
           confirmName={dialog.item.targetName}
-          confirmCheckLabel="已确认本任务没有遗留的进程或 SQL 在执行"
+          confirmCheckLabel={dialog.item.kind === "uninstall"
+            ? "已确认原服务器没有遗留的卸载进程或 SQL 在执行"
+            : "已确认本任务没有遗留的进程或 SQL 在执行"}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/reconcile`, {
@@ -2069,8 +2072,10 @@ export default function App() {
         >
           <Notice tone="amber">
             「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
-            请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
-            的后台进程和数据库会话，确认应用已停止。
+            {dialog.item.kind === "uninstall"
+              ? "请检查原主机上的项目容器、安装目录和卸载归档。核查不会继续删除数据。"
+              : <>请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
+                的后台进程和数据库会话，确认应用已停止。</>}
             {dialog.item.kind === "upgrade" && "保留 MySQL 运行。"}
             核查通过后解除任务锁，{dialog.item.targetBackupId && dialog.item.dataChanged
               ? "仍需从任务详情还原保护备份。" : "不会自动续跑。"}
@@ -2136,10 +2141,12 @@ export default function App() {
           <Facts rows={[["名称", dialog.item.name], ["服务器", dialog.item.host]]} />
           <Notice tone="amber">
             {dialog.item.localBuiltin ? "解除本机 DataEase 接入并移除关联计划，本机仍在列表中。"
+              : dialog.item.registrationCount > 1 ? `将移除这台服务器的全部 ${dialog.item.registrationCount} 条空登记、保存的连接和关联计划。`
               : uninstalled(dialog.item) ? "移除服务器登记、保存的连接和关联计划。" : "删除运维中心的实例登记、保存的连接和关联计划。"}
             服务器上的 DataEase 与数据保持原状，已有备份和任务日志会保留。
           </Notice>
-          {!dialog.item.localBuiltin && state.tasks.some((task) => task.targetId === dialog.item.id && task.canCleanArchive) &&
+          {!dialog.item.localBuiltin && state.tasks.some((task) => task.canCleanArchive &&
+            (task.targetId === dialog.item.id || (uninstalled(dialog.item) && task.archiveInstanceIds?.includes(dialog.item.id)))) &&
             <Notice tone="amber">此服务器仍有卸载归档。移除登记后将无法从运维中心清理，建议先在实例详情核对。</Notice>}
           {state.backups.some((backup) => backupInstanceId(backup) === dialog.item.id &&
             backup.currentInstanceDeployment === true && backup.restoreMode === "original-enterprise"

@@ -95,18 +95,33 @@ public final class PackageDownloadService {
         resize(verifications, limit(saved.getOrDefault("verifications", defaultVerifications), MAX_VERIFICATIONS, "离线包同时校验数"));
         var records = store.list("downloads");
         records.sort(Comparator.comparing(r -> str(r,"queuedAt")));
+        // Older versions could persist several transfers for one URL. Keep the
+        // first queued transfer and all other checkpoints, including finished files.
+        var resumed = new HashMap<URI,String>();
         for (var record : records) {
             String id = str(record,"id"), state = str(record,"state");
-            if (!ACTIVE.contains(state) || live.containsKey(id)) continue;
+            if (!ACTIVE.contains(state)) continue;
             try {
+                if (live.containsKey(id)) {
+                    resumed.put(savedUrl(record), id);
+                    continue;
+                }
                 if ("pausing".equals(state) || "cancelling".equals(state)) {
                     Transfer stopped = new Transfer(id);
                     stopped.stop.set("pausing".equals(state) ? "pause" : "cancel");
                     finishStopped(stopped);
                 } else {
+                    URI url = savedUrl(record);
+                    String first = resumed.get(url);
+                    if (first != null) {
+                        change(id, Map.of("state","paused", "status","已暂停", "speedBytesPerSecond",0,
+                                "duplicateOf",first, "error","重启时已有同地址任务，本任务已暂停，断点已保留。"));
+                        continue;
+                    }
                     // Use the regular resume path: validate the remote identity, local
                     // checkpoints and digest, or finish an interrupted admission without HTTP.
                     enqueue(record);
+                    resumed.put(url, id);
                     LOG.info("[{}] 服务重启，已恢复{}", id, Boolean.TRUE.equals(record.get("downloadComplete")) ? "校验入库" : "下载");
                 }
             } catch (RuntimeException failure) {
@@ -116,6 +131,32 @@ public final class PackageDownloadService {
         }
         trimHistory(records, HISTORY_LIMIT);
     }
+    public static final class DuplicateDownload extends RuntimeException {
+        private final String downloadId;
+
+        private DuplicateDownload(String message, Map<String,Object> record) {
+            super(message);
+            this.downloadId = str(record, "id");
+        }
+
+        public String downloadId() { return downloadId; }
+    }
+
+    // Compare the same normalized URI as the HTTP client, including the query.
+    // Do not repeat DNS lookups, log signed URLs or persist them outside the vault.
+    private URI savedUrl(Map<String,Object> record) {
+        String url = vault.get(str(record, "credentialRef")).get("url");
+        if (url == null || url.isBlank()) throw conflict("下载地址已失效，请更新地址。");
+        try { return URI.create(url).normalize(); }
+        catch (IllegalArgumentException invalid) { throw conflict("下载地址无效，请更新地址。"); }
+    }
+
+    private Map<String,Object> activeDownload(List<Map<String,Object>> records, URI uri) {
+        for (var record : records)
+            if (ACTIVE.contains(str(record,"state")) && uri.equals(savedUrl(record))) return record;
+        return null;
+    }
+
     public Map<String,Object> create(Map<String,Object> input) throws Exception {
         String kind=str(input,"kind"), url=str(input,"url").strip(), label="", marketVersion="", marketAppId="";
         if ("market".equals(str(input,"source"))) {
@@ -134,13 +175,13 @@ public final class PackageDownloadService {
         synchronized (this) {
         if (closing) throw conflict("服务正在停止，请稍后重试");
         var records=store.list("downloads");
-        for (var record : records) if (ACTIVE.contains(str(record,"state"))
-                && url.equals(vault.get(str(record,"credentialRef")).get("url"))) {
-            if (!marketAppId.equals(str(record,"marketAppId")) || !marketVersion.equals(str(record,"marketVersion"))
-                    || !kind.equals(str(record,"kind")) || !expected.equals(str(record,"expectedSha256"))
-                    || !name.isBlank() && !name.equals(str(record,"fileName")) || threads != number(record,"threads"))
-                throw conflict("该地址已有其他配置的下载任务，请先处理原任务");
-            return publicView(record);
+        var existing = activeDownload(records, uri);
+        if (existing != null) {
+            if (!marketAppId.equals(str(existing,"marketAppId")) || !marketVersion.equals(str(existing,"marketVersion"))
+                    || !kind.equals(str(existing,"kind")) || !expected.equals(str(existing,"expectedSha256"))
+                    || !name.isBlank() && !name.equals(str(existing,"fileName")) || threads != number(existing,"threads"))
+                throw new DuplicateDownload("该地址已有任务，下载设置不同。请先处理原任务。", existing);
+            return publicView(existing);
         }
         requireCapacity(kind, false);
         String ref=vault.put(Map.of("url",url));
@@ -182,19 +223,23 @@ public final class PackageDownloadService {
             if (state.equals("completed")) throw conflict("下载已经完成，如需重新获取请新建下载任务。");
             if (action.equals("resume") && !Set.of("paused","failed").contains(state)) throw conflict("此记录不需要继续下载");
             if (action.equals("resume") && Boolean.TRUE.equals(record.get("restartRequired"))) throw conflict("原文件或断点已变化，请重新下载");
-            requireCapacity(str(record,"kind"), action.equals("resume") && Boolean.TRUE.equals(record.get("downloadComplete")));
+            boolean complete = action.equals("resume") && Boolean.TRUE.equals(record.get("downloadComplete"));
             String url=str(input,"url").strip();
+            if (!url.isBlank() && complete) throw conflict("文件已下载完整，换地址请使用重新下载");
+            URI uri = url.isBlank() ? savedUrl(record) : validateUrl(url);
+            var existing = activeDownload(store.list("downloads"), uri);
+            if (existing != null)
+                throw new DuplicateDownload("该地址已有任务，本次操作未执行，原断点已保留。", existing);
+            requireCapacity(str(record,"kind"), complete);
+            if (input.containsKey("threads")) record.put("threads",threads(input.get("threads")));
             if (!url.isBlank()) {
-                if (action.equals("resume") && Boolean.TRUE.equals(record.get("downloadComplete")))
-                    throw conflict("文件已下载完整，换地址请使用重新下载");
-                URI uri=validateUrl(url); String old=str(record,"credentialRef");
+                String old=str(record,"credentialRef");
                 record.put("credentialRef",vault.put(Map.of("url",url))); record.put("sourceHost",uri.getHost());
                 record.put("sourceLabel", uri.getHost());
                 record.remove("marketVersion");
                 record.remove("marketAppId");
                 save(record); vault.delete(old);
             }
-            if (input.containsKey("threads")) record.put("threads",threads(input.get("threads")));
             if (action.equals("restart")) {
                 discardReservation(record); clearParts(id); record.put("downloadComplete",false); record.put("receivedBytes",0L); record.remove("sourceIdentity");
                 record.remove("restartRequired"); record.remove("sha256"); record.remove("verifiedSha256");
@@ -245,7 +290,7 @@ public final class PackageDownloadService {
         boolean complete=Boolean.TRUE.equals(r.get("downloadComplete"));
         try {
             r.keySet().removeAll(List.of("verificationStage","verificationProgress","verificationStartedAt",
-                    "verificationElapsedMs","endedAt","reused"));
+                    "verificationElapsedMs","endedAt","reused","duplicateOf"));
             r.put("queuedAt", now());
             r.put("state",complete ? "waiting_verification" : "queued");
             r.put("status",complete ? "等待校验" : "排队中");

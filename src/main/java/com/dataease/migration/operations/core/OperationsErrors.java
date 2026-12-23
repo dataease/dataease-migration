@@ -31,6 +31,9 @@ public final class OperationsErrors {
 
     @ExceptionHandler(OperationsApiException.class)
     public ResponseEntity<?> operations(OperationsApiException exception, HttpServletRequest request) {
+        if (exception.diagnostic() != null && !exception.loggedReference().isBlank())
+            return ResponseEntity.status(exception.status()).body(Map.of("message", exception.getMessage(),
+                    "diagnostic", exception.diagnostic().view(exception.loggedReference())));
         if (exception.diagnostic() != null)
             return diagnosed(exception.status(), exception.getMessage(), exception.diagnostic(), exception, request);
         return ResponseEntity.status(exception.status())

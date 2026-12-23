@@ -11,6 +11,7 @@ function httpMessage(status) {
 function apiError(value, fallback) {
   const error = new Error(value?.message || fallback);
   if (value?.diagnostic) error.diagnostic = value.diagnostic;
+  if (value?.activeDownloadId) error.activeDownloadId = value.activeDownloadId;
   return error;
 }
 

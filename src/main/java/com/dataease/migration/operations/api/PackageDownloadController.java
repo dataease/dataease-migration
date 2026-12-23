@@ -9,6 +9,11 @@ import java.util.*;
 public final class PackageDownloadController {
     private final PackageDownloadService downloads;private final PluginMarketplace market;
     public PackageDownloadController(PackageDownloadService downloads,PluginMarketplace market){this.downloads=downloads;this.market=market;}
+    @ExceptionHandler(PackageDownloadService.DuplicateDownload.class)
+    public ResponseEntity<?> duplicate(PackageDownloadService.DuplicateDownload duplicate) {
+        return ResponseEntity.status(409).body(Map.of("message", duplicate.getMessage(),
+                "activeDownloadId", duplicate.downloadId()));
+    }
     @GetMapping("/marketplace/plugins") public List<Map<String,Object>> catalogue() {
         try { return market.catalogue(); }
         catch(Exception unavailable) { throw OperationsApiException.conflict("无法读取应用市场，请稍后重试，也可使用下载地址或上传文件"); }

@@ -21,7 +21,9 @@ export function taskStageView(task, active) {
   const hasFailure = Boolean(task.error) || task.state === "failed" || ["失败", "已中断"].includes(task.status);
   let failure = -1;
   if (hasFailure) {
-    const stageName = task.state === "reconciliation_required" && task.interruptedStage || task.failureStage;
+    const stageName = task.state === "reconciliation_required" && task.reconciliation?.status === "blocked"
+      ? task.currentStage
+      : (task.state === "reconciliation_required" && task.interruptedStage) || task.failureStage;
     failure = recorded.findIndex((stage) => stageTitle(stage) === stageName);
     if (failure < 0) failure = recorded.findLastIndex((stage) => ["failed", "unknown", "interrupted"].includes(stage.status));
   }
