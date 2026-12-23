@@ -1022,8 +1022,11 @@ public class ComposeManager {
     }
 
     static String dectlOwner(String root, String link, String other) {
+        // The vendor's /usr/bin/dectl alias survives a V2 -> V3 cutover.
+        // Only accept that exact alias, never an unrelated second command.
         return "l=" + quote(link) + "; b=" + quote(other) + "; p=" + quote(root + "/bin/dectl")
-                + "; if test ! -e \"$b\" && test ! -L \"$b\" && test -L \"$l\""
+                + "; if { { test ! -e \"$b\" && test ! -L \"$b\"; }"
+                + " || { test -L \"$b\" && test \"$(readlink -- \"$b\")\" = \"$l\"; }; } && test -L \"$l\""
                 + " && test -f \"$p\" && test ! -L \"$p\" && test \"$(readlink -f -- \"$l\")\" = \"$p\";"
                 + " then printf peer; fi";
     }

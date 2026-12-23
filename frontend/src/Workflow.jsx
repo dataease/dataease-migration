@@ -21,7 +21,7 @@ import {
 } from "./components";
 import { post } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { UploadDialog } from "./Dialogs";
+import { InstanceAdminDialog, UploadDialog } from "./Dialogs";
 import {
   backupInstanceId, backupStatusLabel, canRebuildFromBackup, currentProtection, date, matchesEnterpriseSource,
   matchingRestorePackage, readyToRebuild, restoreMismatch as mismatchForBackup, sameVersion,
@@ -174,7 +174,8 @@ export default function Workflow({
     [busy, setBusy] = useState(false),
     [verifying, setVerifying] = useState(false),
     [error, setError] = useState(""),
-    [upload, setUpload] = useState(false);
+    [upload, setUpload] = useState(false),
+    [adminSource, setAdminSource] = useState(null);
   const existingMigration = kind === "migrate" && targetMode === "managed";
   const v3Targets = kind === "migrate" ? state.instances.filter((item) => !emptyHost(item) && isV3Target(item.version)) : [];
   const [config, setConfig] = useState({
@@ -244,7 +245,9 @@ export default function Workflow({
     && source?.hostIdentity && source.hostIdentity === target.hostIdentity
     && source.composeProject && source.composeProject === target.sameHostSourceProject
     && source.path && source.path === target.sameHostSourcePath;
-  const migrationTarget = existingMigration ? target : config;
+  const migrationTarget = existingMigration ? target : sameHostMigration
+    ? { name: source?.name, environment: instanceEnvironment(source), port: config.port }
+    : config;
   const targetServer = sameHostMigration ? source : target || (config.host ? config : source);
   const operationTarget = kind === "migrate" ? migrationTarget
     : kind === "upgrade" || kind === "plugin" ? source
@@ -279,6 +282,8 @@ export default function Workflow({
     else if (existingMigration && (!isV3Target(target?.version) || emptyHost(target)))
       targetError = "V3 目标实例已变化，请返回上一步重新选择。";
   }
+  if (sameHostMigration && source && (!source.name?.trim() || !INSTANCE_ENVIRONMENTS.includes(environment)))
+    targetError = "请先在 V2 实例详情的「维护环境组成」中补全实例名称和环境标识。";
   useEffect(() => {
     invalidate();
   }, [source?.id, source?.revision, target?.id, target?.revision, environment, rehearsal, targetMode]);
@@ -386,12 +391,10 @@ export default function Workflow({
     if (media?.status === "待校验") setConfirm("");
     else invalidate();
   }, [media?.id, media?.revision, media?.sha256, media?.status]);
-  const targetName =
-    kind === "migrate" || kind === "restore"
-      ? target?.name || config.name
-      : kind === "install"
-        ? additionalInstall ? config.name.trim() : target?.name || config.name
-        : source?.name;
+  const targetName = kind === "migrate" ? migrationTarget?.name
+    : kind === "restore" ? target?.name || config.name
+    : kind === "install" ? additionalInstall ? config.name.trim() : target?.name || config.name
+    : source?.name;
   const command = () => ({
     kind,
     sourceId: sourceId || undefined,
@@ -421,7 +424,7 @@ export default function Workflow({
     consistent: metadataOnly ? "online" : consistent,
     targetMode,
     targetInstanceId: targetId,
-    config: {
+    config: sameHostMigration ? { ...migrationTarget, path: installationPath } : {
       ...config,
       path: installationPath,
       dbMode: builtinRestore ? "builtin" : config.dbMode,
@@ -507,7 +510,7 @@ export default function Workflow({
       if (sameHostMigration && (!media || mediaUnavailable(media)))
         return setError(media ? mediaUnavailable(media) : `请选择与源服务器架构匹配的 V3 ${migrationEditionName(source)}离线安装包。`);
       const manualTarget = targetMode === "manual" && (kind === "migrate" || freshRestore);
-      if ((sameHostMigration || manualTarget) && !config.name.trim())
+      if (manualTarget && !config.name.trim())
         return setError(kind === "migrate" ? "请填写 V3 实例名称。" : "请填写目标实例名称。");
       if (manualTarget && !config.host.trim()) return setError("请填写目标服务器 IP 或主机名。");
       if ((sameHostMigration || manualTarget) && !installationPath.startsWith("/"))
@@ -968,8 +971,10 @@ export default function Workflow({
         identity={
           kind === "restore"
             ? `备份：${backup?.name} · ${backup?.version}`
+            : sameHostMigration
+              ? source ? `${source.name} · ${environment} · ${source.version} → ${media?.version || "V3"}` : "选择 V2 源实例"
             : kind === "migrate"
-              ? `${source?.name || "选择 V2 源实例"} → ${target?.name || (sameHostMigration ? config.name || "同机新建 V3" : targetMode === "manual" ? config.name || "未接入的 V3" : "选择 V3 目标实例")}`
+              ? `${source?.name || "选择 V2 源实例"} → ${target?.name || (targetMode === "manual" ? config.name || "未接入的 V3" : "选择 V3 目标实例")}`
               : kind === "install" && target
                 ? [additionalInstall ? targetName || "新实例" : target.name, target.connection === "local" ? "本机" : target.host, media?.version].filter(Boolean).join(" · ")
                 : source
@@ -1066,7 +1071,7 @@ export default function Workflow({
                   v3Targets.length ? instanceSelect(targetId, setTargetId, "V3 目标实例", v3Targets)
                     : <Notice>尚未接入 V3。已有 V3 请选「已安装但未接入的 V3」。使用内置 MySQL 的单机 V2 也可选择「在 V2 服务器上新建 V3」。</Notice>
                 ) : sameHostMigration ? (
-                  !limits.sameHost && <Notice>沿用源实例连接，在同一台服务器安装独立的 V3 {migrationEditionName(source)}。需要 V3 离线包和空闲业务端口。</Notice>
+                  !limits.sameHost && <Notice>新 V3 沿用 V2 的名称、环境标识和连接。请准备 V3 {migrationEditionName(source)}离线包和空闲端口。</Notice>
                 ) : (
                   <Notice>
                     此目标必须已经安装
@@ -1178,14 +1183,6 @@ export default function Workflow({
                   <>
                     <Endpoint instance={source} label="源端与部署主机" onManage={onManageConnection} />
                     <div className="form-grid">
-                      <Field label="V3 实例名称" value={config.name}
-                        onChange={(event) => update({ ...config, name: event.target.value })} />
-                      <Field label="环境标识">
-                        <Select aria-label="目标环境标识" value={config.environment}
-                          onChange={(event) => update({ ...config, environment: event.target.value })}>
-                          {INSTANCE_ENVIRONMENTS.map((value) => <option key={value}>{value}</option>)}
-                        </Select>
-                      </Field>
                       <Field label="V3 安装目录" value={installationPath} readOnly={mountedTarget}
                         onChange={(event) => update({ ...config, path: event.target.value })} />
                       <Field label={takeOverPort ? "V3 临时端口" : "V3 业务端口"} type="number" min={1} max={65535} value={config.port}
@@ -1384,19 +1381,20 @@ export default function Workflow({
             <Facts
               rows={[
                 ...(kind === "migrate" ? [] : [["操作", names[kind]]]),
-                ...(kind === "migrate"
+                ...(kind === "migrate" && !sameHostMigration
                   ? [["V2 源实例", source?.name]]
                   : kind === "restore"
                     ? [["备份来源", backup?.instanceName]]
                     : []),
                 [
-                  ["migrate", "restore", "install", "plugin"].includes(kind)
+                  sameHostMigration ? "同机实例" : ["migrate", "restore", "install", "plugin"].includes(kind)
                     ? "目标实例"
                     : "操作实例",
                   targetName,
                 ],
                 ["目标服务器", targetServer?.connection === "local" ? "运维中心所在服务器" : targetServer?.host],
-                ...(kind === "migrate" ? [["V3 环境", sameHostMigration && takeOverPort ? "临时端口 " + config.port + " → 业务端口 " + source?.port : migrationTarget?.port
+                ...(sameHostMigration ? [["V3 安装目录", installationPath]] : []),
+                ...(kind === "migrate" ? [["V3 环境", sameHostMigration && takeOverPort ? `${environment} · 临时端口 ${config.port} → 业务端口 ${source?.port}` : migrationTarget?.port
                   ? `${environment} · 业务端口 ${migrationTarget.port}` : `${environment} · 业务端口由目标配置识别`]] : []),
                 ...(kind === "upgrade" ? [["当前版本", source?.version]] : []),
                 ...(changesGateway
@@ -1428,6 +1426,15 @@ export default function Workflow({
                   ? "迁移期间 V2 仅保留 MySQL 运行。迁移完成时停止原 MySQL，保留 V2 数据，主机上的 dectl 切换至 V3。"
                   : "两端停服并校验保护备份后，重建 V3 数据库并替换目标资源。若写入后失败，可在任务详情还原目标保护备份。"}
                 {reuseSameHostTarget && <div>迁移完成时停止原 V2 的 MySQL，保留 V2 数据，主机上的 dectl 指向 V3。</div>}
+                <div>
+                  迁移后请用 V2 的管理员密码登录 V3。
+                  {source?.hasSavedDataEaseAdmin === false && (
+                    <>运维中心未保存该密码。
+                      {source.canSaveDataEaseAdmin && <button type="button" className="link" disabled={busy}
+                        onClick={() => setAdminSource(source)}>验证并保存 V2 密码</button>}
+                    </>
+                  )}
+                </div>
                 <div>
                   {(sameHostMigration ? migrationEdition(source) === "enterprise" : target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "请备好 V3 企业授权文件。迁移后若授权失效，普通用户将无法登录。"}
                     {sameHostMigration && takeOverPort
@@ -1471,6 +1478,10 @@ export default function Workflow({
           </div>
         )}
       </WizardFrame>
+      {adminSource && (
+        <InstanceAdminDialog instance={adminSource} save onClose={() => setAdminSource(null)}
+          onChanged={() => { invalidate(); void onRefresh().catch(setError); }} />
+      )}
       {upload && (
         <UploadDialog
           kind={kind === "plugin" ? "plugin" : "package"}
