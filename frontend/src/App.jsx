@@ -44,13 +44,14 @@ import {
 import Workflow, { workflowHelp } from "./Workflow";
 import { OnlinePackageDialog, DownloadRows, DownloadSettingsDialog, DownloadDetailDialog, downloadFilters, isDownloadActive } from "./PackageDownloads";
 import { CenterBar, usePackageStorage, PackageSummary, CleanupDialog } from "./CenterResources";
+import { BackupCleanup, BackupRecords, sizeLabel } from "./BackupManagement";
 import MigrationOverview from "./MigrationOverview";
 import InstanceTaskProgress from "./InstanceTaskProgress";
 import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
-import { backupInstanceId, backupProtection, backupStatusLabel, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
+import { backupInstanceId, backupOrigin, backupPurpose, backupProtection, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
 function InstanceProtection({ instance, backups }) {
   const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
@@ -415,6 +416,7 @@ export default function App() {
       item.host,
       item.instanceName,
       item.instanceSnapshot?.name,
+      item.instanceSnapshot?.host,
       item.targetName,
       item.fileName,
       item.version,
@@ -427,8 +429,8 @@ export default function App() {
       (page === "health" && filter === "未检查" && !item.health) ||
       [page === "tasks" ? taskResult(item) : statusLabel(item.status), item.health, item.scope].includes(filter) ||
       (filter === "执行中" && taskInProgress(item)));
-  const toolbar = (label, options = ["全部"], optionLabel = (option) => option, actions = null) => (
-    <div className={actions ? "toolbar inner pd-toolbar" : "toolbar inner"}>
+  const toolbar = (label, options = ["全部"], optionLabel = (option) => option, actions = null, variant = "pd-toolbar") => (
+    <div className={actions ? "toolbar inner " + variant : "toolbar inner"}>
       <div className="search">
         <Icon name="search" />
         <input
@@ -687,6 +689,9 @@ export default function App() {
       ? state.backups.find((item) => item.id === dialog.id)
       : null;
   const selectedOptions = selectedBackup && restoreOptions(selectedBackup, state.instances, state.packages);
+  const selectedOrigin = selectedBackup && backupOrigin(selectedBackup, state.instances);
+  const producingTask = selectedBackup && !selectedBackup.importedAt &&
+    state.tasks.find((item) => item.id === selectedBackup.taskId);
   const selectedDownload = dialog?.type === "download-detail"
     ? state.downloads.find((item) => item.id === dialog.id) : null;
   const selectedMedia =
@@ -1026,101 +1031,10 @@ export default function App() {
                   ))}
                 </div>
                 {tab === "备份记录" ? (
-                  <>
-                    {toolbar("搜索备份名称或来源", [
-                      "全部",
-                      "整体备份",
-                      "数据备份",
-                      "资源备份",
-                      "已校验",
-                      ...["待复核", "版本不一致", "不可访问", "已损坏", "校验失败"].filter(
-                        status => filter === status || state.backups.some(backup => backup.status === status)
-                      ),
-                    ], backupStatusLabel)}
-                    <TableRegion label="备份记录">
-                      <table className="backup-records">
-                        <thead>
-                          <tr>
-                            <th>备份名称</th>
-                            <th>来源实例</th>
-                            <th>范围 / 版本</th>
-                            <th>校验 / 存放位置</th>
-                            <th>备份时间</th>
-                            <th>操作</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {backups.map((backup) => {
-                            const options = restoreOptions(backup, state.instances, state.packages);
-                            return (
-                            <tr key={backup.id}>
-                              <td>
-                                {backup.name}
-                                <small>{backup.id}</small>
-                              </td>
-                              <td>
-                                {backup.instanceName}
-                                <small>{backup.dbType}{backup.restoreResourceCopy ? " · 恢复前副本"
-                                  : backup.restoredProtection ? " · 已用于回退"
-                                  : backup.beforeRestore ? " · 还原前"
-                                  : backup.beforeMigration ? " · 迁移前"
-                                  : backup.currentInstanceDeployment === false && !backup.importedAt ? " · 历史部署" : ""}</small>
-                              </td>
-                              <td>
-                                {backup.scope}
-                                <small>{backup.version} · {options.label}</small>
-                              </td>
-                              <td>
-                                <Badge tone={tone(backup.status)}>
-                                  {backupStatusLabel(backup.status)}
-                                </Badge>
-                                <small>
-                                  {backup.offsite === true
-                                    ? "异机保存"
-                                    : backup.offsite === false
-                                      ? "同机保存"
-                                      : "是否异机待核对"}
-                                </small>
-                              </td>
-                              <td>
-                                {date(backup.recoveryPoint || backup.createdAt)}
-                                {(backup.lastRestoredAt || backup.lastDrillAt) && (
-                                  <small>{[backup.lastRestoredAt && (backup.lastRestoreKind === "rollback" ? "已用于回退" : "已还原"),
-                                    backup.lastDrillAt && "演练通过"].filter(Boolean).join(" · ")}</small>
-                                )}
-                              </td>
-                              <td>
-                                <div className="table-actions">
-                                  <button
-                                    className="link"
-                                    onClick={() =>
-                                      setDialog({
-                                        type: "backup",
-                                        id: backup.id,
-                                      })
-                                    }
-                                  >
-                                    详情
-                                  </button>
-                                  {options.available && <button
-                                    className="link"
-                                    onClick={() =>
-                                      start("restore", null, backup)
-                                    }
-                                  >
-                                    还原
-                                  </button>}
-                                </div>
-                              </td>
-                            </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                      {!backups.length && <Empty text="暂无备份记录" />}
-                    </TableRegion>
-                    <ListFooter count={backups.length} />
-                  </>
+                  <BackupRecords state={state} backups={backups} filter={filter} query={query}
+                    toolbar={toolbar} onDetails={(id) => setDialog({ type: "backup", id })}
+                    onRestore={(backup) => start("restore", null, backup)}
+                    onDelete={(items) => setDialog({ type: "cleanup-backups", items })} />
                 ) : tab === "还原记录" ? (
                   <>
                     {toolbar("搜索还原任务", [
@@ -1648,7 +1562,7 @@ export default function App() {
           onInspect={(type, id) => setDialog({ type, id, fromTask: dialog })}
           onOpenTask={(id) => setDialog({ type: "task", id, originInstanceId: dialog.originInstanceId })}
           onClose={() => dialog.originInstanceId
-            ? showInstance(dialog.originInstanceId, selectedTask.id) : setDialog(null)}
+            ? showInstance(dialog.originInstanceId, selectedTask.id) : setDialog(dialog.fromBackup || null)}
           onRefresh={refresh}
           onRestore={(backup, targetId, protectionTaskId, packageId) =>
             start(
@@ -1695,6 +1609,8 @@ export default function App() {
         const item = selectedInstance;
         const { id } = item;
         const vacant = uninstalled(item);
+        const archives = state.tasks.filter((task) => task.canCleanArchive
+          && (task.targetId === id || task.archiveInstanceIds?.includes(id)));
         const serviceAction = item.status === "已停止" ? "start" : item.status === "运行中" ? "stop" : null;
         const migratedSource = state.instances.find((source) => source.archivedByMigrationTo === id);
         const locked = active(item);
@@ -1824,6 +1740,13 @@ export default function App() {
                   </div>
                 </>}
               </div>}
+              {archives.length > 0 && <details className="instance-archives">
+                <summary>本服务器的卸载归档（{archives.length}）</summary>
+                {archives.map((task) => <button className="link" key={task.id}
+                  onClick={() => setDialog({ type: "task", id: task.id, originInstanceId: id })}>
+                  {task.targetName} · {task.version} · {date(task.endedAt)} · 查看与清理
+                </button>)}
+              </details>}
               {instanceTask && (
                 <InstanceTaskProgress key={instanceTask.id} task={instanceTask} name={instanceTask.title || operationName(instanceTask.kind)}
                   onOpen={(stageIndex) => setDialog({ type: "task", id: instanceTask.id, stageIndex, originInstanceId: id })} />
@@ -1859,6 +1782,16 @@ export default function App() {
           </Modal>
         );
       })()}
+      {dialog?.type === "cleanup-backups" && <BackupCleanup items={dialog.items} state={state}
+        onClose={() => setDialog(null)} onRemoved={({ removed, pending }) => {
+          const ids = new Set(dialog.items.map((item) => item.id));
+          appliedRefresh.current = ++refreshSequence.current;
+          setState((current) => ({ ...current, backups: current.backups.filter((item) => !ids.has(item.id)) }));
+          setDialog(null);
+          if (pending) setError(`已移除记录，仍有 ${pending} 份备份文件未删除。请检查数据卷权限，重启运维中心后会重试。`);
+          else notify(`已删除 ${removed} 份备份`);
+          void refresh().catch(setError);
+        }} />}
       {selectedBackup && (
         <Modal
           title={selectedBackup.name}
@@ -1887,6 +1820,7 @@ export default function App() {
           }
         >
           <ErrorNotice error={dialog.verifyError} />
+          {selectedBackup.cleanupBlocked && <Notice tone="amber">暂不能删除。{selectedBackup.cleanupBlocked}</Notice>}
           {!dialog.verifyError && selectedBackup.status === "版本不一致" && (
             <Notice tone="red">{selectedBackup.releaseIssue || "备份中的应用版本与数据库升级记录不符。请改用升级前校验通过的整体备份。"}</Notice>
           )}
@@ -1895,7 +1829,14 @@ export default function App() {
           )}
           <Facts
             rows={[
-              ["来源实例", selectedBackup.instanceName],
+              ["备份编号", selectedBackup.id],
+              ["来源实例", [selectedBackup.instanceName, selectedBackup.instanceSnapshot?.host].filter(Boolean).join(" · ") || "未记录"],
+              ["备份归属", selectedOrigin.group + " · " + selectedOrigin.detail],
+              ...(producingTask ? [["创建任务", <button className="link" onClick={() =>
+                setDialog({ type: "task", id: producingTask.id, fromBackup: dialog })}>
+                {backupPurpose(selectedBackup, producingTask) || producingTask.title || "查看创建任务"}
+              </button>]] : []),
+              ["文件大小", sizeLabel([selectedBackup])],
               ["范围", selectedBackup.scope],
               [
                 "版本 / 数据库",
@@ -2198,6 +2139,8 @@ export default function App() {
               : uninstalled(dialog.item) ? "移除服务器登记、保存的连接和关联计划。" : "删除运维中心的实例登记、保存的连接和关联计划。"}
             服务器上的 DataEase 与数据保持原状，已有备份和任务日志会保留。
           </Notice>
+          {!dialog.item.localBuiltin && state.tasks.some((task) => task.targetId === dialog.item.id && task.canCleanArchive) &&
+            <Notice tone="amber">此服务器仍有卸载归档。移除登记后将无法从运维中心清理，建议先在实例详情核对。</Notice>}
           {state.backups.some((backup) => backupInstanceId(backup) === dialog.item.id &&
             backup.currentInstanceDeployment === true && backup.restoreMode === "original-enterprise"
             && !canRebuildFromBackup(backup)) && (

@@ -808,6 +808,8 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
 export function InstanceAdminDialog({ instance, uninstall, reset, save = false, acceptanceTaskId, onClose, onQueued, onChanged }) {
   const [password, setPassword] = useState("");
   const [saveExisting, setSaveExisting] = useState(save);
+  const [purgeArchive, setPurgeArchive] = useState(false);
+  const [confirmName, setConfirmName] = useState("");
   const [dataeasePassword, setDataeasePassword] = useState("");
   const [initialAdmin, setInitialAdmin] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -821,7 +823,8 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
     if (!uninstall && !busy && error) passwordInput.current?.focus();
   }, [uninstall, busy, error]);
 
-  const canSubmit = password && (!saveExisting || dataeasePassword.trim());
+  const canSubmit = password && (!saveExisting || dataeasePassword.trim())
+    && (!purgeArchive || confirmName === instance.name);
   const canUpdatePassword = !saveExisting && !reset && !uninstall && instance.canSaveDataEaseAdmin
     && [404, 409].includes(error?.status);
   const confirm = async (event) => {
@@ -835,7 +838,9 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
       const result = await post(`/instances/${instance.id}/${action}`, reset || saveExisting
         ? { password, confirmTargetName: instance.name, instanceRevision: instance.revision, acceptanceTaskId,
             ...(saveExisting && { dataeaseAdminPassword: dataeasePassword }) }
-        : { password });
+        : uninstall ? { password, instanceRevision: instance.revision ?? 0, purgeArchive,
+            ...(purgeArchive && { confirmTargetName: confirmName }) }
+          : { password });
       if (uninstall) onQueued(result);
       else {
         setInitialAdmin(result);
@@ -876,9 +881,9 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
         <>
           <Button type="button" onClick={onClose} disabled={busy}>{initialAdmin ? "关闭" : "取消"}</Button>
           {!initialAdmin && (
-            <Button primary type={uninstall ? "button" : "submit"} form={uninstall ? undefined : formId}
-              disabled={busy || !canSubmit} onClick={uninstall ? confirm : undefined}>
-              {busy ? "正在确认…" : uninstall ? "确认卸载" : reset ? "重置并验证" : saveExisting ? "验证并保存" : "验证并查看"}
+            <Button className={purgeArchive ? "button cleanup-confirm" : "button primary"}
+              type="submit" form={formId} disabled={busy || !canSubmit}>
+              {busy ? "正在确认…" : purgeArchive ? "卸载并清理" : uninstall ? "确认卸载" : reset ? "重置并验证" : saveExisting ? "验证并保存" : "验证并查看"}
             </Button>
           )}
         </>
@@ -886,7 +891,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
       <Facts rows={[["实例", [instance.name, instance.version].filter(Boolean).join(" · ")], ["服务器", instance.host]]} />
       {uninstall && (
         <Notice tone="amber">
-          卸载将归档安装目录，移除实例容器、专用网络和独占镜像。保留历史与共享镜像、服务器连接、Docker 和 Compose。
+          卸载会移除实例容器、专用网络和独占镜像。保留服务器登记、Docker、Compose 和备份。
           {instance.dbMode === "external" && <strong>外部 MySQL 和库中数据均会保留。</strong>}
           {instance.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
             && <strong className="operation-error-reason">原机重建需保留暂停写入的整体备份及对应版本的离线包。</strong>}
@@ -905,8 +910,18 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
             {copyStatus && <span role="status">{copyStatus}</span>}
           </div>
         </>
-      ) : uninstall ? passwordField : (
+      ) : (
         <form id={formId} onSubmit={confirm}>
+          {uninstall && <>
+            <Check checked={purgeArchive} disabled={busy}
+              onChange={(value) => { setPurgeArchive(value); setConfirmName(""); }}>
+              卸载后永久删除本次安装数据
+            </Check>
+            {purgeArchive ? <ArchiveConfirmation name={instance.name} value={confirmName}
+              onChange={setConfirmName} disabled={busy} /> : (
+              <p className="wf-help">默认在服务器上保留安装目录的归档，稍后可从卸载任务清理。</p>
+            )}
+          </>}
           {passwordField}
           {saveExisting && <Field label="当前 DataEase admin 密码" type="password"
             autoComplete="off" maxLength={256} value={dataeasePassword}
@@ -1004,6 +1019,71 @@ function TaskIssue({ task, canRecover, target, protection, recoveryProgress, ret
   );
 }
 
+function ArchiveConfirmation({ name, value, onChange, disabled }) {
+  return <>
+    <Notice tone="red">将永久删除本次部署的配置、资源、日志及内置数据库。其他部署、外部数据库和备份库不受影响。</Notice>
+    <Field label={`输入“${name}”确认`} value={value} disabled={disabled}
+      autoComplete="off" onChange={(event) => onChange(event.target.value)} />
+  </>;
+}
+
+function ArchiveResult({ task }) {
+  if (task.archiveState === "untracked")
+    return <Notice tone="amber">无法确认归档归属，已保留数据。</Notice>;
+  if (task.archiveState === "removed" || task.archiveState === "absent")
+    return <Notice>
+      {task.archiveState === "removed" ? "本次卸载归档已清理。" : "原归档已不存在。"}
+      {task.archiveClearedAt && task.state === "failed" && "卸载时清理失败，后续已处理。原记录保留在日志中。"}
+    </Notice>;
+  if (!task.canCleanArchive)
+    return <Notice tone="amber">原服务器登记已变化，无法从此处清理归档。</Notice>;
+  if (task.archiveState === "cleanup_failed")
+    return <Notice tone="red">服务已卸载，清理未完成。{task.archiveDetail} 可单独重试清理。</Notice>;
+  return <Notice>安装数据已在原服务器归档。确认不再需要后可清理。</Notice>;
+}
+
+function ArchiveCleanupDialog({ task, onClose, onRefresh }) {
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const form = useId();
+  const ready = name === task.targetName && password && !busy && task.canCleanArchive;
+  const submit = async (event) => {
+    event.preventDefault();
+    if (submitting.current || !ready) return;
+    submitting.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await post(`/tasks/${task.id}/cleanup-archive`, { password, confirmTargetName: name });
+      await onRefresh();
+      onClose();
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setPassword("");
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+  return <Modal title="清理卸载归档" wide={false} onClose={onClose} busy={busy}
+    footer={<OperationFooter busyLabel={busy && "正在核对并清理归档"}>
+      <Button disabled={busy} onClick={onClose}>取消</Button>
+      <Button className="button cleanup-confirm" type="submit" form={form} disabled={!ready}>永久删除</Button>
+    </OperationFooter>}>
+    <Facts rows={[["原实例", [task.targetName, task.version].filter(Boolean).join(" · ")],
+      ["服务器", task.host], ["卸载时间", new Date(task.endedAt).toLocaleString("zh-CN", { hour12: false })]]} />
+    <form id={form} onSubmit={submit}>
+      <ArchiveConfirmation name={task.targetName} value={name} onChange={setName} disabled={busy} />
+      <Field label="运维中心 admin 密码" type="password" value={password} disabled={busy}
+        autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} />
+    </form>
+    <ErrorNotice error={error} />
+  </Modal>;
+}
+
 export function TaskDialog({
   task,
   state,
@@ -1021,6 +1101,7 @@ export function TaskDialog({
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
   const rehearsal = task.restorePurpose === "rehearsal";
   const port = task.targetInstanceSnapshot?.port;
   const running = taskInProgress(task);
@@ -1088,8 +1169,12 @@ export function TaskDialog({
   const showAdminSave = currentChange && task.kind === "migrate" && registeredTarget?.usesMigratedAdmin
     && registeredTarget.canSaveDataEaseAdmin;
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
-  const contextActions = (canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
+  if (cleaning && task.canCleanArchive)
+    return <ArchiveCleanupDialog task={task} onRefresh={onRefresh} onClose={() => setCleaning(false)} />;
+  const contextActions = (task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
+      {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
+        onClick={() => setCleaning(true)}>清理卸载归档</Button>}
       {recovering && <Button onClick={() => onOpenTask(activeTargetTask.id)}>查看恢复进度</Button>}
       {restored && !recovering && <Button onClick={() => onOpenTask(restored.id)}>查看还原任务</Button>}
       {canRecover && (
@@ -1155,7 +1240,10 @@ export function TaskDialog({
           </div>
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
-            {showIssue ? (
+            {task.kind === "uninstall" && !running && task.archiveState &&
+              (task.state === "succeeded" || task.failureStage === "清理本次卸载归档") ? (
+              <ArchiveResult task={task} />
+            ) : showIssue ? (
               <TaskIssue task={task} canRecover={canRecover} target={registeredTarget} protection={protection} recoveryProgress={recoveryProgress}
                 retryingProtection={retryingProtection} blockers={blockers} resources={resources} onInspect={onInspect} />
             ) : task.error && <Notice tone="red">{task.error}</Notice>}

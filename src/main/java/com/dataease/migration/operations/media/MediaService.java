@@ -54,13 +54,57 @@ public final class MediaService {
 
     public void discardDownloadReservation(String id) throws IOException {
         if (!id.matches(UUID_PATTERN)) throw bad("下载入库标识无效");
-        if (store.find("packages",id).isPresent() || store.find("plugins",id).isPresent()) return;
+        if (store.find("packages",id).isPresent() || store.find("plugins",id).isPresent()
+                || store.find("backups", id).isPresent() || store.find("retiredBackups", id).isPresent()) return;
         ArchiveSupport.deleteTree(root.resolve(id));
     }
 
     @PostConstruct
     void resumeCleanup() {
         for (var retired : store.list("retiredMedia")) finishCleanup(text(retired.get("id")));
+        for (var retired : store.list("retiredBackups")) finishBackupCleanup(text(retired.get("id")));
+    }
+
+    // Missing files may be removed from the catalogue. Never accept an arbitrary path or symlink.
+    public Path backupForCleanup(Map<String, Object> record) throws IOException {
+        String id = text(record.get("id"));
+        boolean imported = id.matches(UUID_PATTERN);
+        if (!"backup".equals(record.get("kind")) || imported != record.containsKey("importedAt"))
+            throw bad("备份标识无效。");
+        Path path = checkedPath(record, "备份的存放位置与登记不符，请核对备份库。");
+        Path directory = imported ? root : backups;
+        if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory) || !Files.isWritable(directory)
+                || (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)))
+            throw OperationsApiException.conflict("无法安全删除备份，请检查备份库目录和写入权限。");
+        if (imported) {
+            if (store.find("packages", id).isPresent() || store.find("plugins", id).isPresent()
+                    || store.find("retiredMedia", id).isPresent())
+                throw OperationsApiException.conflict("此备份与软件包记录冲突，不能删除。");
+            if (!Files.notExists(path.getParent(), LinkOption.NOFOLLOW_LINKS)) {
+                try (var children = Files.list(path.getParent())) {
+                    if (!Files.isWritable(path.getParent()) || children.anyMatch(file -> !file.equals(path)))
+                        throw OperationsApiException.conflict("导入备份目录有其他文件或不可写，不能删除。");
+                }
+            }
+        }
+        return path;
+    }
+
+    public boolean finishBackupCleanup(String id) {
+        var retired = store.find("retiredBackups", id);
+        if (retired.isEmpty()) return true;
+        try {
+            if (store.find("backups", id).isPresent()) throw new IOException("Backup still registered");
+            Path path = backupForCleanup(retired.get());
+            Files.deleteIfExists(path);
+            if (retired.get().containsKey("importedAt")) Files.deleteIfExists(path.getParent());
+            store.remove("retiredBackups", id);
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("备份 {} 文件未清理完毕，服务重启后重试", id);
+            return false;
+        }
     }
 
     public boolean finishCleanup(String id) {
@@ -117,6 +161,7 @@ public final class MediaService {
     /** A reserved file has no published record. Only the transfer that holds its ID may write it. */
     public Path downloadTarget(String id) throws IOException {
         if (!id.matches(UUID_PATTERN) || store.find("packages",id).isPresent() || store.find("plugins",id).isPresent()
+                || store.find("backups", id).isPresent() || store.find("retiredBackups", id).isPresent()
                 || store.find("retiredMedia",id).isPresent())
             throw bad("该下载的入库标识已被使用，请重新下载。");
         Path directory = root.resolve(id);
@@ -766,7 +811,7 @@ public final class MediaService {
      * Only exact, server-generated artifact locations can be opened; vault keys are outside both
      * namespaces.
      */
-    public Path getPath(Map<String, Object> record) throws IOException {
+    private Path checkedPath(Map<String, Object> record, String mismatch) {
         String id = text(record.get("id"));
         Path expected;
         if (id.matches(UUID_PATTERN)) expected = root.resolve(id).resolve("artifact");
@@ -779,13 +824,18 @@ public final class MediaService {
         } catch (InvalidPathException exception) {
             throw bad("介质记录路径无效");
         }
-        boolean backup = id.startsWith("BK-") || "backup".equals(record.get("kind"));
+        if (!expected.equals(declared) || Files.isSymbolicLink(expected) || Files.isSymbolicLink(expected.getParent()))
+            throw bad(mismatch);
+        return expected;
+    }
+
+    public Path getPath(Map<String, Object> record) throws IOException {
+        boolean backup = text(record.get("id")).startsWith("BK-") || "backup".equals(record.get("kind"));
         String type = backup ? "备份" : "plugin".equals(record.get("kind")) ? "插件包" : "离线包";
         String version = text(record.get("version"));
         String label = type + (version.matches("v?[23]\\.\\d+\\.\\d+") ? " " + version + " " : "");
         String action = backup ? "请在备份详情重新校验。" : "请在软件包管理中重新校验或上传。";
-        if (!expected.equals(declared) || Files.isSymbolicLink(expected) || Files.isSymbolicLink(expected.getParent()))
-            throw bad(label + "的存放位置与登记不符。" + action);
+        Path expected = checkedPath(record, label + "的存放位置与登记不符。" + action);
         if (Files.notExists(expected, LinkOption.NOFOLLOW_LINKS))
             throw bad("运维中心找不到" + label.stripTrailing() + "。" + action);
         if (!Files.isRegularFile(expected, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(expected))

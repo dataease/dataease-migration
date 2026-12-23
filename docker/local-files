@@ -101,8 +101,10 @@ case "$action" in
     archive)
         real_dir .ops-install-claim
         archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
+        mkdir -- "$archive/${root##*/}"
         shopt -s dotglob nullglob
-        mv -- "$root"/* "$archive/"
+        mv -- "$root"/* "$archive/${root##*/}/"
+        /usr/local/sbin/de-uninstall-archive seal mounted "$root" "${archive##*-}" || printf 'untracked\n'
         ;;
     *) exit 1 ;;
 esac

@@ -25,6 +25,27 @@ export function canRebuildFromBackup(backup) {
 
 export const backupInstanceId = (backup) => backup?.currentInstanceId ?? backup?.instanceId;
 
+// Source affiliation is independent of both file verification and available restore destinations.
+export function backupOrigin(backup, instances) {
+  if (backup.importedAt) return { group: "导入备份", detail: "导入于 " + date(backup.importedAt) };
+  const current = instances.find((item) => item.id === backupInstanceId(backup));
+  if (backup.currentInstanceDeployment && current && current.status !== "未安装") {
+    return { group: "当前部署", detail: current.id !== backup.instanceId
+      ? "原部署已重新接入，现为 " + current.name : current.name };
+  }
+  const detail = !current ? "当前未关联原实例"
+    : current.status === "未安装" ? "来源服务器当前未安装 DataEase" : "当前安装与原部署不匹配";
+  return { group: "历史部署", detail };
+}
+
+export function backupPurpose(backup, task) {
+  if (!task || backup.importedAt) return "";
+  if (task.kind === "migrate" && task.sourceBackupId === backup.id) return "迁移源端保护";
+  if (task.targetResourceBackupId === backup.id) return "还原前资源保护";
+  if (task.targetBackupId !== backup.id) return "";
+  return { migrate: "迁移目标保护", upgrade: "升级前保护", restore: "还原前保护", plugin: "插件安装前保护" }[task.kind] || "";
+}
+
 // Keep the stored status stable for older records and distinguish it from a different restore target.
 export const backupStatusLabel = (status) => status === "版本不一致" ? "备份内版本冲突" : status;
 
