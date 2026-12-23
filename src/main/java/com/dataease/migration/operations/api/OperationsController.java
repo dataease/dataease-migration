@@ -9,6 +9,7 @@ import com.dataease.migration.operations.media.ArchiveSupport;
 
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.InputStreamResource;
@@ -112,7 +113,14 @@ public final class OperationsController {
     public ResponseEntity<Map<String, Object>> uninstall(@PathVariable String id,
             @RequestBody Map<String, Object> input, HttpServletRequest request) throws Exception {
         authentication.requirePassword(adminPassword(input), request);
-        return ResponseEntity.accepted().body(operations.uninstall(id));
+        return ResponseEntity.accepted().body(operations.uninstall(id, input));
+    }
+
+    @PostMapping("/tasks/{id}/cleanup-archive")
+    public Map<String, Object> cleanupArchive(@PathVariable String id,
+            @RequestBody Map<String, Object> input, HttpServletRequest request) throws Exception {
+        authentication.requirePassword(adminPassword(input), request);
+        return operations.cleanupArchive(id, input);
     }
 
     @PostMapping("/instances/{id}/initial-admin")
@@ -393,9 +401,23 @@ public final class OperationsController {
         return operations.verifyBackup(id);
     }
 
+    @PostMapping("/backups/cleanup")
+    public Map<String, Object> cleanupBackups(@RequestBody Map<String, Object> input, HttpServletRequest request)
+            throws Exception {
+        authentication.requirePassword(adminPassword(input), request);
+        return operations.cleanupBackups(input);
+    }
+
     @GetMapping("/backups/{id}/download")
-    public ResponseEntity<Resource> downloadBackup(@PathVariable String id) throws Exception {
-        return download(operations.backupPath(id));
+    public void downloadBackup(@PathVariable String id, HttpServletResponse response) throws Exception {
+        operations.downloadBackup(id, file -> {
+            response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
+            response.setHeader(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                    .filename(file.getFileName().toString(), StandardCharsets.UTF_8).build().toString());
+            response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+            response.setContentLengthLong(Files.size(file));
+            Files.copy(file, response.getOutputStream());
+        });
     }
 
     @PostMapping("/plans")

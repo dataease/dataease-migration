@@ -148,16 +148,26 @@ public final class OperationsStore {
     /** Atomically retire the whole selection before deleting any files. The IDs also
      * serve as a durable cleanup queue if the process is interrupted after commit. */
     public synchronized void retireMedia(List<String> ids) {
+        retire(ids, false, List.of());
+    }
+
+    public synchronized void retireBackups(List<String> ids, List<Map<String, Object>> linkedTasks) {
+        retire(ids, true, linkedTasks);
+    }
+
+    private void retire(List<String> ids, boolean backups, List<Map<String, Object>> linkedTasks) {
+        String kind = backups ? "备份" : "软件包";
+        String sql = backups
+                ? "UPDATE operations_records SET collection = 'retiredBackups' WHERE collection = 'backups' AND id = ?"
+                : "UPDATE operations_records SET collection = 'retiredMedia' WHERE collection IN ('packages','plugins') AND id = ?";
         try {
             database.setAutoCommit(false);
-            try (PreparedStatement update = database.prepareStatement("""
-                    UPDATE operations_records SET collection = 'retiredMedia'
-                    WHERE collection IN ('packages','plugins') AND id = ?
-                    """)) {
+            try (PreparedStatement update = database.prepareStatement(sql)) {
+                for (var task : linkedTasks) put("tasks", String.valueOf(task.get("id")), task);
                 for (String id : ids) {
                     update.setString(1, id);
                     if (update.executeUpdate() != 1)
-                        throw OperationsApiException.conflict("软件包已变化，请刷新后重新选择。");
+                        throw OperationsApiException.conflict(kind + "已变化，请刷新后重新选择。");
                 }
                 database.commit();
             } catch (SQLException | RuntimeException failure) {
@@ -167,7 +177,7 @@ public final class OperationsStore {
                 database.setAutoCommit(true);
             }
         } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot retire software packages", failure);
+            throw new IllegalStateException("Cannot retire library records", failure);
         }
     }
 

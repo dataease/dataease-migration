@@ -182,6 +182,29 @@ func deploymentAccess(dir string, resources bool) error {
 // path or a command. Database files retain the ownership expected by MySQL.
 var fileLocks = map[string]*sync.Mutex{"v2": {}, "v3": {}}
 
+// A receipt identifies one completed archive. The privileged helper independently
+// verifies the marker and the original mount, never a path supplied by the JVM.
+var archiveReceipt = regexp.MustCompile(`^[A-Za-z0-9]{8}\.[0-9a-f-]{36}$`)
+
+func unusedArchive(receipt string) bool {
+	if !archiveReceipt.MatchString(receipt) {
+		return false
+	}
+	dir := "/opt/dataease-operations/.dataease-uninstalled-" + receipt[:8]
+	var items []struct{ Mounts []struct{ Source string } }
+	if !inspect("containers/json?all=1", &items) {
+		return false
+	}
+	for _, item := range items {
+		for _, m := range item.Mounts {
+			if m.Source == dir || strings.HasPrefix(m.Source, dir+"/") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func localFiles(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) != 5 || roots[parts[3]] == "" || r.Method != "POST" {
@@ -192,6 +215,27 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 	lock := fileLocks[parts[3]]
 	lock.Lock()
 	defer lock.Unlock()
+	if receipt, ok := strings.CutPrefix(action, "purge-"); ok {
+		if unusedArchive(receipt) {
+			cmd := exec.Command("/usr/local/sbin/de-uninstall-archive", "purge", "mounted", dir, receipt)
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			if output, err := cmd.Output(); err == nil {
+				w.Write(output)
+				return
+			} else if exit, ok := err.(*exec.ExitError); ok {
+				switch exit.ExitCode() {
+				case 41:
+					fmt.Fprint(w, "unexpected-files")
+					return
+				case 42:
+					fmt.Fprint(w, "mounted")
+					return
+				}
+			}
+		}
+		refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
+		return
+	}
 	switch action {
 	case "deployment", "resources":
 		if deploymentAccess(dir, action == "resources") == nil {

@@ -43,6 +43,7 @@ RUN apk add --no-cache bash tar sed docker-cli docker-cli-compose curl iproute2 
 COPY --from=agent-build /de-host-agent /usr/local/sbin/de-host-agent
 COPY --chmod=0755 src/main/resources/operations/migration-dectl.sh /usr/local/sbin/de-migration-dectl
 COPY --chmod=0700 docker/local-files /usr/local/sbin/de-local-files
+COPY --chmod=0700 src/main/resources/operations/uninstall-archive.sh /usr/local/sbin/de-uninstall-archive
 COPY --chmod=0755 docker/setup-code /usr/local/bin/setup-code
 
 COPY --from=application-build /build/target/dataease-migration-${APP_VERSION}.jar /opt/apps/app.jar

@@ -2288,7 +2288,43 @@ public class ExecutionService {
         return app;
     }
 
-    public void uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+    private static final String ARCHIVE_RECEIPT = "[a-zA-Z0-9]{8}\\.[0-9a-f-]{36}";
+
+    private String archiveCommand(String action, String root, String receipt) throws Exception {
+        try (var script = getClass().getResourceAsStream("/operations/uninstall-archive.sh")) {
+            if (script == null) throw new IllegalStateException("缺少卸载归档程序。");
+            return "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
+                    + " archive " + action + " host " + quote(root) + " " + quote(receipt);
+        }
+    }
+
+    // Only the task can supply the receipt and original root. Recheck the live engine
+    // even if this server has since been reused for another DataEase installation.
+    public String purgeArchive(Map<String, Object> original, Map<String, Object> server,
+            Map<String, String> credentials, String receipt) throws Exception {
+        if (!receipt.matches(ARCHIVE_RECEIPT)
+                || !Objects.equals(original.get("connection"), server.get("connection"))
+                || !hostIdentity(server, credentials).equals(original.get("hostIdentity")))
+            throw new IllegalStateException("卸载时的服务器或 Docker 环境已变化，不能清理。");
+        String root = path(text(original, "path", ""));
+        var connection = new LinkedHashMap<>(server);
+        connection.put("path", root);
+        String command = managedLocal(connection) ? localFiles(connection, "purge-" + receipt)
+                : archiveCommand("purge", root, receipt);
+        String result;
+        try {
+            result = host.capture(connection, credentials, command).strip();
+        } catch (CommandFailure failure) {
+            if (failure.exitCode() == 41) return "unexpected-files";
+            if (failure.exitCode() == 42) return "mounted";
+            throw failure;
+        }
+        if (!Set.of("removed", "absent", "unexpected-files", "mounted").contains(result))
+            throw new IllegalStateException("未能确认归档清理结果。");
+        return result;
+    }
+
+    public String uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
         byte[] program = vendorDectlProgram();
         String expected = sha256(program);
         String mysqlOnly = validateUninstall(i, c, expected);
@@ -2296,6 +2332,8 @@ public class ExecutionService {
         String script = root + "/bin/dectl";
         boolean community = ComposeManager.managedCommunity(i);
         String staged = root + (community ? "/.ops-install-claim/" : "/bin/") + ".dectl-" + UUID.randomUUID();
+        String prefix = "归档目录: " + Path.of(root).getParent().resolve(".dataease-uninstalled-");
+        List<String> suffixes = new ArrayList<>();
         Path local = Files.createTempFile("deops-uninstall-", ".sh");
         try {
             Files.write(local, program);
@@ -2305,13 +2343,17 @@ public class ExecutionService {
                     + " && chmod 700 " + quote(staged) + (community ? "" : " && mv -fT -- " + quote(staged) + " " + quote(script))
                     + " && printf '%s\\n' " + quote(project) + " | " + quote(community ? staged : script) + " uninstall"
                     + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : ""),
-                    line -> { if (line.startsWith("已清理 ")) log.accept(line); });
+                    line -> {
+                        if (line.startsWith("已清理 ")) log.accept(line);
+                        if (line.startsWith(prefix)) suffixes.add(line.substring(prefix.length()));
+                    });
         } finally {
             Files.deleteIfExists(local);
         }
         boolean mounted = HostCommands.managedLocal(i);
+        String receipt = "";
         if (mounted) {
-            host.capture(i, c, HostCommands.localFiles(i, "archive"));
+            receipt = host.capture(i, c, localFiles(i, "archive")).strip();
             host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
         }
         String removed = mounted ? "contents=$(ls -A -- " + quote(root) + ") && test -z \"$contents\""
@@ -2322,7 +2364,18 @@ public class ExecutionService {
         if (!hostIdentity(i, c).equals(i.get("hostIdentity")))
             throw new IllegalStateException("卸载后未能确认原 Docker 服务，请检查目标机。");
         host.run(i, c, COMPOSE + " version --short", line -> {});
-        log.accept("已核对 Docker 与 Compose。仅清理本次卸载容器独占的镜像，历史升级或回退镜像可能仍保留。请确认无其他项目或回退需求后再清理。");
+        log.accept("Docker 与 Compose 仍可用，保留共享镜像和其他部署。");
+        if (!mounted && suffixes.size() == 1 && suffixes.get(0).matches("[a-zA-Z0-9]{8}")) {
+            try {
+                receipt = host.capture(i, c, archiveCommand("seal", root, suffixes.get(0))).strip();
+            } catch (Exception failure) {
+                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                // The service has already been removed. Never retry teardown or guess a directory.
+            }
+        }
+        if (receipt.matches(ARCHIVE_RECEIPT)) return receipt;
+        log.accept("未取得归档归属凭据。已保留数据，不能自动清理。");
+        return "";
     }
 
     private void requireSeparateDockerPaths(
