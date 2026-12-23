@@ -16,7 +16,10 @@ import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.converter.ResourceRegionHttpMessageConverter;
+import org.springframework.http.server.ServletServerHttpResponse;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -188,8 +191,9 @@ public final class OperationsController {
     }
 
     @GetMapping("/tasks/{id}")
-    public Map<String, Object> task(@PathVariable String id) {
-        return operations.task(id);
+    public Map<String, Object> task(@PathVariable String id,
+            @RequestParam(value = "logFrom", required = false) Long logFrom) {
+        return operations.task(id, logFrom);
     }
 
     @PostMapping("/tasks/{id}/abort")
@@ -249,8 +253,33 @@ public final class OperationsController {
     }
 
     @GetMapping("/packages/{id}/download")
-    public ResponseEntity<Resource> downloadPackage(@PathVariable String id) throws Exception {
-        return download(operations.packagePath(id));
+    public void downloadPackage(@PathVariable String id, HttpServletRequest request, HttpServletResponse response)
+            throws Exception {
+        operations.downloadPackage(id, (file, fileName) -> {
+            long size = Files.size(file);
+            response.setHeader(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                    .filename(fileName, StandardCharsets.UTF_8).build().toString());
+            response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+            response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+            String range = request.getHeader(HttpHeaders.RANGE);
+            if (range == null || range.isBlank() || "HEAD".equals(request.getMethod())) {
+                response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
+                response.setContentLengthLong(size);
+                if (!"HEAD".equals(request.getMethod())) Files.copy(file, response.getOutputStream());
+            } else {
+                // Preserve Spring MVC's partial downloads while writing within the read lease.
+                var output = new ServletServerHttpResponse(response);
+                try {
+                    var regions = HttpRange.toResourceRegions(HttpRange.parseRanges(range), new FileSystemResource(file));
+                    response.setStatus(HttpStatus.PARTIAL_CONTENT.value());
+                    new ResourceRegionHttpMessageConverter().write(regions, MediaType.APPLICATION_OCTET_STREAM, output);
+                } catch (IllegalArgumentException invalid) {
+                    response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes */" + size);
+                    response.setStatus(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value());
+                }
+            }
+            response.flushBuffer();
+        });
     }
 
     @PostMapping(value = "/backups/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -435,19 +464,5 @@ public final class OperationsController {
     public ResponseEntity<Void> removePlan(@PathVariable String id) {
         operations.removePlan(id);
         return ResponseEntity.noContent().build();
-    }
-
-    private ResponseEntity<Resource> download(Path file) throws Exception {
-        return ResponseEntity.ok()
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .header(
-                        HttpHeaders.CONTENT_DISPOSITION,
-                        ContentDisposition.attachment()
-                                .filename(file.getFileName().toString(), StandardCharsets.UTF_8)
-                                .build()
-                                .toString())
-                .header(HttpHeaders.CACHE_CONTROL, "no-store")
-                .contentLength(Files.size(file))
-                .body(new FileSystemResource(file));
     }
 }

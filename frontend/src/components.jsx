@@ -25,7 +25,7 @@ export const statusLabel = (status) => status === "待验收" ? "待处理" : st
 
 // A completed inspection can still report an unhealthy instance.
 export const taskResult = (task) =>
-  task.kind === "check" && task.status === "成功" && task.report?.checks?.some((check) => check.status !== "passed")
+  task.kind === "check" && task.status === "成功" && (task.needsAttention || task.report?.checks?.some((check) => check.status !== "passed"))
     ? "关注"
     : statusLabel(task.status);
 

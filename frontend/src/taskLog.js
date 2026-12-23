@@ -5,6 +5,14 @@ const boundaryLabel = { passed: "完成", completed: "完成", failed: "失败",
 const healthStage = "检查应用、数据库与资源";
 const acceptanceStages = new Set(["自动核验验收条件", "核验应用、数据库与自动任务", "切换前复核运行条件"]);
 
+// Cursors and stage anchors are absolute. Drop lines trimmed by the server
+// even when the requested cursor is still inside the retained window.
+export function mergeTaskDetail(previous, next) {
+  if (!previous || next.logFrom === next.logOffset || next.id !== previous.id) return next;
+  const kept = previous.logs.slice(next.logOffset - previous.logOffset);
+  return { ...next, logs: kept.concat(next.logs) };
+}
+
 export function stageTitle(stage) {
   return stage.title || stage.name || "";
 }
@@ -56,6 +64,13 @@ export function failureSummary(task) {
 // Keep the original failure in the log, but only suggest the action still relevant now.
 export function recoveryGuide(task, { backup, canRecover, recoveryProgress, target }) {
   if (task.state === "reconciliation_required") {
+    const reconciliation = task.reconciliation;
+    if (reconciliation?.status === "blocked" && reconciliation.diagnostic)
+      return { summary: task.error || reconciliation.diagnostic.reason, action: reconciliation.diagnostic.advice };
+    if (task.kind === "uninstall") return {
+      summary: "卸载中断，实例仍锁定。",
+      action: "请确认原服务器上没有遗留的卸载进程，再点击「核查执行状态」。核查不会删除归档。",
+    };
     const interrupted = task.interruptedStage || task.currentStage;
     const upgrade = task.kind === "upgrade";
     return {

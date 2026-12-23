@@ -2324,6 +2324,28 @@ public class ExecutionService {
         return result;
     }
 
+    // Reconciliation must never run Compose from an archived installation or infer removal
+    // from a missing folder alone. The caller has already revalidated the original machine.
+    public boolean verifyUninstalled(Map<String, Object> i, Map<String, String> c) throws Exception {
+        String project = text(i, "composeProject", "");
+        if (!project.matches("[a-z0-9][a-z0-9_-]*") || !hostIdentity(i, c).equals(i.get("hostIdentity")))
+            throw OperationDiagnostic.failure("核对卸载目标", "Docker 主机和 Compose 项目",
+                    "Docker 服务或 Compose 项目与卸载前不一致。", "请检查当前 Docker 服务是否属于原主机，项目名是否与原部署一致。");
+        String root = quote(path(text(i, "path", "")));
+        String removed = managedLocal(i)
+                ? "contents=$(ls -A -- " + root + ") && test -z \"$contents\""
+                : "test -x " + quote(Path.of(path(text(i, "path", ""))).getParent().toString()) + " && test ! -e " + root;
+        String result = host.capture(i, c, "test ! -L " + root + " || exit 1; "
+                + "remaining=$(docker ps -aq --filter " + quote("label=com.docker.compose.project=" + project)
+                + ") || exit 1; if test -n \"$remaining\"; then printf present; "
+                + "elif " + removed + "; then printf removed; else printf incomplete; fi");
+        if ("present".equals(result)) return false;
+        if (!"removed".equals(result)) throw OperationDiagnostic.failure("核对卸载结果", "核对项目容器和安装目录",
+                "项目容器已移除，安装目录仍有内容或无法读取。", "请核对原服务器上的卸载进程和归档状态。");
+        host.run(i, c, COMPOSE + " version --short", line -> {});
+        return true;
+    }
+
     public String uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
         byte[] program = vendorDectlProgram();
         String expected = sha256(program);

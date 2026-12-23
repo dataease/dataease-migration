@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /** Embedded store for one operations process. Keep collection order across updates and restarts. */
@@ -49,9 +50,22 @@ public final class OperationsStore {
     }
 
     public synchronized List<Map<String, Object>> list(String collection) {
+        return readList(collection, "SELECT payload FROM operations_records WHERE collection = ? ORDER BY sequence");
+    }
+
+    // Never put these projections back into the store. Keep log lines out of the
+    // Java object graph when polling the dashboard, including for legacy records.
+    public synchronized List<Map<String, Object>> taskIndex() {
+        return readList("tasks", """
+                SELECT json_set(json_remove(payload, '$.logs'), '$.logEnd',
+                    coalesce(json_extract(payload, '$.logOffset'), 0) + coalesce(json_array_length(payload, '$.logs'), 0))
+                FROM operations_records WHERE collection = ? ORDER BY sequence
+                """);
+    }
+
+    private List<Map<String, Object>> readList(String collection, String sql) {
         requireCollection(collection);
-        try (PreparedStatement query = database.prepareStatement(
-                "SELECT payload FROM operations_records WHERE collection = ? ORDER BY sequence")) {
+        try (PreparedStatement query = database.prepareStatement(sql)) {
             query.setString(1, collection);
             try (ResultSet rows = query.executeQuery()) {
                 List<Map<String, Object>> records = new ArrayList<>();
@@ -294,16 +308,19 @@ public final class OperationsStore {
         }
     }
 
-    public synchronized void removeInstance(String id, String connectionReference, Map<String, Object> replacement) {
+    public synchronized void removeInstances(Set<String> ids, Set<String> connectionReferences,
+            Map<String, Object> replacement) {
         try {
             database.setAutoCommit(false);
             try {
-                if (replacement.isEmpty()) remove("instances", id);
-                else put("instances", id, replacement);
+                for (String id : ids) {
+                    if (id.equals(replacement.get("id"))) put("instances", id, replacement);
+                    else remove("instances", id);
+                }
                 for (String collection : List.of("plans", "healthPlans"))
                     for (var plan : list(collection))
-                        if (id.equals(plan.get("instanceId"))) remove(collection, String.valueOf(plan.get("id")));
-                if (!connectionReference.isBlank()) put("retiredConnections", connectionReference, Map.of());
+                        if (ids.contains(plan.get("instanceId"))) remove(collection, String.valueOf(plan.get("id")));
+                for (String ref : connectionReferences) put("retiredConnections", ref, Map.of());
                 database.commit();
             } catch (SQLException | RuntimeException failure) {
                 database.rollback();

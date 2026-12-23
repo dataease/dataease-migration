@@ -74,3 +74,5 @@ java -jar target/dataease-migration-1.1.jar
 在包含 `plugins/` 的目录运行 JAR，或用 `MIGRATION_PLUGINS_DIRECTORY` 指定插件目录。Docker 和 JAR 均通过内置 JDBC 驱动迁移 MySQL。
 
 手册源文件在 [docs/](docs/index.md)。修改 Markdown 或截图后，前端构建会自动生成 `/help.html`，Maven 发行 ZIP 同时保留 Markdown 和原图。
+
+维护者更新版本时，修改 `pom.xml` 的项目版本，再执行 `python3 docker/version.py --sync` 同步镜像、Compose 和文档。去掉 `--sync` 可仅检查一致性。

@@ -43,6 +43,17 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check release version
+        id: version
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ inputs.dockerImageTag }}
+          PUBLISH_LATEST: ${{ inputs.dockerImageTagWithLatest }}
+        run: |
+          args=(--tag "$IMAGE_TAG")
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then args+=(--latest); fi
+          version=$(python3 docker/version.py "${args[@]}")
+          echo "app=$version" >> "$GITHUB_OUTPUT"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
@@ -56,16 +67,12 @@ jobs:
       - name: Build and push image
         shell: bash
         env:
+          APP_VERSION: ${{ steps.version.outputs.app }}
           REGISTRY_HOST: ${{ secrets.ALIYUN_REGISTRY_HOST }}
           PLATFORMS: ${{ inputs.architecture }}
           IMAGE_TAG: ${{ inputs.dockerImageTag }}
           PUBLISH_LATEST: ${{ inputs.dockerImageTagWithLatest }}
         run: |
-          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error::Invalid Docker image tag"
-            exit 1
-          fi
-
           image="$REGISTRY_HOST/dataease/dataease-migration"
           tags=(--tag "$image:$IMAGE_TAG")
           if [[ "$PUBLISH_LATEST" == "true" ]]; then
@@ -73,4 +80,4 @@ jobs:
           fi
 
           docker buildx build --platform "$PLATFORMS" --provenance=false --sbom=false \
-            --no-cache "${tags[@]}" --push .
+            --build-arg "APP_VERSION=$APP_VERSION" --no-cache "${tags[@]}" --push .

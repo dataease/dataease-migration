@@ -5,15 +5,26 @@ import org.springframework.http.HttpStatus;
 public final class OperationsApiException extends RuntimeException {
     private final HttpStatus status;
     private final OperationDiagnostic diagnostic;
+    private final String loggedReference;
 
     public OperationsApiException(HttpStatus status, String message) {
         this(status, message, null);
     }
 
     public OperationsApiException(HttpStatus status, String message, OperationDiagnostic diagnostic) {
+        this(status, message, diagnostic, "");
+    }
+
+    // A workflow may already have recorded the failure together with its task.
+    public OperationsApiException(HttpStatus status, String message, OperationDiagnostic diagnostic, String loggedReference) {
         super(message);
+        this.loggedReference = loggedReference;
         this.status = status;
         this.diagnostic = diagnostic;
+    }
+
+    public String loggedReference() {
+        return loggedReference;
     }
 
     public HttpStatus status() {
