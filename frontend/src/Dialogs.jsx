@@ -1,7 +1,7 @@
 import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge, ManualLink } from "./ui";
 import { currentProtection } from "./backupProtection";
-import { mergeTaskDetail, blockedAcceptance, failureSummary, migrationImpact, recoveryGuide } from "./taskLog";
+import { mergeTaskDetail, blockedAcceptance, checkSummary, failedMigrationCheck, failureSummary, taskFailureText, migrationImpact, recoveryGuide } from "./taskLog";
 import {
   Button,
   Select,
@@ -967,7 +967,7 @@ export function BusinessComparison({ rows }) {
   );
 }
 
-function TaskIssue({ task, canRecover, target, protection, recoveryProgress, retryingProtection, blockers, resources, onInspect }) {
+function TaskIssue({ task, canRetry, canRecover, target, protection, recoveryProgress, retryingProtection, blockers, resources, onInspect }) {
   const openLogs = useContext(OpenPlatformLogs);
   const reference = task.reconciliation?.status === "blocked"
     ? task.reconciliation.diagnostic?.reference
@@ -977,22 +977,29 @@ function TaskIssue({ task, canRecover, target, protection, recoveryProgress, ret
   const checkFailed = blockers.length > 0;
   const rollbackError = !task.upgradeRecovered && task.upgradeRollbackError;
   const guide = recoveryGuide(task, { backup: protection, canRecover, recoveryProgress, target });
-  const cause = uncertain ? guide.summary : checkFailed
+  const message = uncertain ? guide.summary : checkFailed
     ? blockers.slice(0, 2).join(" ") + (blockers.length > 2 ? ` 另有 ${blockers.length - 2} 项未通过，详见日志。` : "")
-    : reason;
+    : task.portReturnBlocked || reason;
+  const failedCheck = failedMigrationCheck(task);
+  const cause = failedCheck ? taskFailureText(task, message) || "运行核验未通过。"
+    : checkFailed ? checkSummary(message) : message;
   const impact = guide || rollbackError ? ""
-    : checkFailed ? "运行核验未通过，请核对目标服务。"
     : migrationImpact(task)
-      || (task.serviceRecoveryError ? `恢复目标服务失败，${task.serviceRecoveryError}`
+      || (checkFailed ? "运行核验未通过，请核对目标服务。"
+      : task.serviceRecoveryError ? `恢复目标服务失败，${task.serviceRecoveryError}`
       : task.targetServiceRecovered ? "未写入目标数据，服务状态已恢复。"
       : task.kind === "backup" ? (task.backupId ? "备份已校验入库。" : "请核对备份是否入库。") + (task.backupServiceResult || "请核对应用状态。")
       : task.kind === "uninstall" ? "实例登记已保留，请核对容器和归档状态。"
       : task.dataChanged ? "目标已发生变更，未自动回退。" : "");
-  const next = guide ? guide.action : rollbackError ? (canRecover
+  const next = checkFailed && canRetry
+    ? blockers.some(item => item.includes("截图服务（api）未运行"))
+      ? "检查截图服务的启动日志，恢复服务后点击「重新核验」。"
+      : "按日志修复未通过的检查项后，点击「重新核验」。"
+    : guide ? guide.action : rollbackError ? (canRecover
       ? "排除回退故障后，点击「还原目标保护备份」。" : "请在实例管理中核对当前状态。")
-    : checkFailed ? blockers.some(item => item.includes("截图服务（api）未运行"))
-      ? "检查截图服务的启动日志，恢复服务后重新核验。"
-      : "按日志处理未通过的检查项后重试。"
+    : failedCheck && task.sameHostMigration
+      ? "先核对两端服务和端口，停写并保留新增数据。" + (canRecover
+        ? "目标保护备份仅用于恢复迁移前的 V3。" : "")
     : canRecover
       ? retryingProtection ? "排除故障后可重试还原原任务的保护备份。" : "如需回退，点击「还原目标保护备份」。"
       : task.incompleteDeployment ? "如需重试，先在实例详情中卸载本次未完成的部署。"
@@ -1001,6 +1008,7 @@ function TaskIssue({ task, canRecover, target, protection, recoveryProgress, ret
       : task.dataChanged && task.currentTarget === false ? "当前部署已变化，请核对实例和恢复点。"
       : task.dataChanged && !task.upgradeRecovered && target && !target.recoveryRequired ? "当前状态见实例管理。"
       : task.dataChanged ? "请先核对目标和保护备份，避免重复覆盖。" : "";
+  const diagnosticAdvice = !guide && !failedCheck && !checkFailed && !rollbackError && advice;
   return (
     <section className="migration-issue" role="alert" aria-label="任务失败诊断">
       <div className="migration-issue-head">
@@ -1014,9 +1022,9 @@ function TaskIssue({ task, canRecover, target, protection, recoveryProgress, ret
       </div>
       {impact && <div><b>影响</b>{impact}</div>}
       {uncertain && task.upgradeRollbackError && reason && <div><b>升级失败原因</b>{reason}</div>}
-      {guide && !uncertain && <div><b>恢复</b>{guide.summary}</div>}
+      {guide && !uncertain && guide.summary !== cause && <div><b>恢复</b>{guide.summary}</div>}
       {rollbackError && !uncertain && !recoveryProgress && !task.interruptedStage && <div><b>回退失败</b>{rollbackError}</div>}
-      {(next || (!guide && advice)) && <div><b>建议</b>{!guide && !checkFailed && !rollbackError && advice}{next}</div>}
+      {(next || diagnosticAdvice) && <div><b>建议</b>{diagnosticAdvice}{next}</div>}
     </section>
   );
 }
@@ -1162,7 +1170,7 @@ function TaskDialogContent({
   const running = taskInProgress(task);
   const uninstalling = state.tasks.some((item) => item.kind === "uninstall" && item.targetId === task.targetId
     && ["queued", "running", "reconciliation_required", "reconciling"].includes(item.state));
-  const awaitingDecision = task.status === "待验收" && !uninstalling;
+  const awaitingDecision = task.state === "pending_acceptance" && task.status === "待验收" && !uninstalling;
   const registeredTarget = task.currentTarget === false ? null
     : state.instances.find((item) => item.id === task.targetId);
   const currentChange = registeredTarget?.latestChangeTaskId === task.id;
@@ -1192,7 +1200,11 @@ function TaskDialogContent({
     : task;
   const protectionId = protectionTask?.targetBackupId || protectionTask?.protectionBackups?.targetId;
   const protection = state.backups.find((item) => item.id === protectionId);
-  const canRecover = !activeTargetTask && protectionTask && currentProtection(state, protectionTask.id, registeredTarget, protection);
+  const failedCheck = failedMigrationCheck(task);
+  const needsPortCheck = task.portReturnBlocked || task.canReturnPort || task.portReturnPending
+    || (failedCheck && task.sameHostMigration && ["taking_over", "taken_over"].includes(task.portPhase));
+  const canRecover = !activeTargetTask && !needsPortCheck && protectionTask
+    && currentProtection(state, protectionTask.id, registeredTarget, protection);
   const recovering = registeredTarget && protectionTask && activeTargetTask?.kind === "restore"
     && activeTargetTask.targetId === task.targetId && activeTargetTask.protectionTaskId === protectionTask.id;
   const restored = protectionTask && protectionId && state.tasks.find(item => item.kind === "restore"
@@ -1204,13 +1216,13 @@ function TaskDialogContent({
     : restored ? "已用本任务的保护备份完成还原。" : "";
   const requiresReconciliation = task.state === "reconciliation_required";
   const blockers = blockedAcceptance(task);
-  const showIssue = blockers.length > 0 || requiresReconciliation || task.state === "failed"
-    && (task.failureDiagnostic || task.failureReason || task.migrationImpact || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
+  const showIssue = blockers.length > 0 || failedCheck || requiresReconciliation || task.state === "failed"
+    && (task.failureDiagnostic || task.failureReason || task.migrationImpact || task.portReturnBlocked || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
   const resources = [];
   if (showIssue && onInspect && protection && task.kind === "upgrade")
     resources.push({ type: "backup", id: protection.id, label: "查看保护备份" });
-  if (showIssue && onInspect && task.failureStage === "复核两端保护备份") {
-    for (const [id, label] of [[task.sourceBackupId, "查看 V2 备份"], [task.targetBackupId, "查看 V3 备份"]]) {
+  if (showIssue && onInspect && (task.failureStage === "复核两端保护备份" || task.portReturnBlocked || failedCheck)) {
+    for (const [id, label] of [[task.sourceBackupId, "查看 V2 备份"], [protectionId, "查看 V3 备份"]]) {
       if (id && state.backups.some(item => item.id === id))
         resources.push({ type: "backup", id, label });
     }
@@ -1315,7 +1327,7 @@ function TaskDialogContent({
               (task.state === "succeeded" || task.failureStage === "清理本次卸载归档") ? (
               <ArchiveResult task={task} />
             ) : showIssue ? (
-              <TaskIssue task={task} canRecover={canRecover} target={registeredTarget} protection={protection} recoveryProgress={recoveryProgress}
+              <TaskIssue task={task} canRetry={retry} canRecover={canRecover} target={registeredTarget} protection={protection} recoveryProgress={recoveryProgress}
                 retryingProtection={retryingProtection} blockers={blockers} resources={resources} onInspect={onInspect} />
             ) : task.error && <Notice tone="red">{task.error}</Notice>}
             {task.kind === "backup" && task.backupAutomationNotice && (

@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef } from "react";
 import { Icon } from "./ui";
-import { stageTitle } from "./taskLog";
+import { stageTitle, taskFailureText } from "./taskLog";
 
 const stageStatus = {
   pending: { text: "未执行" },
@@ -31,7 +31,7 @@ export function taskStageView(task, active) {
     ...stage,
     status: stage.status === "unknown" && task.reconciliation?.status === "resolved" ? "interrupted"
       : stage.status === "running" && index !== running ? "unknown" : stage.status,
-    detail: (index === running && task.currentCheck) || stage.detail || stage.message,
+    detail: (index === running && task.currentCheck) || taskFailureText(task, stage.detail || stage.message),
   }));
   return { stages, failure, focused: running >= 0 ? running : failure >= 0 ? failure : current };
 }

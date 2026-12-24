@@ -52,6 +52,7 @@ public final class OperationsService {
     private static final Set<String> INSTANCE_ENVIRONMENTS = Set.of("生产", "预发布", "测试", "开发");
     private static final String REGISTER_TARGET_STAGE = "登记并复核目标身份";
     private static final String RUNTIME_CHECK_STAGE = "核验应用、数据库与自动任务";
+    private static final String V2_REMAINS_STOPPED = "V2 应用迁移前已停止，未自动启动。";
     private static final String START_SERVICES = "启动服务并核验自动任务保护";
     private static final String EXTERNAL_SCHEMA_RECHECK = "复核外部 MySQL 身份与空库";
     private static final String STOP_SOURCE_MYSQL_STAGE = "停止原 V2 内置 MySQL";
@@ -2161,11 +2162,10 @@ public final class OperationsService {
                         }
                         log.accept("按停服前的清单启动 V2 服务并核验运行状态。");
                         execution.restoreMigrationSource(originalSource, secrets(originalSource), sourceRunningBeforeMigration, log);
-                        if (sourceRunningBeforeMigration.contains(text(originalSource, "applicationService")))
-                            setInstance(originalSource, obj("status", "运行中",
-                                    "automationCheckedAt", ""));
-                        updateCurrentStage(taskId, "已恢复迁移前运行的 V2 服务。", true);
-                        sourceRecovery = " V2 服务已恢复。";
+                        boolean started = sourceRunningBeforeMigration.contains(text(originalSource, "applicationService"));
+                        if (started) setInstance(originalSource, obj("status", "运行中", "automationCheckedAt", ""));
+                        updateCurrentStage(taskId, started ? "已恢复迁移前运行的 V2 服务。" : V2_REMAINS_STOPPED, true);
+                        sourceRecovery = started ? " V2 服务已恢复。" : " " + V2_REMAINS_STOPPED;
                     } catch (Exception recoveryFailure) {
                         failure.addSuppressed(recoveryFailure);
                         interrupted |= hasInterruptCause(recoveryFailure);
@@ -3488,7 +3488,24 @@ public final class OperationsService {
         if (!summary && pluginNotSubmitted(task) && target != null && !recoveryRequired(target)
                 && text(task, "id").equals(text(latestAcceptanceChange(target, newestTasks()), "id")))
             result.put("canVerifyPluginRuntime", true);
-        if (!summary && canReturnPort(task, target)) {
+        // Older tasks reported success even when the original service list excluded the V2 application.
+        if ("failed".equals(task.get("state")) && bool(task, "sameHostMigration")
+                && task.get("sourceRunningServices") instanceof List<?> running) {
+            String app = text(map(task, "instanceSnapshot"), "applicationService");
+            if (!app.isBlank() && !running.contains(app)) {
+                for (String field : List.of("migrationImpact", "error")) {
+                    String message = text(result, field);
+                    if (message.endsWith("V2 服务已恢复。"))
+                        result.put(field, message.substring(0, message.length() - "V2 服务已恢复。".length()) + V2_REMAINS_STOPPED);
+                }
+            }
+        }
+        var handback = summary ? PortReturn.NONE : portReturn(task, target);
+        if ((summary || !handback.reason().isBlank()) && bool(task, "portReturnPending") && result.containsKey("error"))
+            result.put("error", text(result, "error").replace("请在任务详情确认交还端口，恢复原 V2。", "请在任务详情核对端口交还条件。"));
+        if (!handback.reason().isBlank()) result.put("portReturnBlocked", handback.reason());
+        if (handback.waiting()) result.put("portReturnWaiting", true);
+        if (handback.allowed()) {
             result.put("canReturnPort", true);
             result.put("restartSource", strings(task.get("sourceRunningServices"))
                     .contains(text(map(task, "instanceSnapshot"), "applicationService")));
@@ -4037,35 +4054,53 @@ public final class OperationsService {
         task.put("duration", duration(task));
     }
 
-    private boolean canReturnPort(Map<String,Object> task, Map<String,Object> target) {
+    private record PortReturn(boolean allowed, String reason, boolean waiting) {
+        static final PortReturn READY = new PortReturn(true, "", false);
+        static final PortReturn NONE = new PortReturn(false, "", false);
+    }
+
+    private PortReturn portReturn(Map<String,Object> task, Map<String,Object> target) {
         var command = map(task, "command");
-        if (target == null || !sameHostMigration(command) || !bool(command, "takeOverPort")
-                || !bool(task, "sameHostMigration") || !bool(task, "dataChanged") || bool(task, "portReturned")
-                || !currentDeployment(target, task) || text(map(command, "config"), "port").isBlank()
+        boolean pending = "pending_acceptance".equals(task.get("state"));
+        if (!sameHostMigration(command) || !bool(command, "takeOverPort") || !bool(task, "sameHostMigration")
+                || !bool(task, "dataChanged") || bool(task, "portReturned") || text(map(command, "config"), "port").isBlank()
                 || !text(task, "instanceId").equals(text(command, "sourceId"))
-                || !text(task, "targetId").equals(text(command, "newTargetId"))) return false;
+                || !text(task, "targetId").equals(text(command, "newTargetId"))
+                || !pending && !("failed".equals(task.get("state")) && (bool(task, "portReturnPending")
+                        || "任务已终止".equals(text(task, "failureStage"))))) return PortReturn.NONE;
         var source = store.find("instances", text(task, "instanceId")).orElse(Map.of());
         var original = map(task, "instanceSnapshot");
-        if (!sameTaskDeployment(source, original) || !ExecutionService.migrationDectlPair(source, target)
-                || text(original, "port").isBlank() || !text(original, "port").equals(text(source, "port"))
-                || !bool(task, "portReturnPending") && !text(source, "port").equals(text(target, "port"))) return false;
-        if ("pending_acceptance".equals(task.get("state"))) return true;
+        if (target == null || !currentDeployment(target, task) || !sameTaskDeployment(source, original)
+                || !ExecutionService.migrationDectlPair(source, target) || text(original, "port").isBlank()
+                || !text(original, "port").equals(text(source, "port"))
+                || !bool(task, "portReturnPending") && !text(source, "port").equals(text(target, "port")))
+            return pending ? PortReturn.NONE : new PortReturn(false, "原部署或端口登记已变化，无法从旧任务交还端口。", false);
+        if (pending) return PortReturn.READY;
         // An explicit stop or an interrupted handback may already have released the task lock.
-        if (!"failed".equals(task.get("state")) || !(bool(task, "portReturnPending")
-                || "任务已终止".equals(text(task, "failureStage")))) return false;
         for (var later : newestTasks()) {
-            if (task.get("id").equals(later.get("id"))) return true;
-            if (completedOnlineBackup(later)) continue;
-            if (MUTATIONS.contains(text(later, "kind")) && (locksInstance(later, text(task,"targetId"))
-                    || locksInstance(later, text(task,"instanceId")))) return false;
+            if (task.get("id").equals(later.get("id"))) return PortReturn.READY;
+            String kind = text(later, "kind");
+            String state = text(later, "state");
+            boolean active = ACTIVE.contains(state);
+            if (completedOnlineBackup(later) || (!active && !MUTATIONS.contains(kind))
+                    || !(locksInstance(later, text(task,"targetId"))
+                    || locksInstance(later, text(task,"instanceId")))) continue;
+            String reason = switch (state) {
+                case "pending_acceptance" -> " 待验收，请先在任务中心处理该任务。";
+                case "reconciliation_required" -> " 状态待确认，请先在任务中心核查该任务的执行状态。";
+                default -> active ? " 尚未结束，请稍后刷新。" : " 可能已改变部署或服务状态，不能直接交还端口。";
+            };
+            return new PortReturn(false, "后续任务「" + label(kind, map(later, "command")) + "」" + text(later, "id")
+                    + reason, active);
         }
-        return false;
+        return PortReturn.NONE;
     }
 
     private synchronized Map<String,Object> returnPort(String id, Map<String,Object> input) {
         var task = store.get("tasks", id);
-        var target = store.get("instances", text(task, "targetId"));
-        if (!canReturnPort(task, target)) throw conflict("迁移或部署状态已变化，请刷新任务。");
+        var target = store.find("instances", text(task, "targetId")).orElse(null);
+        var handback = portReturn(task, target);
+        if (!handback.allowed()) throw conflict(handback.reason().isBlank() ? "迁移或部署状态已变化，请刷新任务。" : handback.reason());
         if (!bool(input,"writesStopped") || text(target,"name").isBlank()
                 || !text(target,"name").equals(text(input,"confirmTargetName")))
             throw bad("请确认 V3 已停写并输入完整目标名称。");
@@ -4903,7 +4938,7 @@ public final class OperationsService {
         try {
             var latest = runAcceptanceChecks(id, target, task, RUNTIME_CHECK_STAGE, initial ? 95 : 10, justRegistered);
             updateTask(id, obj("acceptance", checkedAcceptance(task, latest), "liveChecks", List.of()));
-            if (latest.isEmpty()) throw conflict("未收到运行核验结果，请重新核验。");
+            if (latest.isEmpty()) throw conflict("未收到运行核验结果。");
             if (!passed(latest)) throw conflict(firstBlocked(latest));
             if (switchDectlAfterMigration(task)) {
                 var source = store.get("instances", text(task, "instanceId"));
