@@ -106,8 +106,15 @@ public class DatabaseArchive {
                         }
                     });
         } catch (SQLException | RuntimeException failure) {
-            route.close();
-            throw failure;
+            try {
+                if (failure instanceof SQLException sql && route.forward() != null
+                        && sql.getSQLState() != null && sql.getSQLState().startsWith("08")
+                        && route.forward().administrativelyProhibited())
+                    throw HostCommands.forwardingDenied("内置 MySQL 端口", 3306).asSqlFailure(sql);
+                throw failure;
+            } finally {
+                route.close();
+            }
         }
     }
 

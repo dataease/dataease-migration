@@ -194,7 +194,7 @@ func unusedArchive(suffix string) bool {
 	}
 	for _, item := range items {
 		for _, m := range item.Mounts {
-			if m.Source == dir || strings.HasPrefix(m.Source, dir+"/") {
+			if m.Source == dir || m.Source == dir+".purging" || strings.HasPrefix(m.Source, dir+"/") {
 				return false
 			}
 		}

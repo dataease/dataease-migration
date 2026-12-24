@@ -67,6 +67,18 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
     const reconciliation = task.reconciliation;
     if (reconciliation?.status === "blocked" && reconciliation.diagnostic)
       return { summary: task.error || reconciliation.diagnostic.reason, action: reconciliation.diagnostic.advice };
+    if (task.kind === "automation") return {
+      summary: "自动任务授权结果待核实，任务可能仍在运行。",
+      action: "确认原控制请求已结束，点击「核查执行状态」。无需停服。",
+    };
+    if (task.registrationOnly) return {
+      summary: "部署前检查中断，尚未写入目标。",
+      action: "确认原命令已结束，点击「核查执行状态」恢复原登记。无需停服。",
+    };
+    if (task.sourceOnlyRecovery) return {
+      summary: "V3 尚未部署，仅需核查源 V2。",
+      action: "确认 V2 应用已停止且无遗留进程或 SQL，保留 MySQL 运行，再点击「核查执行状态」。",
+    };
     if (task.onlineBackupInterrupted) return {
       summary: "在线备份中断，实例仍锁定。",
       action: "确认没有遗留的备份进程或 SQL 后，点击「核查执行状态」。无需停服。",

@@ -1534,6 +1534,9 @@ final class OfflineComposeInstaller {
                 log.accept("内置 MySQL 连接成功，耗时 " + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。");
                 return;
             } catch (java.sql.SQLException unavailable) {
+                var diagnostic = OperationDiagnostic.find(unavailable);
+                if (diagnostic != null && "SSH 端口转发".equals(diagnostic.step()))
+                    throw diagnostic.asFailure(unavailable);
                 if (System.nanoTime() >= nextProbe) {
                     String blocked = mysqlStartup(i, c);
                     if (!blocked.isBlank() && blocked.equals(waitingForUserSwitch))

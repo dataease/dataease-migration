@@ -1101,6 +1101,7 @@ export default function Workflow({
             )}
             {kind === "backup" && (
               <>
+                {source?.recoveryRequired && <Notice tone="amber">实例待恢复。手动备份将标记为故障期间副本，不替换原备份。计划备份暂缓执行。</Notice>}
                 <Field label="备份范围">
                   <Select
                     aria-label="备份范围"
@@ -1363,6 +1364,8 @@ export default function Workflow({
                     </>
                   )}
                 <Notice tone="amber">
+                  {backup?.interruptedCopy && "此副本在任务中断后补登记，请先核对恢复点。"}
+                  {backup?.recoveryCopy && "此副本创建于故障期间，数据可能不完整。"}
                   {freshRestore ? originalEnterprise
                     ? `在目标服务器部署 ${backup.version} 企业版，再还原数据库和资源。网关使用新部署的原厂路由，自定义路由和证书需重新配置。`
                     : "在目标服务器部署匹配版本，再还原整体备份中的数据和资源。" : backup?.scope === "数据备份"

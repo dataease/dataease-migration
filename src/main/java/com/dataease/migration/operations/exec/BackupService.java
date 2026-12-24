@@ -152,12 +152,45 @@ public class BackupService {
         }
         key = Files.readAllBytes(keyPath);
         if (key.length != 32) throw new IllegalStateException("备份密钥文件无效");
+        // Recover only a verified encrypted file named by a local receipt, before
+        // clearing the temporary plaintext left by an interrupted process.
+        var deferred = new HashMap<Path, Path>();
+        for (var receipt : store.list("pendingBackups")) resumeStagedBackup(receipt, deferred);
         // The data directory process lock excludes any active job from another JVM.
         try (var entries = Files.list(root)) {
             for (Path path : entries.filter(path -> List.of(".work-", ".verify-", ".restore-", ".restore-check-", ".plugin-coverage-", ".import-", ".export-")
-                    .stream().anyMatch(prefix -> path.getFileName().toString().startsWith(prefix))).toList())
-                ArchiveSupport.deleteTree(path);
+                    .stream().anyMatch(prefix -> path.getFileName().toString().startsWith(prefix))).toList()) {
+                Path encrypted = deferred.get(path);
+                if (encrypted == null) ArchiveSupport.deleteTree(path);
+                else try (var files = Files.list(path)) {
+                    for (Path other : files.filter(file -> !file.equals(encrypted)).toList())
+                        ArchiveSupport.deleteTree(other);
+                }
+            }
         }
+    }
+
+    private void resumeStagedBackup(Map<String,Object> receipt, Map<Path, Path> deferred) {
+        String id = text(receipt, "id", ""), directory = text(receipt, "stagingDirectory", "");
+        if (!id.matches("BK-[0-9a-f-]{36}") || !directory.matches("[.]work-[0-9]+")
+                || store.find("backups", id).isPresent() || store.find("retiredBackups", id).isPresent()) return;
+        Path artifact = root.resolve(id.substring(3) + ".debackup");
+        Path staging = root.resolve(directory), file = staging.resolve(artifact.getFileName());
+        if (!artifact.toString().equals(receipt.get("artifactPath"))
+                || !Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return;
+        // Only the encrypted file may survive cleanup. A failed move is retried on the
+        // next boot. The publication check logs missing/damaged files and authenticates
+        // the ciphertext and manifest before it can become a selectable backup.
+        try {
+            if (Files.notExists(artifact, LinkOption.NOFOLLOW_LINKS)) {
+                Files.move(file, artifact, StandardCopyOption.ATOMIC_MOVE);
+                return;
+            }
+        } catch (IOException unavailable) {
+            // Keep the receipt and file together until the backup volume is usable.
+        }
+        deferred.put(staging, file);
     }
 
     void checkEnterpriseProtection(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
@@ -321,8 +354,17 @@ public class BackupService {
             record.put("artifactPath", staged.toString());
             record.put("sha256", ArchiveSupport.sha256(staged));
             record = verify(record);
-            Files.move(staged, artifact, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             record.put("artifactPath", artifact.toString());
+            var receipt = new LinkedHashMap<>(record);
+            receipt.put("stagingDirectory", temp.getFileName().toString());
+            receipt.put("deploymentId", text(i, "deploymentId", ""));
+            store.put("pendingBackups", "BK-" + id, receipt);
+            try {
+                Files.move(staged, artifact, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException failure) {
+                if (Files.notExists(artifact, LinkOption.NOFOLLOW_LINKS)) store.remove("pendingBackups", "BK-" + id);
+                throw failure;
+            }
             log.accept("备份已完成AES-GCM加密、文件清单和SHA-256校验");
             return new CreatedBackup(record, registry);
         } finally {

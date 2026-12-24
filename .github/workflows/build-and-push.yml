@@ -35,7 +35,10 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/operations-checks.yml
   build-and-push-to-aliyun-registry:
+    needs: verify
     if: inputs.registry == 'aliyun-registry'
     runs-on: ubuntu-latest
     steps:

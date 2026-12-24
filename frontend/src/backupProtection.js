@@ -39,8 +39,12 @@ export function backupOrigin(backup, instances) {
   return { group: "历史部署", detail };
 }
 
+export const backupCopyLabel = (backup) =>
+  backup.interruptedCopy ? "中断后补登记" : backup.recoveryCopy ? "故障期间副本" : "";
+
+// Only a linked protection point belongs in the protection filter.
 export function backupPurpose(backup, task) {
-  if (!task || backup.importedAt) return "";
+  if (!task || backup.importedAt || backupCopyLabel(backup)) return "";
   if (task.kind === "migrate" && task.sourceBackupId === backup.id) return "迁移源端保护";
   if (task.targetResourceBackupId === backup.id) return "还原前资源保护";
   if (task.targetBackupId !== backup.id) return "";
@@ -127,8 +131,9 @@ export function matchesEnterpriseSource(backup, instance) {
 // Coverage describes the saved, verified recovery point; it does not infer off-site safety.
 export function backupProtection(instance, backups) {
   if (instance.status === "未安装") return { protected: false, label: "—" };
+  if (instance.recoveryRequired) return { protected: false, label: "待恢复", detail: "请查看失败任务" };
   const verified = backups.filter(
-    (backup) => backupInstanceId(backup) === instance.id && backup.status === "已校验",
+    (backup) => !backup.recoveryCopy && !backup.interruptedCopy && backupInstanceId(backup) === instance.id && backup.status === "已校验",
   );
   const version = (value) => String(value || "").replace(/^v/i, "");
   const deployment = verified.filter((backup) => backup.currentInstanceDeployment !== false);

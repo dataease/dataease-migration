@@ -109,6 +109,7 @@ public final class ApplicationIsolationGuard
         final String token;
         final Map<String, Object> schedulers = new TreeMap<>();
         volatile Set<String> allowed = Set.of();
+        String grantId = "";
         final Set<String> guardPaused = new HashSet<>();
         final Object enginePoolLock = new Object();
         volatile String demoPool = "unchecked";
@@ -418,7 +419,7 @@ public final class ApplicationIsolationGuard
             return Map.of("guardVersion", 2, "epoch", epoch, "adminCacheInvalidation", true, "demoPool", demoPool,
                     "schedulersPaused", schedulingSuspended && runningJobs == 0,
                     "schedulingSuspended", schedulingSuspended, "runningJobs", runningJobs,
-                    "snapshot", digest(List.of(epoch, jobs.stream().map(row -> List.of(row.get("id"), row.get("definition"), row.get("available"), row.get("enabled"))).toList())), "jobs", jobs);
+                    "grantId", grantId, "snapshot", digest(List.of(epoch, grantId, jobs.stream().map(row -> List.of(row.get("id"), row.get("definition"), row.get("available"), row.get("enabled"))).toList())), "jobs", jobs);
         }
         // A restored database can have an unknown admin password. Invalidate only
         // the built-in local administrator, using the same cache as DataEase.
@@ -439,6 +440,9 @@ public final class ApplicationIsolationGuard
             if (Boolean.TRUE.equals(input.get("revoke"))) {
                 if (!(input.get("selected") instanceof List<?> selected) || !selected.isEmpty())
                     throw new IllegalArgumentException("撤销只能暂停全部后续调度");
+                if (grantId.isBlank() || !grantId.equals(input.get("grantId")) || !epoch.equals(input.get("epoch")))
+                    throw new IllegalArgumentException("授权已变化，请刷新实际状态");
+                grantId = "";
                 allowed = Set.of();
                 for (Object scheduler : schedulers.values()) call(scheduler, "standby");
                 return inventory();
@@ -451,6 +455,7 @@ public final class ApplicationIsolationGuard
             var rows = (List<Map<String, Object>>) before.get("jobs");
             if (rows.stream().filter(row -> ids.contains(row.get("id")) && Boolean.TRUE.equals(row.get("available"))).count() != ids.size())
                 throw new IllegalArgumentException("所选任务不存在、已停用或尚不支持恢复");
+            grantId = "";
             allowed = Set.of();
             try {
                 for (Object scheduler : schedulers.values()) call(scheduler, "standby");
@@ -484,10 +489,12 @@ public final class ApplicationIsolationGuard
                         grants.add(grant(entry.getKey(), scheduler, key));
                     }
                 }
+                grantId = Objects.toString(input.get("grantId"), "");
                 allowed = Set.copyOf(grants);
                 for (Object scheduler : schedulers.values()) call(scheduler, "start");
                 return inventory();
             } catch (Exception failure) {
+                grantId = "";
                 allowed = Set.of();
                 for (Object scheduler : schedulers.values()) call(scheduler, "standby");
                 throw failure;

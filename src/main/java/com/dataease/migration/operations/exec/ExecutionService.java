@@ -33,6 +33,16 @@ public class ExecutionService {
             "2546e123d8307c65c7055c3231c8081bc89d53d89053d9a6be3b9c6e070eaa94",
             "7f4fe3a3df3047deb629775eb8c3917041c51e80e93bb8c0b285291ec6153ebe",
             "9ee7407bb3dcdd81e66c546d2e1a52a8e198553c0b4ac12b634731034d0ee11f");
+    public static final class AutomationUpdateFailure extends IllegalStateException {
+        private final boolean paused;
+        AutomationUpdateFailure(boolean paused) {
+            super(paused ? "授权核验失败，已撤销授权并确认后续调度暂停。请检查已执行的任务。"
+                    : "授权结果待核实，自动任务可能仍在运行。请核查执行状态。");
+            this.paused = paused;
+        }
+        public boolean paused() { return paused; }
+    }
+
     public record Inspection(Map<String, Object> instance, Map<String, String> credentials) {}
 
     private final AutomationManager automation;
@@ -431,6 +441,9 @@ public class ExecutionService {
         } catch (OperationsApiException invalid) {
             return check("business-port", title, false, "端口 " + port + " 返回的登录公钥无效，请核对端口映射和网关路由。");
         } catch (Exception unavailable) {
+            var diagnostic = OperationDiagnostic.find(unavailable);
+            if (diagnostic != null && diagnostic.step().startsWith("SSH"))
+                return check("business-port", title, false, diagnostic.logMessage());
             String problem = unavailable instanceof java.net.SocketTimeoutException ? "响应超时" : "无法连接";
             return check("business-port", title, false, "宿主机端口 " + port + " " + problem
                     + "，请检查业务端口监听、网关和网络策略。");
@@ -505,12 +518,18 @@ public class ExecutionService {
                 add.accept(check("enterprise-services", "企业版配套服务", false, safe(error)));
             }
         }
-        progress.start("数据库自动任务暂停");
-        try {
-            validateDatabaseAutomation(i, c);
-            add.accept(check("database-automation", "数据库自动任务暂停", true, "未发现启用的MySQL事件任务"));
-        } catch (Exception unavailable) {
-            add.accept(check("database-automation", "数据库自动任务暂停", false, "MySQL事件任务仍启用或无法核验，请由DBA处理后重新检查"));
+        boolean databaseReady = checks.stream().anyMatch(row ->
+                "database".equals(row.get("code")) && "passed".equals(row.get("status")));
+        if (databaseReady) {
+            progress.start("数据库自动任务暂停");
+            try {
+                validateDatabaseAutomation(i, c);
+                add.accept(check("database-automation", "数据库自动任务暂停", true, "未发现启用的 MySQL 事件。"));
+            } catch (Exception unavailable) {
+                var detail = OperationDiagnostic.find(unavailable);
+                add.accept(check("database-automation", "数据库自动任务暂停", false, detail != null ? detail.logMessage()
+                        : "未能确认 MySQL 事件已停用。请核对事件状态和读取权限。"));
+            }
         }
         progress.start("自动任务强制暂停");
         try {
@@ -521,6 +540,9 @@ public class ExecutionService {
             add.accept(check("scheduler-standby", "自动任务强制暂停", false, detail != null ? detail.logMessage()
                     : "未取得应用内的调度暂停状态，请检查应用容器和保护组件启动日志。"));
         }
+        // A failed database identity/connection check already blocks acceptance.
+        // Still verify the application guard above, but do not query an unconfirmed database.
+        if (!databaseReady) return checks;
         progress.start("插件登记与资源文件");
         try (Connection connection = database.connect(i, c);
                 Statement statement = connection.createStatement();
@@ -566,7 +588,9 @@ public class ExecutionService {
                 add.accept(check("metadata-schema", "元数据库结构", true, "已核对数据源元数据表可读。"));
             }
         } catch (Exception unavailable) {
-            add.accept(check("metadata-schema", "元数据库结构", false, "无法读取数据源元数据表，请检查初始化或迁移日志。"));
+            var detail = OperationDiagnostic.find(unavailable);
+            add.accept(check("metadata-schema", "元数据库结构", false, detail != null ? detail.logMessage()
+                    : "无法读取数据源元数据表，请检查初始化或迁移日志。"));
         }
         return checks;
     }

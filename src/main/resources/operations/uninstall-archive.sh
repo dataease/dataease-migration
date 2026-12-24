@@ -72,55 +72,100 @@ esac
 archive=$parent/.dataease-uninstalled-$suffix
 payload=$archive/${root##*/}
 marker=$archive/.ops-uninstalled
+journal=$archive.purging
+[[ "${root##*/}" != . && "${root##*/}" != .. && "${root##*/}" != .ops-* ]]
+proof() { printf '%s\n' "$root" "$1" "$(stat -c %i -- "$archive")" "$(stat -c %i -- "$payload")"; }
+# The sealed receipt remains outside the directory from the first delete through rmdir.
+# An empty or missing payload alone never proves ownership.
+read_proof() {
+    local file=$1
+    [[ -f "$file" && ! -L "$file" && "$(stat -c %h -- "$file")" == 1 ]]
+    mapfile -t binding < "$file"
+    [[ ${#binding[@]} == 4 && "${binding[0]}" == "$root" && "${binding[1]}" == "$receipt" &&
+       "${binding[2]}" =~ ^[0-9]+$ && "${binding[3]}" =~ ^[0-9]+$ ]]
+}
 if [[ "$action" == purge && ! -e "$archive" && ! -L "$archive" ]]; then
+    if [[ -e "$journal" || -L "$journal" ]]; then
+        [[ "$receipt" =~ ^[a-zA-Z0-9]{8}\.[0-9a-f-]{36}$ ]]
+        read_proof "$journal"
+        rm -- "$journal"
+    fi
     printf 'absent\n'
     exit 0
 fi
 [[ -d "$archive" && "$(realpath -- "$archive")" == "$archive" ]]
-[[ -d "$payload" && ! -L "$payload" ]]
-proof() { printf '%s\n' "$root" "$1" "$(stat -c %i -- "$archive")" "$(stat -c %i -- "$payload")"; }
+exec 8<"$archive"
+flock -n 8
 if [[ "$action" == seal ]]; then
-    [[ -d "$payload/.ops-install-claim" && ! -L "$payload/.ops-install-claim" ]]
-    [[ ! -e "$marker" && ! -L "$marker" ]]
+    [[ -d "$payload" && ! -L "$payload" && -d "$payload/.ops-install-claim" && ! -L "$payload/.ops-install-claim" ]]
+    [[ ! -e "$marker" && ! -L "$marker" && ! -e "$journal" && ! -L "$journal" ]]
     receipt=$suffix.$(< /proc/sys/kernel/random/uuid)
     (set -C; proof "$receipt" > "$marker")
     printf '%s\n' "$receipt"
     exit 0
 fi
 [[ ( "$action" == purge || "$action" == verify ) && "$receipt" =~ ^[a-zA-Z0-9]{8}\.[0-9a-f-]{36}$ ]]
-[[ -f "$marker" && ! -L "$marker" && "$(stat -c %h -- "$marker")" == 1 ]]
-[[ "$(< "$marker")" == "$(proof "$receipt")" ]]
-if [[ "$action" == verify ]]; then exit 0; fi
-# Refuse unexpected siblings, bind mounts (including same-device mounts) and
-# Docker references, even for stopped containers. Mounted mode checks Docker in Go.
-shopt -s nullglob dotglob
-entries=("$archive"/*)
-# Report expected safety blocks separately without exposing file names.
-if [[ "$mode" == mounted && -f "$archive/.ops-origin" && ! -L "$archive/.ops-origin" ]]; then
-    [[ ${#entries[@]} == 3 && "$(< "$archive/.ops-origin")" =~ ^[0-9a-f]{64}$ ]] || exit 41
-else
-    [[ ${#entries[@]} == 2 ]] || exit 41
+evidence=$marker
+if [[ -e "$journal" || -L "$journal" ]]; then
+    [[ "$action" == purge && ! -e "$marker" && ! -L "$marker" ]]
+    evidence=$journal
 fi
+read_proof "$evidence"
+archive_id=${binding[2]}
+payload_id=${binding[3]}
+validate_tree() {
+    [[ ! -L "$archive" && "$(stat -c %i -- "$archive")" == "$archive_id" ]]
+    if [[ -e "$payload" || -L "$payload" ]]; then
+        [[ -d "$payload" && ! -L "$payload" && "$(stat -c %i -- "$payload")" == "$payload_id" ]]
+    else
+        [[ "$action" == purge ]]
+    fi
+}
+validate_tree
+if [[ "$action" == verify ]]; then exit 0; fi
+# Refuse unexpected siblings, bind mounts and stopped-container references on every retry.
+shopt -s nullglob dotglob
+known_entries() {
+    local entry
+    for entry in "$archive"/*; do
+        if [[ "$entry" == "$payload" || "$entry" == "$evidence" ]]; then continue; fi
+        [[ "$mode" == mounted && "$entry" == "$archive/.ops-origin" && -f "$entry" &&
+           ! -L "$entry" && "$(< "$entry")" =~ ^[0-9a-f]{64}$ ]] || exit 41
+    done
+}
+known_entries
 while read -r _ _ _ _ mount _; do
     printf -v mount '%b' "$mount"
-    [[ "$mount" != "$archive" && "$mount" != "$archive/"* ]] || exit 42
+    [[ "$mount" != "$journal" && "$mount" != "$archive" && "$mount" != "$archive/"* ]] || exit 42
 done < /proc/self/mountinfo
 if [[ "$mode" == host ]]; then
     containers=$(docker ps -aq --no-trunc)
     for id in $containers; do
         sources=$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$id")
         while IFS= read -r source; do
-            [[ "$source" != "$archive" && "$source" != "$archive/"* ]] || exit 42
+            [[ "$source" != "$journal" && "$source" != "$archive" && "$source" != "$archive/"* ]] || exit 42
         done <<< "$sources"
     done
 fi
-# Recheck the binding after the daemon queries and work relative to the verified directory.
+# Recheck after Docker queries. A retry after payload removal can only finish
+# the same sealed directory, never a replacement or a new deployment.
 cd -P -- "$archive"
-[[ "$PWD" == "$archive" && ! -L "./${root##*/}" && ! -L .ops-uninstalled ]]
-[[ "$(< .ops-uninstalled)" == "$(proof "$receipt")" ]]
-rm -rf --one-file-system -- "./${root##*/}"
+[[ "$PWD" == "$archive" && "$(stat -c %i .)" == "$archive_id" ]]
+validate_tree
+known_entries
+if [[ "$evidence" == "$marker" ]]; then
+    mv -nT -- "$marker" "$journal"
+    [[ ! -e "$marker" && ! -L "$marker" ]]
+fi
+read_proof "$journal"
+[[ "${binding[2]}" == "$archive_id" && "${binding[3]}" == "$payload_id" ]]
+if [[ -d "$payload" ]]; then
+    validate_tree
+    rm -rf --one-file-system -- "./${root##*/}"
+fi
 [[ ! -e "./${root##*/}" && ! -L "./${root##*/}" ]]
 if [[ "$mode" == mounted ]]; then rm -f -- .ops-origin; fi
-rm -- .ops-uninstalled
+validate_tree
 rmdir -- "$archive"
+rm -- "$journal"
 printf 'removed\n'

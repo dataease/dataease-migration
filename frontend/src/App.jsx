@@ -1828,6 +1828,8 @@ export default function App() {
           }
         >
           <ErrorNotice error={dialog.verifyError} />
+          {selectedBackup.interruptedCopy && <Notice>中断后补登记。文件已重新校验，原任务可能未完成。还原前请核对恢复点。</Notice>}
+          {selectedBackup.recoveryCopy && <Notice tone="amber">故障期间副本，数据可能不完整。回退时请使用故障前的保护备份。</Notice>}
           {selectedBackup.cleanupBlocked && <Notice tone="amber">暂不能删除。{selectedBackup.cleanupBlocked}</Notice>}
           {!dialog.verifyError && selectedBackup.status === "版本不一致" && (
             <Notice tone="red">{selectedBackup.releaseIssue || "备份中的应用版本与数据库升级记录不符。请改用升级前校验通过的整体备份。"}</Notice>
@@ -2068,7 +2070,9 @@ export default function App() {
           title="确认现场核查结果"
           confirmLabel={dialog.item.canResumeArchive ? "核查并按需归档" : "确认"}
           confirmName={dialog.item.targetName}
-          confirmCheckLabel={dialog.item.kind === "uninstall"
+          confirmCheckLabel={dialog.item.kind === "automation"
+            ? "已确认原自动任务控制请求结束"
+            : dialog.item.kind === "uninstall"
             ? "已确认本次卸载和归档进程均已结束"
             : "已确认本任务没有遗留的进程或 SQL 在执行"}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
@@ -2084,7 +2088,13 @@ export default function App() {
         >
           <Notice tone="amber">
             「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
-            {dialog.item.onlineBackupInterrupted
+            {dialog.item.kind === "automation"
+              ? "将读取实际调度状态，不会重新授权或停止应用。"
+              : dialog.item.registrationOnly
+              ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
+              : dialog.item.sourceOnlyRecovery
+              ? "V3 尚未部署。请确认 V2 应用已停止且没有遗留进程或 SQL，保留 MySQL 运行。"
+              : dialog.item.onlineBackupInterrupted
               ? "请核对本次备份的后台进程和数据库会话。无需停服，不会改变自动任务状态。"
               : dialog.item.kind === "uninstall"
               ? dialog.item.canResumeArchive

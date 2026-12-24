@@ -186,6 +186,30 @@ public final class OperationsStore {
         retire(ids, false, List.of());
     }
 
+    // A single SQLite statement consumes the receipt and creates the catalogue row.
+    // No upsert: an existing backup (or concurrent retirement) must never be replaced.
+    public synchronized Map<String, Object> publishBackup(Map<String, Object> backup) {
+        String id = String.valueOf(backup.get("id"));
+        var receipt = get("pendingBackups", id);
+        for (String key : List.of("artifactPath", "sha256", "instanceId"))
+            if (!java.util.Objects.equals(receipt.get(key), backup.get(key)))
+                throw OperationsApiException.conflict("备份与待登记记录不匹配。");
+        requireNoSecrets(backup);
+        try (var statement = database.prepareStatement("""
+                UPDATE operations_records SET collection = 'backups', payload = ?
+                WHERE collection = 'pendingBackups' AND id = ?
+                AND NOT EXISTS (SELECT 1 FROM operations_records WHERE collection = 'retiredBackups' AND id = ?)
+                """)) {
+            statement.setString(1, mapper.writeValueAsString(backup));
+            statement.setString(2, id);
+            statement.setString(3, id);
+            if (statement.executeUpdate() != 1) throw OperationsApiException.conflict("备份登记状态已变化。");
+            return new LinkedHashMap<>(backup);
+        } catch (SQLException | IOException error) {
+            throw new IllegalStateException("无法登记备份，重启后将重新核对。", error);
+        }
+    }
+
     public synchronized void retireBackups(List<String> ids, List<Map<String, Object>> linkedTasks) {
         retire(ids, true, linkedTasks);
     }
@@ -271,13 +295,25 @@ public final class OperationsStore {
 
     // Only remove a provisional row from this task, before writes or after confirmed rollback.
     public synchronized boolean discardPendingTarget(Map<String, Object> task) {
+        return discardPendingTarget(task, List.of());
+    }
+
+    public synchronized boolean discardPendingTarget(Map<String, Object> task, List<Map<String, Object>> checked) {
         if (!(task.get("command") instanceof Map<?, ?> command)
                 || !"failed".equals(task.get("state")) || Boolean.TRUE.equals(task.get("dataChanged"))
                 || Boolean.TRUE.equals(task.get("deploymentStarted"))
                 || !(command.get("newTargetId") instanceof String id) || !id.equals(task.get("targetId"))) return false;
         var row = find("instances", id).orElse(Map.of());
-        if (!"待安装".equals(row.get("status")) || row.containsKey("connectionProfile")) return false;
-        if ("install".equals(task.get("kind"))) {
+        boolean direct = !command.containsKey("installHostId") && !command.containsKey("vacantTargetId")
+                && ("install".equals(task.get("kind")) || "restore".equals(task.get("kind")));
+        if (row.containsKey("connectionProfile") || checked.stream().anyMatch(i -> id.equals(i.get("id")))) return false;
+        if (direct) {
+            if (!"checking".equals(task.get("preparationPhase")) || !task.get("id").equals(row.get("provisionalInstallTask"))
+                    || !("restore".equals(task.get("kind")) ? "恢复准备中" : "待安装").equals(row.get("status"))
+                    || row.containsKey("stagedMysqlContainer")) return false;
+        } else if (!"待安装".equals(row.get("status")) && (checked.isEmpty() || !"状态待确认".equals(row.get("status"))))
+            return false;
+        else if ("install".equals(task.get("kind"))) {
             if (!(command.get("installHostId") instanceof String peer) || peer.isBlank() || id.equals(peer)
                     || !(task.get("id") instanceof String job) || !job.equals(row.get("provisionalInstallTask"))
                     || !(command.get("independentProject") instanceof String project)
@@ -291,6 +327,7 @@ public final class OperationsStore {
         try {
             database.setAutoCommit(false);
             try {
+                for (var instance : checked) put("instances", String.valueOf(instance.get("id")), instance);
                 remove("instances", id);
                 task.put("pendingTargetRemoved", true);
                 task.put("targetUnchanged", true);
