@@ -162,7 +162,7 @@ export function BackupRecords({ state, backups, query, filter, toolbar, onDetail
                   <td>
                     {date(backup.recoveryPoint || backup.createdAt)}
                     <small>{[backup.restoredProtection || backup.lastRestoreKind === "rollback" ? "已用于回退"
-                      : backup.lastRestoredAt ? "已还原" : purpose || (backup.restoreResourceCopy ? "恢复前副本" : backup.beforeMigration ? "迁移前" : backup.beforeRestore ? "还原前" : ""),
+                      : backup.lastRestoredAt ? "已还原" : purpose || (backup.restoreResourceCopy ? "恢复前副本" : backup.beforeRestore ? "还原前" : backup.beforeMigration ? "迁移前" : ""),
                       backup.lastDrillAt && "演练通过"].filter(Boolean).join(" · ")}</small>
                   </td>
                   <td>

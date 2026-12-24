@@ -13,6 +13,7 @@ export function currentProtection(state, taskId, target, backup) {
       || !["upgrade", "migrate", "restore", "plugin"].includes(task.kind)
       || task.targetId !== target.id || task.targetBackupId !== backup.id)
     return false;
+  if (target.recoveryTaskId) return target.recoveryTaskId === taskId;
   const latest = state.tasks.find((item) => item.targetId === target.id && item.currentTarget !== false && item.dataChanged);
   return latest?.id === taskId || (latest?.kind === "restore" && latest.state === "failed"
     && latest.inheritedProtectionTaskId === taskId && latest.targetBackupId === backup.id);
@@ -53,6 +54,7 @@ export const sameVersion = (a, b) => Boolean(a && b) &&
   String(a).replace(/^v/i, "") === String(b).replace(/^v/i, "");
 
 export function restoreMismatch(backup, item) {
+  if (item.recoveryTaskId && backup?.scope !== "整体备份") return "该实例仍待恢复，请选择整体备份";
   const enterprise = backup?.restoreMode === "original-enterprise";
   if (enterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false)) {
     if (!canRebuildFromBackup(backup)) return "仅暂停写入的整体备份可覆盖其他实例";

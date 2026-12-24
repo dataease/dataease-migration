@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dockerImageTag:
-        description: 'Image Tag'
+        description: '正式标签用 v 加项目版本号，单架构验证请用 dev 或预发布标签'
         default: 'dev'
         required: true
       dockerImageTagWithLatest:
@@ -15,7 +15,7 @@ on:
         required: true
         type: boolean
       architecture:
-        description: 'Architecture'
+        description: '构建架构，正式镜像必须选择 AMD64 和 ARM64 双架构'
         required: true
         default: 'linux/amd64,linux/arm64'
         type: choice

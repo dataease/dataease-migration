@@ -1667,6 +1667,12 @@ export default function App() {
             {item.needsComposeRestart && !locked && (
               <Notice tone="amber">旧版部署尚未应用原端口配置。请先限制网络访问，再{!serviceAction ? "重新检测实例状态" : serviceAction === "start" ? "启动实例" : "停止并启动实例"}。</Notice>
             )}
+            {item.recoveryTaskId && (
+              <Notice tone="amber">
+                上次变更未完成，请先还原整体备份。
+                <button className="link" onClick={() => setDialog({ type: "task", id: item.recoveryTaskId, originInstanceId: id })}>查看失败任务</button>
+              </Notice>
+            )}
             {item.archivedByMigrationTo && (
               <Notice>同机迁移已完成，原 V2 已停止，原数据保留。</Notice>
             )}
@@ -2063,7 +2069,7 @@ export default function App() {
           confirmLabel={dialog.item.canResumeArchive ? "核查并按需归档" : "确认"}
           confirmName={dialog.item.targetName}
           confirmCheckLabel={dialog.item.kind === "uninstall"
-            ? "已确认原服务器没有遗留的卸载进程或 SQL 在执行"
+            ? "已确认本次卸载和归档进程均已结束"
             : "已确认本任务没有遗留的进程或 SQL 在执行"}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
@@ -2078,9 +2084,11 @@ export default function App() {
         >
           <Notice tone="amber">
             「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
-            {dialog.item.kind === "uninstall"
+            {dialog.item.onlineBackupInterrupted
+              ? "请核对本次备份的后台进程和数据库会话。无需停服，不会改变自动任务状态。"
+              : dialog.item.kind === "uninstall"
               ? dialog.item.canResumeArchive
-                ? "项目容器已移除且原目录归属核对通过后，将继续归档该目录。不会删除归档或再次卸载。"
+                ? "确认项目容器已移除、目录归属无误后，将继续归档。不会再次卸载或删除归档。"
                 : "请检查原主机上的项目容器、安装目录和卸载归档。核查不会继续删除数据。"
               : <>请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
                 的后台进程和数据库会话，确认应用已停止。</>}
