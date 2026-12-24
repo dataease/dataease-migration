@@ -1148,6 +1148,7 @@ function TaskDialogContent({
   onRestore,
   onAbort,
   onReleaseProtection,
+  onStartSource,
   onReconcile,
   onAutomation,
   onInstanceAdmin,
@@ -1167,7 +1168,7 @@ function TaskDialogContent({
   const target = registeredTarget || task.targetInstanceSnapshot;
   const enterpriseMigration = task.kind === "migrate" &&
     (task.sameHostMigration || target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER);
-  const retry = awaitingDecision && registeredTarget?.status === "待验收" && !registeredTarget.needsComposeRestart;
+  const retry = awaitingDecision && !task.portReturnPending && registeredTarget?.status === "待验收" && !registeredTarget.needsComposeRestart;
   const execute = async () => {
     setBusy(true);
     setError("");
@@ -1224,7 +1225,9 @@ function TaskDialogContent({
   const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
   if (cleaning && task.canCleanArchive)
     return <ArchiveCleanupDialog task={task} onRefresh={onRefresh} onClose={() => setCleaning(false)} />;
-  const contextActions = (task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || showAdminPassword || showAdminSave || showAdminReset) ? (
+  const stoppedSource = task.canStartSource && state.instances.find((item) =>
+    item.id === task.instanceId && item.status === "已停止" && !item.recoveryRequired);
+  const contextActions = (stoppedSource || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
         onClick={() => setCleaning(true)}>清理卸载归档</Button>}
@@ -1239,7 +1242,15 @@ function TaskDialogContent({
       {requiresReconciliation && (
         <Button onClick={() => onReconcile(task)}>核查执行状态</Button>
       )}
-      {awaitingDecision && (
+      {stoppedSource && (
+        <Button disabled={busy} onClick={() => onStartSource(stoppedSource)}>启动原 V2</Button>
+      )}
+      {task.canReturnPort && !uninstalling && (
+        <Button disabled={busy} onClick={() => onAbort(task, true)}>
+          {task.restartSource ? "交还端口并恢复 V2" : "交还 V2 端口"}
+        </Button>
+      )}
+      {awaitingDecision && !task.portReturnPending && (
         <Button disabled={busy} onClick={() => onAbort(task)}>
           {task.v2ComponentUpgrade || task.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
         </Button>

@@ -7,20 +7,24 @@ action=$1
 mode=$2
 root=$3
 receipt=$4
+moved=false
 # Bind an interrupted removal to its exact directory, claim and Compose definition.
 # Do not source the deployment or rely on the project name alone.
+identity() {
+    local dir=${1:-$root} checksum
+    [[ "$(realpath -- "$dir")" == "$dir" && -d "$dir/.ops-install-claim" &&
+       ! -L "$dir/.ops-install-claim" && -f "$dir/docker-compose.yml" &&
+       ! -L "$dir/docker-compose.yml" ]] || return 1
+    # Keep the original sha256sum filename even after moving the tree.
+    checksum=$(sha256sum < "$dir/docker-compose.yml") || return 1
+    { printf '%s\n' "$project" "$root"
+      stat -c '%i:%w' -- "$dir" "$dir/.ops-install-claim" "$dir/docker-compose.yml" || return 1
+      printf '%s  %s\n' "${checksum%% *}" "$root/docker-compose.yml"
+    } | sha256sum | cut -d' ' -f1
+}
 if [[ "$action" == identify || "$action" == resume || "$action" == check-mounted ]]; then
     project=$receipt
     [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ && "$root" == /*/* && "$root" != */ ]]
-    identity() {
-        [[ "$(realpath -- "$root")" == "$root" && -d "$root/.ops-install-claim" &&
-           ! -L "$root/.ops-install-claim" && -f "$root/docker-compose.yml" &&
-           ! -L "$root/docker-compose.yml" ]] || return 1
-        { printf '%s\n' "$project" "$root"
-          stat -c '%i:%w' -- "$root" "$root/.ops-install-claim" "$root/docker-compose.yml" || return 1
-          sha256sum -- "$root/docker-compose.yml" || return 1
-        } | sha256sum | cut -d' ' -f1
-    }
     if [[ "$action" == identify ]]; then identity; exit; fi
     expected=$5
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
@@ -52,13 +56,21 @@ if [[ "$action" == identify || "$action" == resume || "$action" == check-mounted
         done <<< "$sources"
     done
     matches || { printf 'changed\n'; exit 0; }
-    archive=$(mktemp -d "$(dirname -- "$root")/.dataease-uninstalled-XXXXXXXX")
-    mv -T -- "$root" "$archive/${root##*/}"
-    if [[ -L /usr/local/bin/dectl && "$(readlink -- /usr/local/bin/dectl)" == "$root/bin/dectl" ]]; then
-        rm -- /usr/local/bin/dectl
+    suffix=$6
+    [[ "$mode" == host && "$suffix" =~ ^[a-zA-Z0-9]{8}$ ]]
+    archive=${root%/*}/.dataease-uninstalled-$suffix
+    # A prior attempt may have stopped immediately after mkdir.
+    if ! mkdir -m 700 -- "$archive" 2>/dev/null; then
+        [[ -d "$archive" && ! -L "$archive" && -O "$archive" && "$(stat -c %a -- "$archive")" == 700 ]]
+        entries=$(ls -A -- "$archive")
+        [[ -z "$entries" ]]
     fi
-    receipt=${archive##*-}
-    action=seal
+    [[ ! -e "$archive.purging" && ! -L "$archive.purging" ]]
+    mv -nT -- "$root" "$archive/${root##*/}"
+    [[ ! -e "$root" && ! -L "$root" ]]
+    receipt=$suffix
+    action=recover
+    moved=true
 fi
 suffix=${receipt%%.*}
 [[ "$root" == /*/* && "$root" != */ && "$suffix" =~ ^[a-zA-Z0-9]{8}$ ]]
@@ -96,11 +108,44 @@ fi
 [[ -d "$archive" && "$(realpath -- "$archive")" == "$archive" ]]
 exec 8<"$archive"
 flock -n 8
+if [[ "$action" == recover ]]; then
+    [[ "$mode" == host && ! -e "$root" && ! -L "$root" && ! -e "$journal" && ! -L "$journal" ]]
+    [[ -d "$payload" && ! -L "$payload" && -O "$archive" && "$(stat -c %a -- "$archive")" == 700 ]]
+    if [[ ${moved:-false} != true ]]; then
+        project=$5
+        expected=$6
+        exec 9<"$payload"
+        flock -n 9
+    fi
+    [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ && "$expected" =~ ^[0-9a-f]{64}$ ]]
+    actual=$(identity "$payload")
+    [[ "$actual" == "$expected" ]]
+    if [[ -L /usr/local/bin/dectl && "$(readlink -- /usr/local/bin/dectl)" == "$root/bin/dectl" ]]; then
+        rm -- /usr/local/bin/dectl
+    fi
+    if [[ -e "$marker" || -L "$marker" ]]; then
+        [[ -f "$marker" && ! -L "$marker" && "$(stat -c %h -- "$marker")" == 1 ]]
+        mapfile -t saved < "$marker"
+        receipt=${saved[1]:-}
+        [[ "$receipt" =~ ^[a-zA-Z0-9]{8}\.[0-9a-f-]{36}$ && "${receipt%%.*}" == "$suffix" ]]
+        read_proof "$marker"
+        [[ "${binding[2]}" == "$(stat -c %i -- "$archive")" && "${binding[3]}" == "$(stat -c %i -- "$payload")" ]]
+        printf '%s\n' "$receipt"
+        exit 0
+    fi
+    action=seal
+fi
 if [[ "$action" == seal ]]; then
     [[ -d "$payload" && ! -L "$payload" && -d "$payload/.ops-install-claim" && ! -L "$payload/.ops-install-claim" ]]
     [[ ! -e "$marker" && ! -L "$marker" && ! -e "$journal" && ! -L "$journal" ]]
     receipt=$suffix.$(< /proc/sys/kernel/random/uuid)
-    (set -C; proof "$receipt" > "$marker")
+    # A partial write must not leave an unreadable definitive receipt.
+    staging=$archive/.ops-sealing
+    [[ ! -L "$staging" && ( ! -e "$staging" || ( -f "$staging" && -O "$staging" ) ) ]]
+    if [[ -f "$staging" ]]; then rm -- "$staging"; fi
+    (set -C; proof "$receipt" > "$staging")
+    mv -nT -- "$staging" "$marker"
+    [[ ! -e "$staging" ]]
     printf '%s\n' "$receipt"
     exit 0
 fi

@@ -75,6 +75,20 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
       summary: "部署前检查中断，尚未写入目标。",
       action: "确认原命令已结束，点击「核查执行状态」恢复原登记。无需停服。",
     };
+    if (task.checkReturnedPort) return {
+      summary: "V3 已退回临时端口，V2 恢复结果待确认。",
+      action: "确认原命令已结束，点击「核查执行状态」。无需停止已恢复的 V2。",
+    };
+    if (task.beforeTargetClaim) return {
+      summary: "部署准备中断，尚未确认目标目录归属。",
+      action: task.sameHostMigration
+        ? "确认原命令已结束、V2 应用已停止且 MySQL 仍在运行，点击「核查执行状态」检查 V3 目录和容器。"
+        : "确认原命令已结束，点击「核查执行状态」检查目标目录和容器。无需停止其他实例。",
+    };
+    if (task.additionalInstall) return {
+      summary: "同机另装中断，原实例无需停服。",
+      action: "确认本次安装进程已结束、新实例已停止，点击「核查执行状态」。",
+    };
     if (task.sourceOnlyRecovery) return {
       summary: "V3 尚未部署，仅需核查源 V2。",
       action: "确认 V2 应用已停止且无遗留进程或 SQL，保留 MySQL 运行，再点击「核查执行状态」。",
@@ -100,6 +114,17 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
         : "确认相关应用已停止、没有遗留进程或 SQL 后，点击「核查执行状态」。",
     };
   }
+  if (task.portReturned) return { summary: task.migrationImpact || task.error };
+  if (task.portReturnPending && task.canReturnPort) return {
+    summary: "端口交还未完成。",
+    action: "排除日志中的问题后，在本任务继续交还端口。",
+  };
+  if (task.canReturnPort) return {
+    summary: "V3 仍使用 V2 的业务端口。",
+    action: "需要恢复原入口时，请先停止向 V3 写入并保留新增数据，再交还端口。",
+  };
+  if (task.targetUnchanged && task.reconciliation?.status === "resolved")
+    return { summary: task.error, action: task.canStartSource ? "如需恢复业务，点击「启动原 V2」。" : undefined };
   if (recoveryProgress) return { summary: recoveryProgress };
   if (task.kind === "install" && task.installRollbackError) {
     return {

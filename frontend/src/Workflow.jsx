@@ -23,7 +23,7 @@ import { post } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { InstanceAdminDialog, UploadDialog } from "./Dialogs";
 import {
-  backupInstanceId, backupStatusLabel, canRebuildFromBackup, currentProtection, date, matchesEnterpriseSource,
+  backupInstanceId, backupStatusLabel, unknownBackupOrigin, canRebuildFromBackup, currentProtection, date, matchesEnterpriseSource,
   matchingRestorePackage, readyToRebuild, restoreMismatch as mismatchForBackup, sameVersion,
   supportsRestore as packageSupportsRestore,
 } from "./backupProtection";
@@ -1364,6 +1364,7 @@ export default function Workflow({
                     </>
                   )}
                 <Notice tone="amber">
+                  {unknownBackupOrigin(backup) && "此备份未记录创建时的任务状态，请先核对恢复点。"}
                   {backup?.interruptedCopy && "此副本在任务中断后补登记，请先核对恢复点。"}
                   {backup?.recoveryCopy && "此副本创建于故障期间，数据可能不完整。"}
                   {freshRestore ? originalEnterprise
@@ -1450,7 +1451,7 @@ export default function Workflow({
                 <div>
                   {(sameHostMigration ? migrationEdition(source) === "enterprise" : target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "请备好 V3 企业授权文件。迁移后若授权失效，普通用户将无法登录。"}
                     {sameHostMigration && takeOverPort
-                      ? "数据迁移完成后切换端口。若启动核验失败，将尝试恢复原端口和 V2 服务。"
+                      ? "迁移完成后切换端口。首次核验失败会尝试恢复 V2。核验中断后，可在任务详情重新核验或交还端口。"
                       : "V3 启动时沿用目标端口。"}请提前限制业务流量，自动任务保持暂停。
                 </div>
               </div>

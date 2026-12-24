@@ -10,6 +10,9 @@ result() { printf '%s\n' "$1"; exit 0; }
 exists() { [[ -e "$1" || -L "$1" ]]; }
 points_to() { [[ -L "$1" && "$(readlink -- "$1")" == "$2" ]]; }
 
+# Existing deployments may still use the launcher from before two-phase archiving.
+known_launcher() { [[ "$1" == "$expected" || "$1" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]]; }
+
 # Never run or source an existing script. The vendor installer writes a regular
 # file and a second symlink in /usr/bin. Managed installs use a direct symlink.
 source_command() {
@@ -17,8 +20,8 @@ source_command() {
     if [[ -L "$file" ]]; then
         points_to "$file" "$source_root/bin/dectl" ||
             { points_to "$file" "$source_root/.ops-runtime/dectl" &&
-                [[ -f "$source_root/.ops-runtime/native-project" && ! -L "$source_root/.ops-runtime/native-project" &&
-                    "$(sha256sum -- "$source_root/.ops-runtime/dectl" | cut -d' ' -f1)" == "$expected" ]]; }
+                [[ -f "$source_root/.ops-runtime/native-project" && ! -L "$source_root/.ops-runtime/native-project" ]] &&
+                known_launcher "$(sha256sum -- "$source_root/.ops-runtime/dectl" | cut -d' ' -f1)"; }
         return
     fi
     [[ -f "$file" && -x "$file" && "$source_root" == */dataease2.0 ]] &&
@@ -31,7 +34,7 @@ target_command() {
     # supervisor took over local uninstall archiving.
     local digest
     digest=$(sha256sum -- "$target" | cut -d' ' -f1) || return 1
-    [[ "$digest" == "$expected" || "$digest" == f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737 || "$digest" == 60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
+    known_launcher "$digest" || [[ "$digest" == f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737 || "$digest" == 60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca || "$digest" == bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b ||
        "$digest" == af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585 ||
        "$digest" == 497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb ]]
 }
@@ -49,8 +52,8 @@ if [[ "$action" == check-native || "$action" == adopt-native ]]; then
     old=$bin/.$project.dectl-native
     if points_to "$link" "$target"; then
         [[ -f "$old" && ! -L "$old" && -f "$target" && ! -L "$target" &&
-           "$(sha256sum -- "$target" | cut -d' ' -f1)" == "$expected" &&
-           "$(cat -- "$runtime/native-project")" == "$project" ]] || result invalid
+           "$(cat -- "$runtime/native-project")" == "$project" ]] &&
+            known_launcher "$(sha256sum -- "$target" | cut -d' ' -f1)" || result invalid
         result managed
     fi
     [[ -f "$link" && ! -L "$link" && -x "$link" && ! -L "$old" ]] || result occupied

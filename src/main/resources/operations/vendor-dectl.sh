@@ -231,6 +231,8 @@ uninstall() {
     [[ "$(docker info --format '{{.ID}}')" == "$engine_id" ]]
     compose version --short >/dev/null
     umask 077
+    # The platform uses the same checked archive operation on initial run and retry.
+    if [[ "${DEOPS_DEFER_ARCHIVE:-}" == true ]]; then return 0; fi
     if [[ "${OPERATIONS_LOCAL_HOST:-}" == true && -S /run/dataease-host/docker.sock ]]; then
         # The local supervisor archives the bind mount after verifying teardown.
         return 0

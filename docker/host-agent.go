@@ -26,6 +26,7 @@ const socket = "/run/dataease-host/docker.sock"
 const project = "com.docker.compose.project"
 const private = "/run/de-private"
 const link = private + "/host-bin/dectl"
+const previousDectlHash = "f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09"
 
 var dectlHash string // embedded by the image build
 var migrationProject = regexp.MustCompile("^deops-v3-[0-9a-f]{12}$")
@@ -574,7 +575,10 @@ func local(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			data, err := os.ReadFile(target)
-			if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != dectlHash {
+			// An existing peer may still own the pre-archive launcher. Never create a link to it.
+			digest := fmt.Sprintf("%x", sha256.Sum256(data))
+			previousOwner := parts[4] == "verify-link" && digest == previousDectlHash
+			if err != nil || (digest != dectlHash && !previousOwner) {
 				refuse(w, http.StatusConflict, "DECTL", "SCRIPT")
 				return
 			}
