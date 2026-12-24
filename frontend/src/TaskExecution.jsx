@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Elapsed, taskActivity } from "./components";
 import TaskStageList, { taskStageView } from "./TaskStageList";
-import { failureAnchor, logFailurePreview, stageTitle, taskLogView } from "./taskLog";
+import { failureAnchor, logFailurePreview, stageTitle, taskFailureText, taskLogView } from "./taskLog";
 
 const markerClass = { "完成": "is-complete", "失败": "is-failed", "状态待确认": "is-unknown" };
 
@@ -22,7 +22,7 @@ export default function TaskExecution({ task, active, initialStage }) {
   const { stages, failure: failureIndex, focused: focusedIndex } = taskStageView(task, active);
   const selectedIndex = logView?.stage ?? (logView === null && !active ? failureIndex : -1);
   const selected = stages[selectedIndex];
-  const unlocatedError = !active && failureIndex < 0 ? task.error : "";
+  const unlocatedError = !active && failureIndex < 0 ? taskFailureText(task, task.error) : "";
   const showUnlocatedError = unlocatedError && (logView === null || logView?.error);
   const followLogs = selectedIndex < 0 && (logView?.follow ?? !unlocatedError);
   const { rows, anchors } = useMemo(() => taskLogView(task, task.stages || []), [task]);
@@ -35,7 +35,7 @@ export default function TaskExecution({ task, active, initialStage }) {
     || (["failed", "unknown", "interrupted"].includes(selected.status) && stageTitle(selected).startsWith("回退"))
   );
   const diagnostic = selectedIndex === failureIndex && task.state === "failed" && task.failureDiagnostic;
-  const selectedError = selected && (
+  const selectedError = selected && taskFailureText(task,
     (rollbackProblem && task.upgradeRollbackError)
     || (diagnostic && [diagnostic.step, diagnostic.code, diagnostic.reason, diagnostic.check].filter(Boolean).join(" · "))
     || (["failed", "unknown", "interrupted"].includes(selected.status) && (selected.detail || selected.message))

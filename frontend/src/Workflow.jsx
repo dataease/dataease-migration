@@ -1451,7 +1451,7 @@ export default function Workflow({
                 <div>
                   {(sameHostMigration ? migrationEdition(source) === "enterprise" : target?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) && "请备好 V3 企业授权文件。迁移后若授权失效，普通用户将无法登录。"}
                     {sameHostMigration && takeOverPort
-                      ? "迁移完成后切换端口。首次核验失败会尝试恢复 V2。核验中断后，可在任务详情重新核验或交还端口。"
+                      ? "迁移完成后切换端口。首次核验失败会尝试恢复 V2。核验中断后，请按任务详情中的可用操作处理。"
                       : "V3 启动时沿用目标端口。"}请提前限制业务流量，自动任务保持暂停。
                 </div>
               </div>

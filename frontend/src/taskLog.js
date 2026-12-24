@@ -120,6 +120,11 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
   };
   if (task.kind === "plugin" && task.runtimeCheckTaskId) return { summary: "插件安装未提交，原服务已通过核验。" };
   if (task.portReturned) return { summary: task.migrationImpact || task.error };
+  if (task.portReturnBlocked) return {
+    summary: task.portReturnBlocked,
+    action: task.portReturnWaiting ? undefined
+      : "先保留新增数据，核对两端服务、实际端口和 dectl 指向。如需恢复，请用对应版本的停写整体备份在空机重建。",
+  };
   if (task.portReturnPending && task.canReturnPort) return {
     summary: task.reconciliation?.status === "resolved" ? task.error : "端口交还未完成。",
     action: "排除日志中的问题后，在本任务继续交还端口。",
@@ -169,9 +174,13 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
 }
 
 export function migrationImpact(task) {
-  const impact = task.migrationImpact?.replace("已恢复迁移前运行的 V2 服务。", "V2 服务已恢复。");
+  const impact = task.migrationImpact
+    ?.replace("已恢复迁移前运行的 V2 服务。", "V2 服务已恢复。")
+    .replace("已迁入数据和资源，迁移未完成，未自动回退。", "V3 已写入数据和资源，未回退。");
   if (impact === "尚未向 V3 复制 V2 数据和资源。V2 服务已恢复。" || impact === "尚未向 V3 复制数据和资源。V2 服务已恢复。")
     return "V2 服务已恢复，数据和资源尚未复制到 V3。";
+  if (impact && failedMigrationCheck(task) && task.sameHostMigration && task.portPhase === "temporary")
+    return "V3 已退回临时端口。" + impact;
   return impact;
 }
 
@@ -191,6 +200,24 @@ export function logFailurePreview(row) {
   return { marker: row.text.slice(0, split), summary, detail };
 }
 
+export function failedMigrationCheck(task) {
+  return task.kind === "migrate" && task.state === "failed"
+    && acceptanceStages.has(task.failureStage || task.currentStage);
+}
+
+// Historical diagnostics also contain instructions for pending tasks. Keep the raw log intact.
+export function checkSummary(message) {
+  return typeof message === "string" ? message.replace(/(?:，(?:请|再)|后再?)重新核验。/g, "。") : message;
+}
+
+export function taskFailureText(task, message) {
+  if (!failedMigrationCheck(task) || typeof message !== "string") return message;
+  const stopped = "V2 应用迁移前已停止，未自动启动。";
+  const text = checkSummary(message);
+  return task.migrationImpact?.endsWith(stopped)
+    ? text.replace(/(?:已恢复迁移前运行的 V2 服务|V2 服务已恢复)。$/, stopped) : text;
+}
+
 // Do not report a prior acceptance check as the cause of a later switch failure.
 export function blockedAcceptance(task) {
   if (!["failed", "pending_acceptance"].includes(task.state) || task.acceptance?.automatedPassed) return [];
@@ -198,10 +225,13 @@ export function blockedAcceptance(task) {
   if (!stage || !acceptanceStages.has(stageTitle(stage)) || stage.status !== "failed") return [];
   const checks = task.acceptance?.checks || [];
   if (Date.parse(task.acceptance?.checkedAt) < Date.parse(stage.startedAt)) return [];
-  const reasons = checks.filter(check => check.status === "blocked")
-    .map(check => check.detail || check.message || check.title).filter(Boolean)
-    .map(reason => reason === "企业版服务 api 未运行。" ? "截图服务（api）未运行。"
-      : reason === "当前网络或端口已偏离隔离配置，禁止完成验收" ? "旧版任务的网络或端口与预期不一致。" : reason);
+  const reasons = checks.filter(check => check.status === "blocked").map(check => {
+    const text = check.detail || check.message || check.title;
+    if (text === "企业版服务 api 未运行。") return "截图服务（api）未运行。";
+    if (text === "当前网络或端口已偏离隔离配置，禁止完成验收") return "旧版任务的网络或端口与预期不一致。";
+    return task.kind === "migrate" && check.title && !text.includes(check.title)
+      ? `${check.title} · ${text}` : text;
+  }).filter(Boolean);
   return [...new Set(reasons)];
 }
 
@@ -311,5 +341,8 @@ export function taskLogView(task, stages) {
   ]);
   rows.push(...(before.get(lines.length) || []));
   addSavedChecks(task, stages, rows, anchors);
+  if (failedMigrationCheck(task)) {
+    for (const row of rows) row.text = taskFailureText(task, row.text);
+  }
   return { rows, anchors };
 }
