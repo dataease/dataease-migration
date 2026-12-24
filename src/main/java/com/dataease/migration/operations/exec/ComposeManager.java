@@ -1256,8 +1256,9 @@ public class ComposeManager {
     void verifyStopped(Map<String, Object> i, Map<String, String> c) throws Exception {
         var running = applicationStates(i, c);
         if (running.containsValue(true))
-            throw new IllegalStateException("服务仍在运行，禁止继续覆盖：" + String.join("、", running.keySet().stream()
-                    .filter(running::get).toList()));
+            throw OperationDiagnostic.failure("核对停服状态", "应用与配套服务",
+                    "服务仍在运行：" + String.join("、", running.keySet().stream().filter(running::get).toList()),
+                    "请停止上述服务，再重新核查。");
     }
 
     List<String> runningMigrationServices(Map<String, Object> i, Map<String, String> c) throws Exception {
@@ -1310,15 +1311,19 @@ public class ComposeManager {
         boolean guarded;
         List<String> services = migrationApplicationServices(i);
         if (!services.containsAll(previous)) throw new IllegalStateException("实例服务清单已变化。");
-        if (!applicationStates(i, c).keySet().containsAll(previous))
+        var states = applicationStates(i, c);
+        if (!states.keySet().containsAll(previous))
             throw new IllegalStateException("备份或迁移前运行的服务容器不再完整。");
+        if (states.entrySet().stream().anyMatch(entry -> entry.getValue() && !previous.contains(entry.getKey())))
+            throw new IllegalStateException("发现原清单外的服务已启动，请核对实例运行状态。");
+        var stopped = previous.stream().filter(service -> !states.get(service)).toList();
         boolean fullEnterprise = isManagedEnterprise(i) && previous.containsAll(services);
         try {
             String start = command(i) + " start ";
-            if (fullEnterprise) startEnterpriseDependencies(i, c, start, log);
-            String selected = fullEnterprise ? quote(text(i, "applicationService", ""))
-                    : String.join(" ", previous.stream().map(HostCommands::quote).toList());
-            host.run(i, c, start + selected, line -> {});
+            if (fullEnterprise) startEnterpriseDependencies(i, c, start, log, states);
+            var selected = stopped.stream().filter(name -> !fullEnterprise || name.equals(i.get("applicationService")))
+                    .map(HostCommands::quote).toList();
+            if (!selected.isEmpty()) host.run(i, c, start + String.join(" ", selected), line -> {});
             if (!runningMigrationServices(i, c).equals(previous))
                 throw new IllegalStateException("实例未恢复到停服前的运行状态。");
             String app = text(i, "applicationService", "");
@@ -1696,8 +1701,18 @@ public class ComposeManager {
 
     private void startEnterpriseDependencies(Map<String, Object> i, Map<String, String> c,
             String start, Consumer<String> log) throws Exception {
-        log.accept("启动 etcd、截图服务与同步执行器，等待容器间可以访问 etcd。");
-        host.run(i, c, start + "etcd api task-actuator", line -> {});
+        startEnterpriseDependencies(i, c, start, log, Map.of());
+    }
+
+    private void startEnterpriseDependencies(Map<String, Object> i, Map<String, String> c,
+            String start, Consumer<String> log, Map<String, Boolean> running) throws Exception {
+        var dependencies = List.of("etcd", "api", "task-actuator").stream()
+                .filter(name -> !Boolean.TRUE.equals(running.get(name))).toList();
+        if (!dependencies.isEmpty()) {
+            log.accept("启动配套服务：" + String.join("、", dependencies));
+            host.run(i, c, start + String.join(" ", dependencies), line -> {});
+        }
+        log.accept("等待容器间可以访问 etcd。");
         String etcd = containerId(i, c, "etcd");
         String api = containerId(i, c, "api");
         if (etcd.isBlank() || api.isBlank())
@@ -1712,6 +1727,10 @@ public class ComposeManager {
         while (System.nanoTime() < deadline) {
             if ((!bitnami || "etcd".equals(probeService(i, c, "docker exec " + quote(etcd) + " cat /proc/1/comm")))
                     && "200".equals(probeService(i, c, probe)) && etcdReady(i, c, etcd)) {
+                if (Boolean.TRUE.equals(running.get("apisix"))) {
+                    awaitEnterprise(i, c, true, log);
+                    return;
+                }
                 log.accept("etcd 已就绪，启动 APISIX 网关。");
                 var ids = serviceContainerIds(i, c, List.of("apisix"));
                 if (!ids.isEmpty() && needsGatewayRecreation(i, ids.get(0), container(i, c, ids.get(0)), etcdContainer)) {

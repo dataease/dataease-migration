@@ -2163,7 +2163,9 @@ public class ExecutionService {
             throw new IllegalStateException("迁移端口无效。");
         if (!host.capture(instance, credentials, "ss -H -ltn 'sport = :" + port
                 + "' && docker ps -q --filter publish=" + port).isBlank())
-            throw new IllegalStateException("端口 " + port + " 仍被占用，请核对占用服务后重试。");
+            throw OperationDiagnostic.failure("核查迁移端口", "检查端口 " + port + " 是否空闲",
+                    "端口 " + port + " 仍被占用。",
+                    "请检查该主机的监听进程和 Docker 端口映射，确认端口 " + port + " 已释放后重试。");
     }
 
     public void restoreTemporaryPort(Map<String,Object> source, Map<String,Object> target,
@@ -2218,6 +2220,12 @@ public class ExecutionService {
 
     public void checkMigrationDectl(Map<String, Object> target, Map<String, String> credentials) throws Exception {
         migrationDectl(target, credentials, "check");
+    }
+
+    public String inspectReturnDectl(Map<String, Object> target, Map<String, String> credentials) throws Exception {
+        String owner = migrationDectl(target, credentials, "inspect-return");
+        if (!Set.of("source", "missing", "created", "replaced").contains(owner)) throw new DectlUnconfirmed();
+        return owner;
     }
 
     public DectlChange switchMigrationDectl(Map<String, Object> source, Map<String, Object> target,
@@ -2285,7 +2293,7 @@ public class ExecutionService {
             result = host.capture(config, credentials, command).trim();
         } catch (Exception failure) {
             // A lost response can follow a successful rename. Do not retry a write blindly.
-            if (check) throw failure;
+            if (check || "inspect-return".equals(action)) throw failure;
             throw new DectlUnconfirmed(failure);
         }
         if ("restore".equals(action) && "occupied".equals(result)) return result;

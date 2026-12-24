@@ -910,6 +910,17 @@ body {
   text-align: right;
   justify-content: flex-end;
 }
+.task-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.task-pages .link:disabled {
+  color: #818ba0;
+  cursor: default;
+}
 .module-page .panel > .padded.plan-list {
   flex: 1;
 }

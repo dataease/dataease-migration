@@ -186,7 +186,7 @@ export default function PlatformLogDialog({ onClose, reference = "", initialLeve
             if (following && ready && node.scrollHeight - node.clientHeight - node.scrollTop > 12) pause();
           }}>
           {entries.map(entry => <LogRow key={entry.sequence} entry={entry} pause={pause}
-            openTask={taskIds.has(entry.reference) ? onOpenTask : undefined} />)}
+            openTask={taskIds.has(entry.reference) || /^task-[0-9a-f-]{36}$/.test(entry.reference) ? onOpenTask : undefined} />)}
           {!entries.length && !error && <div className="platform-log-status">
             {!ready && <span className="task-spinner" aria-hidden="true" />}
             {ready ? "暂无符合条件的日志" : "正在读取日志…"}

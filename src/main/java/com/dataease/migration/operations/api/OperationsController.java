@@ -74,8 +74,15 @@ public final class OperationsController {
     }
 
     @GetMapping("/state")
-    public Map<String, Object> state() {
-        return operations.state();
+    public Map<String, Object> state(
+            @RequestParam(value = "compact", defaultValue = "false") boolean compact,
+            @RequestParam(value = "history", defaultValue = "") String history,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "query", defaultValue = "") String query,
+            @RequestParam(value = "filter", defaultValue = "全部") String filter,
+            @RequestParam(value = "focus", defaultValue = "") String focus) {
+        return compact ? operations.state(new OperationsService.TaskWindow(history, page, query, filter, focus))
+                : operations.state();
     }
 
     @PostMapping("/instances/probe")

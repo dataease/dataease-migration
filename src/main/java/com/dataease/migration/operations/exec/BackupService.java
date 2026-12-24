@@ -91,14 +91,23 @@ public class BackupService {
     // new registration. Never relink by server name, address or directory alone.
     public static boolean readoptedVendorBackup(Map<String, Object> backup, Map<String, Object> instance) {
         if (!ORIGINAL_ENTERPRISE.equals(backup.get("restoreMode")) || backup.containsKey("importedAt")
-                || !ComposeManager.isVendorEnterprise(instance) || text(instance, "id", "").isBlank()
-                || text(backup, "instanceId", "").isBlank() || !text(instance, "deploymentId", "").isBlank()
+                || text(backup, "instanceId", "").isBlank() || !text(backup, "deploymentId", "").isBlank()
                 || !(backup.get("instanceSnapshot") instanceof Map<?, ?> saved)
-                || !ComposeManager.VENDOR_ENTERPRISE_ADAPTER.equals(saved.get("deploymentAdapter"))
-                || !matchesDeployment(backup, instance)) return false;
+                || !text(backup, "databaseIdentity", "").isBlank()
+                        && !backup.get("databaseIdentity").equals(instance.get("databaseIdentity"))) return false;
+        return (!text(backup, "databaseIdentity", "").isBlank() || "资源备份".equals(backup.get("scope")))
+                && readoptedVendorDeployment(saved, instance);
+    }
+
+    // Also used to carry the change timeline across registrations, never task privileges.
+    public static boolean readoptedVendorDeployment(Map<?, ?> saved, Map<String, Object> instance) {
         String machine = text(saved, "machineIdentity", "");
-        return (machine.isBlank() || machine.equals(instance.get("machineIdentity")))
-                && (!text(backup, "databaseIdentity", "").isBlank() || "资源备份".equals(backup.get("scope")))
+        return ComposeManager.isVendorEnterprise(instance) && !text(instance, "id", "").isBlank()
+                && text(instance, "deploymentId", "").isBlank() && text(saved, "deploymentId", "").isBlank()
+                && ComposeManager.VENDOR_ENTERPRISE_ADAPTER.equals(saved.get("deploymentAdapter"))
+                && (machine.isBlank() || machine.equals(instance.get("machineIdentity")))
+                && List.of("hostIdentity", "path", "composeProject").stream()
+                        .allMatch(k -> !text(saved, k, "").isBlank() && saved.get(k).equals(instance.get(k)))
                 && !text(saved, "databaseIdentity", "").isBlank()
                 && saved.get("databaseIdentity").equals(instance.get("databaseIdentity"))
                 && List.of("dbName", "dbType", "applicationService", "databaseService").stream()

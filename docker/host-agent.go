@@ -537,7 +537,7 @@ func local(w http.ResponseWriter, r *http.Request) {
 				w.Write(data)
 				return
 			}
-		case "check-migration", "promote", "restore", "remove-new":
+		case "check-migration", "promote", "restore", "remove-new", "inspect-return":
 			// Only the immutable image helper can move the host's dectl entry.
 			// Never accept a script, executable, digest or filesystem path from the caller.
 			action, expected := parts[4], r.URL.Query().Get("project")
