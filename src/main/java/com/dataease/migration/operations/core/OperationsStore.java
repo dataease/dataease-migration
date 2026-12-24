@@ -152,6 +152,11 @@ public final class OperationsStore {
     // stale backup, or copy identities / metadata back from an imported manifest.
     public synchronized Optional<Map<String, Object>> recordBackupCheck(
             Map<String, Object> snapshot, String status, boolean releaseChecked, String releaseIssue) {
+        return recordBackupCheck(snapshot, status, releaseChecked, releaseIssue, "");
+    }
+
+    public synchronized Optional<Map<String, Object>> recordBackupCheck(
+            Map<String, Object> snapshot, String status, boolean releaseChecked, String releaseIssue, String fileState) {
         if (!(snapshot.get("id") instanceof String id)) return Optional.empty();
         var current = find("backups", id);
         if (current.isEmpty()) return Optional.empty();
@@ -159,6 +164,7 @@ public final class OperationsStore {
         for (String field : List.of("artifactPath", "sha256", "verificationRevision"))
             if (!java.util.Objects.equals(record.get(field), snapshot.get(field))) return Optional.empty();
         record.put("status", status);
+        if (!fileState.isBlank()) record.put("verifiedFileState", fileState);
         if (releaseChecked) record.put("releaseChecked", true);
         else record.remove("releaseChecked");
         if (releaseIssue.isBlank()) record.remove("releaseIssue");
@@ -308,8 +314,12 @@ public final class OperationsStore {
                 && ("install".equals(task.get("kind")) || "restore".equals(task.get("kind")));
         if (row.containsKey("connectionProfile") || checked.stream().anyMatch(i -> id.equals(i.get("id")))) return false;
         if (direct) {
-            if (!"checking".equals(task.get("preparationPhase")) || !task.get("id").equals(row.get("provisionalInstallTask"))
-                    || !("restore".equals(task.get("kind")) ? "恢复准备中" : "待安装").equals(row.get("status"))
+            boolean untouched = "checking".equals(task.get("preparationPhase"))
+                    && ("restore".equals(task.get("kind")) ? "恢复准备中" : "待安装").equals(row.get("status"));
+            boolean confirmed = "unclaimed".equals(task.get("preparationPhase"))
+                    && "状态待确认".equals(row.get("status")) && task.get("reconciliation") instanceof Map<?,?> result
+                    && "resolved".equals(result.get("status"));
+            if (!(untouched || confirmed) || !task.get("id").equals(row.get("provisionalInstallTask"))
                     || row.containsKey("stagedMysqlContainer")) return false;
         } else if (!"待安装".equals(row.get("status")) && (checked.isEmpty() || !"状态待确认".equals(row.get("status"))))
             return false;

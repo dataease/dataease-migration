@@ -220,11 +220,33 @@ public final class MediaService {
     });
 
     public String backupFileState(Map<String, Object> record) throws Exception {
-        Path file = getPath(record);
+        return backupFileState(getPath(record));
+    }
+
+    public static String backupFileState(Path file) throws Exception {
         MessageDigest state = MessageDigest.getInstance("SHA-256");
         boolean unix = file.getFileSystem().supportedFileAttributeViews().contains("unix");
         addFileState(state, file.getParent(), file, unix);
         return HexFormat.of().formatHex(state.digest());
+    }
+
+    // A catalogue refresh only reads metadata. A temporary volume outage must not
+    // overwrite a verified record or alter the revision used by cleanup.
+    public void checkListedBackup(Map<String,Object> record, Map<String,Object> view) {
+        if (!"已校验".equals(record.get("status"))) return;
+        try {
+            Path file = getPath(record);
+            if (record.get("sizeBytes") instanceof Number size && Files.size(file) != size.longValue()) {
+                view.put("status", "已损坏");
+                view.put("fileIssue", "备份大小与登记不符。请恢复原文件，再重新校验。");
+            } else if (record.get("verifiedFileState") instanceof String verified && !verified.equals(backupFileState(file))) {
+                view.put("status", "待复核");
+                view.put("fileIssue", "备份文件已变化。请重新校验，确认内容完整。");
+            }
+        } catch (Exception unavailable) {
+            view.put("status", "不可访问");
+            view.put("fileIssue", "读不到备份文件。请检查备份卷挂载和读取权限，再重新校验。");
+        }
     }
 
     public String checkRetainedBackup(Map<String, Object> record) throws Exception {
@@ -299,6 +321,7 @@ public final class MediaService {
         try {
             if (saved) Files.move(destination, previous, StandardCopyOption.ATOMIC_MOVE);
             Files.move(incoming, destination, StandardCopyOption.ATOMIC_MOVE);
+            if (backup) result.put("verifiedFileState", backupFileState(result));
             return store.put(collection, id, result);
         } finally {
             finishRepair(receipt);

@@ -7,6 +7,7 @@ import com.dataease.migration.operations.core.OperationsStore;
 import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.core.OperationsApiException;
 import com.dataease.migration.operations.media.ArchiveSupport;
+import com.dataease.migration.operations.media.MediaService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -365,6 +366,7 @@ public class BackupService {
                 if (Files.notExists(artifact, LinkOption.NOFOLLOW_LINKS)) store.remove("pendingBackups", "BK-" + id);
                 throw failure;
             }
+            record.put("verifiedFileState", MediaService.backupFileState(artifact));
             log.accept("备份已完成AES-GCM加密、文件清单和SHA-256校验");
             return new CreatedBackup(record, registry);
         } finally {
@@ -423,22 +425,23 @@ public class BackupService {
         var retry = new LinkedHashMap<>(record);
         retry.remove("status");
         var verified = verify(retry);
-        return store.recordBackupCheck(record, "已校验", Boolean.TRUE.equals(verified.get("releaseChecked")), "")
+        return store.recordBackupCheck(record, "已校验", Boolean.TRUE.equals(verified.get("releaseChecked")), "",
+                        text(verified, "verifiedFileState", ""))
                 .orElseThrow(() -> OperationsApiException.conflict("备份记录已变化，请刷新后重新核对。"));
     }
 
     public Map<String, Object> verify(Map<String, Object> record) throws Exception {
         Path temp = Files.createTempDirectory(root, ".verify-");
         try {
-            Map<String, Object> manifest = unpack(record, temp);
+            var verified = verifiedArchive(record, temp);
+            var manifest = verified.manifest();
             Map<String, Object> result = new LinkedHashMap<>(manifest);
-            Path file = artifact(record);
-            // unpack has already compared the encrypted archive to the recorded SHA-256.
-            String digest = text(record, "sha256", "");
-            long bytes = Files.size(file);
-            result.put("artifactPath", file.toString());
-            result.put("sha256", digest.isBlank() ? ArchiveSupport.sha256(file) : digest);
+            long bytes = verified.size();
+            result.put("artifactPath", verified.file().toString());
+            result.put("sha256", verified.digest());
             result.put("sizeBytes", bytes);
+            result.put("verifiedFileState", verified.state());
+            result.put("lastCheckedAt", Instant.now().toString());
             result.put("size", bytes + " B");
             result.put("status", "已校验");
             // Verification results are local, never trust flags from an imported manifest.
@@ -1122,6 +1125,12 @@ public class BackupService {
 
     private Map<String, Object> unpack(Map<String, Object> record, Path destination)
             throws Exception {
+        return verifiedArchive(record, destination).manifest();
+    }
+
+    private record VerifiedArchive(Map<String, Object> manifest, Path file, long size, String digest, String state) {}
+
+    private VerifiedArchive verifiedArchive(Map<String, Object> record, Path destination) throws Exception {
         String previous = text(record, "status", "");
         if (MIXED_RELEASE.equals(previous)) throw releaseMismatch(record);
         if (Set.of("已损坏", "不可访问", "校验失败").contains(previous))
@@ -1167,14 +1176,17 @@ public class BackupService {
         }
     }
 
-    private Map<String, Object> readVerifiedArchive(Map<String, Object> record, Path destination)
+    private VerifiedArchive readVerifiedArchive(Map<String, Object> record, Path destination)
             throws Exception {
         Path file = artifact(record);
+        String state = MediaService.backupFileState(file);
+        long size = Files.size(file);
+        String digest = ArchiveSupport.sha256(file);
         String expected = text(record, "sha256", "");
         if (!expected.isBlank()
                 && !MessageDigest.isEqual(
                         expected.getBytes(StandardCharsets.US_ASCII),
-                        ArchiveSupport.sha256(file).getBytes(StandardCharsets.US_ASCII)))
+                        digest.getBytes(StandardCharsets.US_ASCII)))
             throw new BackupCheckFailure("已损坏", "备份文件的 SHA-256 与记录不符。");
         Path zip = destination.resolve("payload.zip");
         decrypt(file, zip);
@@ -1203,7 +1215,9 @@ public class BackupService {
                 || !scope.equals("数据备份") && !checksums.containsKey("resources.tar.gz"))
             throw new BackupCheckFailure("已损坏", "备份清单缺少所选范围的文件摘要。");
         if (checksRelease(manifest)) checkReleaseHistory(destination, manifest, checksums);
-        return manifest;
+        if (!state.equals(MediaService.backupFileState(file)))
+            throw new BackupCheckFailure("待复核", "校验期间文件已变化，请重新校验。");
+        return new VerifiedArchive(manifest, file, size, digest, state);
     }
 
     // A Compose switch and the database restore are not atomic. Read the archived
@@ -1283,7 +1297,14 @@ public class BackupService {
         Path temp = Files.createTempDirectory(root, ".export-");
         Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rwx------"));
         try {
-            unpack(record, temp); // Authenticate and verify every payload before re-encryption.
+            var manifest = unpack(record, temp);
+            // The task outcome is known only after sealing the original backup. Include just
+            // its safety classification in the authenticated portable payload, never the catalogue.
+            boolean known = !record.containsKey("importedAt") || Boolean.TRUE.equals(record.get("originRecorded"));
+            manifest.put("copyOrigin", Map.of("recorded", known,
+                    "recoveryCopy", Boolean.TRUE.equals(record.get("recoveryCopy")),
+                    "interruptedCopy", Boolean.TRUE.equals(record.get("interruptedCopy"))));
+            json.writeValue(temp.resolve("manifest.json").toFile(), manifest);
             Path payload = temp.resolve("payload");
             Files.createDirectory(payload);
             try (var paths = Files.list(temp)) {
@@ -1333,6 +1354,14 @@ public class BackupService {
         Map<String, Object> verified = verify(record);
         for (String field : List.of("id", "kind", "artifactPath", "fileName"))
             if (record.containsKey(field)) verified.put(field, record.get(field));
+        var origin = verified.remove("copyOrigin") instanceof Map<?,?> saved ? saved : Map.of();
+        boolean known = Boolean.TRUE.equals(origin.get("recorded"));
+        for (String flag : List.of("recoveryCopy", "interruptedCopy")) {
+            if (!(origin.get(flag) instanceof Boolean)) known = false;
+            if (Boolean.TRUE.equals(origin.get(flag))) verified.put(flag, true);
+            else verified.remove(flag);
+        }
+        verified.put("originRecorded", known);
         verified.put("importSha256", importedDigest);
         verified.put("importedAt", Instant.now().toString());
         verified.put("drillStatus", "未演练");

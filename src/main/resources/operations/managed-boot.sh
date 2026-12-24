@@ -16,7 +16,8 @@ owns_unit() {
        -f "$unit" && ! -L "$unit" &&
        "$(sha256sum -- "$unit" | cut -d' ' -f1)" == b349f8632fad28eda33f1b18f25941cbaebaa1393e65fbb746f868be8cc92e87 &&
        -f bin/dectl && ! -L bin && ! -L bin/dectl &&
-       "$(sha256sum -- bin/dectl | cut -d' ' -f1)" == "$launcher" &&
+       ( "$(sha256sum -- bin/dectl | cut -d' ' -f1)" == "$launcher" ||
+         "$(sha256sum -- bin/dectl | cut -d' ' -f1)" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ) &&
        -f .ops-runtime/compose-project && ! -L .ops-runtime/compose-project &&
        "$(cat .ops-runtime/compose-project)" == "$project" &&
        "$(systemctl show dataease.service -p FragmentPath --value)" == "$unit" &&

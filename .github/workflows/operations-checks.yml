@@ -4,7 +4,21 @@ on:
   pull_request:
     branches: [dev]
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: '构建双架构候选镜像并执行独立恢复回归和验收检查，不推送'
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      image_tag:
+        type: string
+        required: true
+    outputs:
+      approved_digest:
+        value: ${{ jobs.acceptance.outputs.digest }}
+      archive_sha:
+        value: ${{ jobs.regression.outputs.archive_sha }}
 
 permissions:
   contents: read
@@ -13,6 +27,9 @@ jobs:
   regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      archive_sha: ${{ steps.image.outputs.archive_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -34,5 +51,113 @@ jobs:
           mvn -B -ntp -Dtest='Test*,*Test,*Tests,*TestCase,*IT' clean verify
           unzip -tq "target/dataease-migration-$version-distribution.zip"
           unzip -Z1 "target/dataease-migration-$version.jar" | grep -Fx 'BOOT-INF/classes/static/help.html'
+      - name: Select checks
+        id: scope
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          version=$(python3 docker/version.py)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ( "$IMAGE_TAG" == "v$version" || "$CANDIDATE" == true ) ]]; then
+            echo 'release=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '仅基础检查，未执行独立恢复回归和实机验收。' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build container without publishing
+        if: steps.scope.outputs.release != 'true'
         run: docker build --build-arg APP_VERSION="$(python3 docker/version.py)" .
+      - uses: docker/setup-qemu-action@v4
+        if: steps.scope.outputs.release == 'true'
+      - uses: docker/setup-buildx-action@v4
+        if: steps.scope.outputs.release == 'true'
+      - name: Build one release candidate
+        if: steps.scope.outputs.release == 'true'
+        id: image
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+            --build-arg "APP_VERSION=$(python3 docker/version.py)" --no-cache \
+            --metadata-file meta.json --output "type=oci,dest=$RUNNER_TEMP/candidate.tar" .
+          digest=$(jq -er '."containerimage.digest"' meta.json)
+          python3 docker/release_gate.py --image "$RUNNER_TEMP/candidate.tar" --digest "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "archive_sha=$(sha256sum "$RUNNER_TEMP/candidate.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "候选镜像 $digest · 提交 $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.scope.outputs.release == 'true'
+        with:
+          name: candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  recovery:
+    needs: regression
+    if: github.event_name == 'workflow_dispatch' && needs.regression.outputs.digest != ''
+    environment: operations-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: product
+          persist-credentials: false
+      - name: Check private suite reference
+        env:
+          REPO: ${{ vars.OPERATIONS_QA_REPOSITORY }}
+          REV: ${{ vars.OPERATIONS_QA_REVISION }}
+        run: |
+          if [[ ! "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ || ! "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::请在 operations-regression 环境指定回归仓库和经过审核的完整提交号'
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.OPERATIONS_QA_REPOSITORY }}
+          ref: ${{ vars.OPERATIONS_QA_REVISION }}
+          token: ${{ secrets.OPERATIONS_QA_READ }}
+          path: qa
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify independent recovery suites
+        env:
+          DIGEST: ${{ needs.regression.outputs.digest }}
+          REV: ${{ vars.OPERATIONS_QA_REVISION }}
+        run: |
+          set -euo pipefail
+          test "$(git -C qa rev-parse HEAD)" = "$REV"
+          test "$(git -C product rev-parse HEAD)" = "$GITHUB_SHA"
+          docker compose version
+          base=src/test/java/com/dataease/migration/operations
+          for suite in app/OperationsRecoveryIT exec/AutomationReadbackIT app/ReleaseRecoveryIT; do
+            file="$base/$suite.java"
+            install -D -m 600 "qa/$file" "product/$file"
+          done
+          cd product
+          mvn -B -ntp -Dfrontend.skip=true -Dtest=OperationsRecoveryIT,AutomationReadbackIT,ReleaseRecoveryIT clean test
+          python3 docker/release_gate.py --reports target/surefire-reports >> "$GITHUB_STEP_SUMMARY"
+          echo "提交 $GITHUB_SHA · 镜像 $DIGEST · 回归套件 $REV" >> "$GITHUB_STEP_SUMMARY"
+
+  acceptance:
+    needs: [regression, recovery]
+    environment: operations-acceptance
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.evidence.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Match lab results to the candidate
+        id: evidence
+        env:
+          OPERATIONS_ACCEPTANCE: ${{ vars.OPERATIONS_ACCEPTANCE }}
+          DIGEST: ${{ needs.regression.outputs.digest }}
+        run: |
+          python3 docker/release_gate.py --acceptance --digest "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"

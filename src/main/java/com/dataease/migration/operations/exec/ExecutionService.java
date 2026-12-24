@@ -22,6 +22,7 @@ import java.util.function.Consumer;
 public class ExecutionService {
     public static final String NO_PLUGIN_REGISTRY_DETAIL = "按本次操作的插件覆盖范围，此环境未启用插件登记模块";
     private static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09",
             "af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585",
             "f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737",
             "60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca",
@@ -871,6 +872,44 @@ public class ExecutionService {
         for (Object bindings : ((Map<?, ?>) info.get("Ports")).values()) if (bindings instanceof List<?> values)
             for (var item : values) if (item instanceof Map<?, ?> binding && port.equals(binding.get("HostPort")))
                 throw new IllegalArgumentException("已有容器配置了端口 " + port + "，即使停用也可能发生冲突。");
+    }
+
+    // An unmounted installation can look like an empty directory. Record the target
+    // inode when present, otherwise the device on which the new tree would be made.
+    public String preparationVolume(Map<String, Object> target, Map<String, String> credentials) throws Exception {
+        String root = path(text(target, "path", ""));
+        String id = host.capture(target, credentials, "a=$(" + writableAncestor(root) + ") && test -n \"$a\" && "
+                + "if [ \"$a\" = " + quote(root) + " ]; then stat -c '%d:%i' -- \"$a\"; "
+                + "else stat -c '%d' -- \"$a\"; fi || printf unavailable").strip();
+        if (!id.matches("[0-9]+(:[0-9]+)?"))
+            throw OperationDiagnostic.failure("核对安装目录", "核对磁盘", "无法读取安装目录所在的磁盘。",
+                    "请检查目录挂载和读写权限，确认路径不含符号链接。");
+        return id;
+    }
+
+    // A preparation crash may leave Docker installed but must not have created a deployment.
+    public void verifyUnclaimedTarget(Map<String, Object> target, Map<String, String> credentials,
+            Map<String, Object> pkg) throws Exception {
+        String root = path(text(target, "path", ""));
+        String expected = text(target, "hostIdentity", "");
+        var runtime = new OfflineDockerRuntime(host).probe(target, credentials, pkg);
+        boolean installedRuntime = Boolean.TRUE.equals(target.get("runtimeBootstrap")) && expected.startsWith("machine:")
+                && !text(target, "machineIdentity", "").isBlank() && !runtime.bootstrap();
+        if (expected.isBlank() || !runtime.arch().equals(target.get("arch"))
+                || !expected.equals(runtime.identity()) && !installedRuntime)
+            throw new IllegalStateException("目标主机或 Docker 身份已变化，请先核对原服务器和挂载。");
+        if (runtime.mode() == OfflineDockerRuntime.Mode.REPAIR)
+            throw OperationDiagnostic.failure("现场核查", "核对 Docker", "目标主机的 Docker 命令不可用。",
+                    "请先恢复原 Docker 环境，再核对容器。");
+        if (!runtime.bootstrap()) {
+            String project = text(target, "composeProject", "");
+            if (hasDataEase(new LinkedHashMap<>(target), credentials)
+                    || !project.isBlank() && !host.capture(target, credentials,
+                            "docker ps -aq --filter " + quote("label=com.docker.compose.project=" + project)).isBlank())
+                throw OperationDiagnostic.failure("现场核查", "核对目标容器", "目标仍有部署容器或同名项目。",
+                        "请核对容器所属的 Compose 项目和安装目录，确认归属后再处理。");
+        }
+        new OfflineComposeInstaller(host, compose, json, database).checkDirectory(target, credentials, root, false);
     }
 
     private boolean hasDataEase(Map<String, Object> config, Map<String, String> creds) throws Exception {
@@ -1845,6 +1884,7 @@ public class ExecutionService {
                     json.writeValueAsString(operationConfig),
                     StandardCharsets.UTF_8);
             host.upload(config, creds, configuration, remote + "/operation.json");
+            if (!upgrade) progress.directoryClaimed();
             host.run(
                     config,
                     creds,
@@ -2098,11 +2138,32 @@ public class ExecutionService {
         var current = inspect(target, credentials);
         validateMigrationIdentity(target, current);
         compose.verifyStopped(current.instance(), current.credentials());
-        if (!port.matches("[1-9][0-9]{0,4}") || Integer.parseInt(port) > 65535
-                || !host.capture(target, credentials, "ss -H -ltn 'sport = :" + port
-                        + "' && docker ps -q --filter publish=" + port).isBlank())
-            throw new IllegalStateException("V2 原端口尚未释放，未切换 V3。");
+        checkFreeMigrationPort(target, credentials, port);
         changeMigrationPort(target, credentials, text(target, "port", ""), port);
+    }
+
+    public void checkPortReturn(Map<String,Object> source, Map<String,String> sourceCredentials,
+            Map<String,Object> target, Map<String,String> credentials, String temporary) throws Exception {
+        if (!migrationDectlPair(source, target) || temporary.equals(text(source, "port", "")))
+            throw new IllegalStateException("同机迁移的部署或端口已变化。");
+        var before = verifyStoppedMigrationSource(source, sourceCredentials);
+        if (!text(source, "port", "").equals(text(before.instance(), "port", "")))
+            throw new IllegalStateException("V2 业务端口已变化，请核对原部署。");
+        var current = inspect(target, credentials);
+        validateMigrationIdentity(target, current);
+        String actual = text(current.instance(), "port", "");
+        if (!actual.equals(text(source, "port", "")) && !actual.equals(temporary))
+            throw new IllegalStateException("V3 业务端口与迁移记录不一致，未停止 V3。");
+        checkFreeMigrationPort(target, credentials, temporary);
+    }
+
+    public void checkFreeMigrationPort(Map<String,Object> instance, Map<String,String> credentials, String port)
+            throws Exception {
+        if (!port.matches("[1-9][0-9]{0,4}") || Integer.parseInt(port) > 65535)
+            throw new IllegalStateException("迁移端口无效。");
+        if (!host.capture(instance, credentials, "ss -H -ltn 'sport = :" + port
+                + "' && docker ps -q --filter publish=" + port).isBlank())
+            throw new IllegalStateException("端口 " + port + " 仍被占用，请核对占用服务后重试。");
     }
 
     public void restoreTemporaryPort(Map<String,Object> source, Map<String,Object> target,
@@ -2375,7 +2436,9 @@ public class ExecutionService {
     public record UninstallCheck(boolean removed, String receipt) {}
 
     public UninstallCheck verifyUninstalled(Map<String, Object> i, Map<String, String> c, String identity,
-            boolean resume, Consumer<String> log) throws Exception {
+            String suffix, boolean resume, java.util.function.Supplier<String> reserve, Consumer<String> log) throws Exception {
+        if (!suffix.isBlank() && !suffix.matches("[a-zA-Z0-9]{8}"))
+            throw new IllegalArgumentException("归档标识无效，未操作原目录。");
         String project = text(i, "composeProject", "");
         if (!project.matches("[a-z0-9][a-z0-9_-]*") || !hostIdentity(i, c).equals(i.get("hostIdentity")))
             throw OperationDiagnostic.failure("核对卸载目标", "Docker 主机和 Compose 项目",
@@ -2396,6 +2459,20 @@ public class ExecutionService {
                 host.run(i, c, HostCommands.localDectl(path(text(i, "path", "")), "unlink"), line -> {});
                 return new UninstallCheck(true, receipt);
             }
+            if (!managedLocal(i) && !suffix.isBlank()) {
+                try {
+                    String receipt = host.capture(i, c, archiveCommand("recover", path(text(i, "path", "")), suffix)
+                            + " " + quote(project) + " " + quote(identity)).strip();
+                    if (receipt.matches(ARCHIVE_RECEIPT) && receipt.startsWith(suffix + "."))
+                        return new UninstallCheck(true, receipt);
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
+                } catch (Exception failed) {
+                    if (Thread.currentThread().isInterrupted()) throw failed;
+                }
+                throw OperationDiagnostic.failure("核对卸载结果", "核对本次归档",
+                        "原目录已移除，未能核实本次归档。未删除数据。", "请核对原主机上的归档、部署标识和 Compose 文件后重新核查。");
+            }
             return new UninstallCheck(true, "");
         }
         if (!"incomplete".equals(result) || !identity.matches("[0-9a-f]{64}"))
@@ -2406,9 +2483,11 @@ public class ExecutionService {
         requireSeparateDockerPaths(i, c, true);
         log.accept("项目容器已移除，正在核对原安装目录和挂载占用。");
         boolean local = managedLocal(i);
+        // Only a legacy task with a still-present installation may reserve a new location.
+        if (!local && suffix.isBlank()) suffix = reserve.get();
         String value = local ? localArchive(i, c, identity, false) :
                 host.capture(i, c, archiveCommand("resume", path(text(i, "path", "")), project)
-                        + " " + quote(identity)).strip();
+                        + " " + quote(identity) + " " + quote(suffix)).strip();
         if (!value.matches(ARCHIVE_RECEIPT)) {
             String reason = switch (value) {
                 case "changed" -> "安装目录、部署标识或 Compose 文件已变化。";
@@ -2420,9 +2499,9 @@ public class ExecutionService {
                     "请检查原服务器的卸载进程、目录及容器挂载，排除占用后重新核查。");
         }
         log.accept("已继续归档原目录，未重复移除容器或清理镜像。");
-        var resultAfterMove = verifyUninstalled(i, c, identity, false, log);
+        var resultAfterMove = verifyUninstalled(i, c, identity, suffix, false, reserve, log);
         if (!resultAfterMove.removed()) throw new IllegalStateException("归档后检测到同名项目容器，请重新核查。");
-        if (local && !value.equals(resultAfterMove.receipt()))
+        if (!value.equals(resultAfterMove.receipt()))
             throw new IllegalStateException("未能复核本次归档凭据，请重新核查。");
         return new UninstallCheck(true, value);
     }
@@ -2456,7 +2535,10 @@ public class ExecutionService {
                 "请核对原安装目录、挂载和残留进程后重试。");
     }
 
-    public String uninstall(Map<String, Object> i, Map<String, String> c, String identity, Consumer<String> log) throws Exception {
+    public String uninstall(Map<String, Object> i, Map<String, String> c, String identity,
+            String suffix, Consumer<String> log) throws Exception {
+        if (!identity.matches("[0-9a-f]{64}") || !suffix.matches("[a-zA-Z0-9]{8}"))
+            throw new IllegalArgumentException("尚未记录本次归档标识，已停止卸载。");
         byte[] program = vendorDectlProgram();
         String expected = sha256(program);
         String mysqlOnly = validateUninstall(i, c, expected);
@@ -2464,8 +2546,6 @@ public class ExecutionService {
         String script = root + "/bin/dectl";
         boolean community = ComposeManager.managedCommunity(i);
         String staged = root + (community ? "/.ops-install-claim/" : "/bin/") + ".dectl-" + UUID.randomUUID();
-        String prefix = "归档目录: " + Path.of(root).getParent().resolve(".dataease-uninstalled-");
-        List<String> suffixes = new ArrayList<>();
         Path local = Files.createTempFile("deops-uninstall-", ".sh");
         try {
             Files.write(local, program);
@@ -2474,42 +2554,20 @@ public class ExecutionService {
             host.run(i, c, "test \"$(sha256sum " + quote(staged) + " | cut -d' ' -f1)\" = " + quote(expected)
                     + " && chmod 700 " + quote(staged) + (community ? "" : " && mv -fT -- " + quote(staged) + " " + quote(script))
                     + " && (exec 9<" + quote(root) + "; if command -v flock >/dev/null; then flock -n 9 || exit 1; fi; "
-                    + "printf '%s\\n' " + quote(project) + " | " + quote(community ? staged : script) + " uninstall"
+                    + "printf '%s\\n' " + quote(project) + " | DEOPS_DEFER_ARCHIVE=true " + quote(community ? staged : script) + " uninstall"
                     + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : "") + ")",
                     line -> {
                         if (line.startsWith("已清理 ")) log.accept(line);
-                        if (line.startsWith(prefix)) suffixes.add(line.substring(prefix.length()));
                     });
         } finally {
             Files.deleteIfExists(local);
         }
-        boolean mounted = HostCommands.managedLocal(i);
-        String receipt = "";
-        if (mounted) {
-            log.accept("正在复制本机数据，归档写入完成后再清理原目录。");
-            receipt = localArchive(i, c, identity, false);
-            host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
-        }
-        String removed = mounted ? "contents=$(ls -A -- " + quote(root) + ") && test -z \"$contents\""
-                : "test ! -e " + quote(root);
-        host.run(i, c, removed + " && test ! -L " + quote(root)
-                + " && remaining=$(docker ps -aq --filter "
-                + quote("label=com.docker.compose.project=" + project) + ") && test -z \"$remaining\"", line -> {});
-        if (!hostIdentity(i, c).equals(i.get("hostIdentity")))
-            throw new IllegalStateException("卸载后未能确认原 Docker 服务，请检查目标机。");
-        host.run(i, c, COMPOSE + " version --short", line -> {});
+        log.accept(managedLocal(i) ? "正在归档本机数据，完成后再清理原目录。" : "正在核对卸载结果并归档原目录。");
+        var check = verifyUninstalled(i, c, identity, suffix, true, () -> suffix, log);
+        if (!check.removed() || check.receipt().isBlank())
+            throw new IllegalStateException("无法确认容器已移除并完成归档，请核查卸载结果。");
         log.accept("Docker 与 Compose 仍可用，保留共享镜像和其他部署。");
-        if (!mounted && suffixes.size() == 1 && suffixes.get(0).matches("[a-zA-Z0-9]{8}")) {
-            try {
-                receipt = host.capture(i, c, archiveCommand("seal", root, suffixes.get(0))).strip();
-            } catch (Exception failure) {
-                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-                // The service has already been removed. Never retry teardown or guess a directory.
-            }
-        }
-        if (receipt.matches(ARCHIVE_RECEIPT)) return receipt;
-        log.accept("未取得归档归属凭据。已保留数据，不能自动清理。");
-        return "";
+        return check.receipt();
     }
 
     private void requireSeparateDockerPaths(

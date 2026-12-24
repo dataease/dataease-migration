@@ -51,7 +51,7 @@ import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
-import { backupInstanceId, backupOrigin, backupPurpose, backupProtection, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
+import { backupInstanceId, backupOrigin, backupPurpose, backupProtection, unknownBackupOrigin, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
 function InstanceProtection({ instance, backups }) {
   const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
@@ -1579,7 +1579,8 @@ export default function App() {
             const item = state.instances.find((instance) => instance.id === id);
             if (item) setDialog({ type: "automation", item });
           }}
-          onAbort={(task) => setDialog({ type: "abort", item: task, originInstanceId: dialog.originInstanceId })}
+          onStartSource={(item) => setDialog({ type: "service", item, action: "start", fromTask: dialog })}
+          onAbort={(task, returnPort = false) => setDialog({ type: "abort", item: task, returnPort, originInstanceId: dialog.originInstanceId })}
           onReleaseProtection={(task) => setDialog({ type: "release-protection", item: task, previous: dialog })}
           onReconcile={(task) => setDialog({ type: "reconcile", item: task, originInstanceId: dialog.originInstanceId })}
           onInstanceAdmin={(item, type, acceptanceTaskId) => setDialog({
@@ -1828,13 +1829,15 @@ export default function App() {
           }
         >
           <ErrorNotice error={dialog.verifyError} />
+          {unknownBackupOrigin(selectedBackup) && <Notice tone="amber">旧备份未记录创建时的任务状态。请核对恢复点，再决定是否还原。</Notice>}
           {selectedBackup.interruptedCopy && <Notice>中断后补登记。文件已重新校验，原任务可能未完成。还原前请核对恢复点。</Notice>}
           {selectedBackup.recoveryCopy && <Notice tone="amber">故障期间副本，数据可能不完整。回退时请使用故障前的保护备份。</Notice>}
           {selectedBackup.cleanupBlocked && <Notice tone="amber">暂不能删除。{selectedBackup.cleanupBlocked}</Notice>}
           {!dialog.verifyError && selectedBackup.status === "版本不一致" && (
             <Notice tone="red">{selectedBackup.releaseIssue || "备份中的应用版本与数据库升级记录不符。请改用升级前校验通过的整体备份。"}</Notice>
           )}
-          {!dialog.verifyError && selectedBackup.status === "待复核" && (
+          {!dialog.verifyError && selectedBackup.fileIssue && <Notice tone="amber">{selectedBackup.fileIssue}</Notice>}
+          {!dialog.verifyError && !selectedBackup.fileIssue && selectedBackup.status === "待复核" && (
             <Notice>这是还原前保存的历史副本。请点击「重新校验」，核对应用版本与数据库升级记录。</Notice>
           )}
           <Facts
@@ -1854,6 +1857,7 @@ export default function App() {
               ],
               ["校验结果", selectedBackup.status === "版本不一致"
                 ? "文件完整，备份内版本冲突" : selectedBackup.status],
+              ...(selectedBackup.lastCheckedAt ? [["上次校验时间", date(selectedBackup.lastCheckedAt)]] : []),
               ...(selectedOptions.existing ? [
                 ["已有实例还原", selectedOptions.existing],
                 ["空机重建", selectedOptions.rebuild],
@@ -2043,7 +2047,7 @@ export default function App() {
       {dialog?.type === "service" && (
         <ConfirmDialog
           title={dialog.action === "start" ? "启动实例" : "停止实例"}
-          onClose={() => showInstance(dialog.item.id)}
+          onClose={() => dialog.fromTask ? setDialog(dialog.fromTask) : showInstance(dialog.item.id)}
           command={{ kind: "service", sourceId: dialog.item.id, action: dialog.action }}
           action={(task) => complete(task, undefined, dialog)}
         >
@@ -2092,6 +2096,14 @@ export default function App() {
               ? "将读取实际调度状态，不会重新授权或停止应用。"
               : dialog.item.registrationOnly
               ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
+              : dialog.item.checkReturnedPort
+              ? "将核对 V3 停服及临时端口、V2 原端口和服务状态。无需再次停止已恢复的 V2。"
+              : dialog.item.beforeTargetClaim
+              ? dialog.item.sameHostMigration
+                ? "请确认 V2 应用已停止、MySQL 仍在运行，且部署进程已结束。将核对 V3 目录和容器。"
+                : "请确认部署进程已结束。核实目标目录和容器未被占用后，恢复原登记。"
+              : dialog.item.additionalInstall
+              ? "请确认本次部署进程已结束、新实例已停止。仅核对原实例身份和状态，无需停止原实例。"
               : dialog.item.sourceOnlyRecovery
               ? "V3 尚未部署。请确认 V2 应用已停止且没有遗留进程或 SQL，保留 MySQL 运行。"
               : dialog.item.onlineBackupInterrupted
@@ -2103,7 +2115,7 @@ export default function App() {
               : <>请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
                 的后台进程和数据库会话，确认应用已停止。</>}
             {dialog.item.kind === "upgrade" && "保留 MySQL 运行。"}
-            {dialog.item.canResumeArchive ? "核查通过后解除任务锁。" :
+            {dialog.item.canResumeArchive || dialog.item.checkReturnedPort ? "核查通过后解除任务锁。" :
               dialog.item.targetBackupId && dialog.item.dataChanged
                 ? "核查通过后解除任务锁，仍需从任务详情还原保护备份。" : "核查通过后解除任务锁，不会自动续跑。"}
           </Notice>
@@ -2111,11 +2123,14 @@ export default function App() {
       )}
       {dialog?.type === "abort" && (
         <ConfirmDialog
-          title={dialog.item.v2ComponentUpgrade || dialog.item.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
+          title={dialog.returnPort ? (dialog.item.restartSource ? "交还端口并恢复 V2" : "交还 V2 端口")
+            : dialog.item.v2ComponentUpgrade || dialog.item.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
+          confirmCheckLabel={dialog.returnPort ? "已停止向 V3 写入，并已处理需要保留的新增数据" : undefined}
           confirmName={dialog.item.targetName}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/abort`, {
+              ...(dialog.returnPort ? { returnPort: true, writesStopped: true } : {}),
               confirmTargetName: dialog.item.targetName,
             });
             await refresh();
@@ -2123,7 +2138,11 @@ export default function App() {
           }}
         >
           <Notice tone="amber">
-            {dialog.item.apisixUpgrade
+            {dialog.returnPort
+              ? <>将停止 V3，恢复临时端口 {dialog.item.temporaryPort}。{dialog.item.restartSource ? "按迁移前清单启动 V2。" : "V2 保持停止，可稍后手动启动。"}V3 新增数据不会写回 V2。</>
+              : dialog.item.canReturnPort
+                ? "仅停止 V3，V2 保持停止，业务端口仍配置在 V3。如需恢复原入口，请选择交还端口。"
+              : dialog.item.apisixUpgrade
               ? "恢复升级前的 DataEase、APISIX 和整体备份，自动任务保持暂停。"
               : dialog.item.v2ComponentUpgrade
                 ? "恢复旧版 DataEase、内置 MySQL 和升级前的整体备份，自动任务保持暂停。"
