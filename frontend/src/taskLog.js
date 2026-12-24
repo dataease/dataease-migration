@@ -76,7 +76,7 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
       action: "确认原命令已结束，点击「核查执行状态」恢复原登记。无需停服。",
     };
     if (task.checkReturnedPort) return {
-      summary: "V3 已退回临时端口，V2 恢复结果待确认。",
+      summary: task.temporaryPortSaved ? "V3 已退回临时端口，V2 恢复结果待确认。" : "端口切换中断，需要核对 V2 和 V3 的实际状态。",
       action: "确认原命令已结束，点击「核查执行状态」。无需停止已恢复的 V2。",
     };
     if (task.beforeTargetClaim) return {
@@ -114,9 +114,14 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
         : "确认相关应用已停止、没有遗留进程或 SQL 后，点击「核查执行状态」。",
     };
   }
+  if (task.canVerifyPluginRuntime) return {
+    summary: "插件安装未提交，尚未确认原服务状态。",
+    action: "确认应用正在运行后，点击「重新核验运行状态」。核验不会安装插件或恢复自动任务。",
+  };
+  if (task.kind === "plugin" && task.runtimeCheckTaskId) return { summary: "插件安装未提交，原服务已通过核验。" };
   if (task.portReturned) return { summary: task.migrationImpact || task.error };
   if (task.portReturnPending && task.canReturnPort) return {
-    summary: "端口交还未完成。",
+    summary: task.reconciliation?.status === "resolved" ? task.error : "端口交还未完成。",
     action: "排除日志中的问题后，在本任务继续交还端口。",
   };
   if (task.canReturnPort) return {

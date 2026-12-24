@@ -96,6 +96,19 @@ fi
 # All replacements are local to the same filesystem. Keep the original V2
 # command intact for compensation if the acceptance transaction cannot commit.
 previous=$bin/.$project.dectl-v2
+if [[ "$action" == inspect-return ]]; then
+    if points_to "$link" "$target"; then
+        if ! exists "$previous"; then result created; fi
+        source_command "$previous" || result occupied
+        result replaced
+    fi
+    if ! exists "$link" && ! exists "$previous"; then result missing; fi
+    source_command "$link" || result occupied
+    if exists "$previous"; then
+        [[ "$(stat -c '%d:%i' -- "$link")" == "$(stat -c '%d:%i' -- "$previous")" ]] || result occupied
+    fi
+    result source
+fi
 if [[ "$action" == restore ]]; then
     points_to "$link" "$target" && source_command "$previous" || result occupied
     mv -Tf -- "$previous" "$link" || result denied

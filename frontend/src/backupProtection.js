@@ -47,7 +47,7 @@ export const backupCopyLabel = (backup) =>
     : unknownBackupOrigin(backup) ? "来源状态未确认" : "";
 
 // Only a linked protection point belongs in the protection filter.
-export function backupPurpose(backup, task) {
+export function backupPurpose(backup, task = backup.producingTask) {
   if (!task || backup.importedAt || backupCopyLabel(backup)) return "";
   if (task.kind === "migrate" && task.sourceBackupId === backup.id) return "迁移源端保护";
   if (task.targetResourceBackupId === backup.id) return "还原前资源保护";

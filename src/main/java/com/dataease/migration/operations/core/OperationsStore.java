@@ -189,7 +189,7 @@ public final class OperationsStore {
     /** Atomically retire the whole selection before deleting any files. The IDs also
      * serve as a durable cleanup queue if the process is interrupted after commit. */
     public synchronized void retireMedia(List<String> ids) {
-        retire(ids, false, List.of());
+        retire(ids, Map.of(), List.of());
     }
 
     // A single SQLite statement consumes the receipt and creates the catalogue row.
@@ -216,14 +216,16 @@ public final class OperationsStore {
         }
     }
 
-    public synchronized void retireBackups(List<String> ids, List<Map<String, Object>> linkedTasks) {
-        retire(ids, true, linkedTasks);
+    public synchronized void retireBackups(Map<String, String> fileStates, List<Map<String, Object>> linkedTasks) {
+        if (fileStates.isEmpty()) return;
+        retire(List.copyOf(fileStates.keySet()), fileStates, linkedTasks);
     }
 
-    private void retire(List<String> ids, boolean backups, List<Map<String, Object>> linkedTasks) {
+    private void retire(List<String> ids, Map<String, String> fileStates, List<Map<String, Object>> linkedTasks) {
+        boolean backups = !fileStates.isEmpty();
         String kind = backups ? "备份" : "软件包";
         String sql = backups
-                ? "UPDATE operations_records SET collection = 'retiredBackups' WHERE collection = 'backups' AND id = ?"
+                ? "UPDATE operations_records SET collection = 'retiredBackups', payload = json_set(payload, '$.cleanupFileState', ?2) WHERE collection = 'backups' AND id = ?1"
                 : "UPDATE operations_records SET collection = 'retiredMedia' WHERE collection IN ('packages','plugins') AND id = ?";
         try {
             database.setAutoCommit(false);
@@ -238,6 +240,7 @@ public final class OperationsStore {
                 }
                 for (String id : ids) {
                     update.setString(1, id);
+                    if (backups) update.setString(2, fileStates.get(id));
                     if (update.executeUpdate() != 1)
                         throw OperationsApiException.conflict(kind + "已变化，请刷新后重新选择。");
                 }

@@ -154,17 +154,66 @@ public final class MediaService {
         return path;
     }
 
+    private static String cleanupState(Path file) throws Exception {
+        if (!Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) return backupFileState(file);
+        Path parent = file.getParent();
+        if (Files.notExists(parent, LinkOption.NOFOLLOW_LINKS)) parent = parent.getParent();
+        var dir = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!dir.isDirectory() || dir.fileKey() == null) throw new IOException("Unknown backup volume");
+        return "absent-" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(dir.fileKey().toString().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    public String backupCleanupState(Map<String,Object> record) throws Exception {
+        return cleanupState(backupForCleanup(record));
+    }
+
+    // Rename changes ctime. Match the inode and content metadata across that
+    // boundary, then unlink only the private name, never the original path.
+    private static String moveIdentity(Path path) throws IOException {
+        var attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile() || attrs.fileKey() == null) throw new IOException("Unknown backup file");
+        return attrs.fileKey() + "/" + attrs.size() + "/" + attrs.lastModifiedTime();
+    }
+
+    private boolean removeConfirmedBackup(String id, Path original, Map<String,Object> record) throws Exception {
+        String ticket = text(record.get("cleanupTicket"));
+        if (ticket.isEmpty()) {
+            if (Files.notExists(original, LinkOption.NOFOLLOW_LINKS)) return true;
+            String identity = moveIdentity(original);
+            if (!cleanupState(original).equals(record.get("cleanupFileState"))) return false;
+            ticket = UUID.randomUUID().toString();
+            record.put("cleanupTicket", ticket);
+            record.put("cleanupIdentity", identity);
+            store.put("retiredBackups", id, record);
+        }
+        if (!ticket.matches(UUID_PATTERN)) return false;
+        Path staging = record.containsKey("importedAt") ? root : backups;
+        Path pending = staging.resolve(".retiring-" + ticket);
+        if (Files.notExists(pending, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.notExists(original, LinkOption.NOFOLLOW_LINKS)) return true;
+            if (!cleanupState(original).equals(record.get("cleanupFileState"))) return false;
+            Files.move(original, pending, StandardCopyOption.ATOMIC_MOVE);
+        }
+        if (!moveIdentity(pending).equals(record.get("cleanupIdentity"))) return false;
+        Files.delete(pending);
+        return Files.notExists(original, LinkOption.NOFOLLOW_LINKS);
+    }
+
     public boolean finishBackupCleanup(String id) {
         var retired = store.find("retiredBackups", id);
         if (retired.isEmpty()) return true;
         try {
             if (store.find("backups", id).isPresent()) throw new IOException("Backup still registered");
             Path path = backupForCleanup(retired.get());
-            Files.deleteIfExists(path);
+            if (!removeConfirmedBackup(id, path, retired.get())) {
+                org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("备份 {} 文件身份发生变化，已保留，请人工核对备份库。", id);
+                return false;
+            }
             if (retired.get().containsKey("importedAt")) Files.deleteIfExists(path.getParent());
             store.remove("retiredBackups", id);
             return true;
-        } catch (IOException | RuntimeException failure) {
+        } catch (Exception failure) {
             org.slf4j.LoggerFactory.getLogger(MediaService.class).warn("备份 {} 文件未清理完毕，服务重启后重试", id);
             return false;
         }
@@ -230,16 +279,21 @@ public final class MediaService {
         return HexFormat.of().formatHex(state.digest());
     }
 
-    // A catalogue refresh only reads metadata. A temporary volume outage must not
-    // overwrite a verified record or alter the revision used by cleanup.
-    public void checkListedBackup(Map<String,Object> record, Map<String,Object> view) {
-        if (!"已校验".equals(record.get("status"))) return;
+    // Bind the selection to the same observation used for the displayed status.
+    public String checkListedBackup(Map<String,Object> record, Map<String,Object> view) {
+        String state = "";
         try {
-            Path file = getPath(record);
+            Path file = checkedPath(record, "请核对备份存放位置。");
+            state = cleanupState(file);
+            if (!"已校验".equals(record.get("status"))) return state;
+            if (state.startsWith("absent-") || !Files.isReadable(file)) throw new IOException("Backup unavailable");
             if (record.get("sizeBytes") instanceof Number size && Files.size(file) != size.longValue()) {
                 view.put("status", "已损坏");
                 view.put("fileIssue", "备份大小与登记不符。请恢复原文件，再重新校验。");
-            } else if (record.get("verifiedFileState") instanceof String verified && !verified.equals(backupFileState(file))) {
+            } else if (text(record.get("verifiedFileState")).isBlank()) {
+                view.put("status", "待复核");
+                view.put("fileIssue", "旧备份尚未记录文件状态。请在此重新校验一次。");
+            } else if (!state.equals(record.get("verifiedFileState"))) {
                 view.put("status", "待复核");
                 view.put("fileIssue", "备份文件已变化。请重新校验，确认内容完整。");
             }
@@ -247,6 +301,7 @@ public final class MediaService {
             view.put("status", "不可访问");
             view.put("fileIssue", "读不到备份文件。请检查备份卷挂载和读取权限，再重新校验。");
         }
+        return state;
     }
 
     public String checkRetainedBackup(Map<String, Object> record) throws Exception {

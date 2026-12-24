@@ -62,7 +62,7 @@ def check_image(path, digest):
 
 
 def check_acceptance(digest):
-    sha = os.environ["GITHUB_SHA"]
+    sha = os.environ.get("GITHUB_SHA", "")
     require(re.fullmatch("[0-9a-f]{40}", sha), "缺少完整提交号")
     try:
         report = json.loads(os.environ.get("OPERATIONS_ACCEPTANCE", ""))

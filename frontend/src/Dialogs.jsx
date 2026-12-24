@@ -1149,6 +1149,7 @@ function TaskDialogContent({
   onAbort,
   onReleaseProtection,
   onStartSource,
+  onCheckRuntime,
   onReconcile,
   onAutomation,
   onInstanceAdmin,
@@ -1227,7 +1228,8 @@ function TaskDialogContent({
     return <ArchiveCleanupDialog task={task} onRefresh={onRefresh} onClose={() => setCleaning(false)} />;
   const stoppedSource = task.canStartSource && state.instances.find((item) =>
     item.id === task.instanceId && item.status === "已停止" && !item.recoveryRequired);
-  const contextActions = (stoppedSource || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
+  const verifyPlugin = task.canVerifyPluginRuntime && currentChange && registeredTarget;
+  const contextActions = (verifyPlugin || stoppedSource || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
         onClick={() => setCleaning(true)}>清理卸载归档</Button>}
@@ -1241,6 +1243,9 @@ function TaskDialogContent({
       {task.canReleaseProtection && <Button disabled={busy} onClick={() => onReleaseProtection(task)}>放弃回退保护</Button>}
       {requiresReconciliation && (
         <Button onClick={() => onReconcile(task)}>核查执行状态</Button>
+      )}
+      {verifyPlugin && (
+        <Button disabled={busy || !!activeTargetTask} onClick={() => onCheckRuntime(registeredTarget)}>重新核验运行状态</Button>
       )}
       {stoppedSource && (
         <Button disabled={busy} onClick={() => onStartSource(stoppedSource)}>启动原 V2</Button>

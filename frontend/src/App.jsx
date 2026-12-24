@@ -172,14 +172,26 @@ export default function App() {
     setToast(message);
     setTimeout(() => setToast(""), 4500);
   };
+  const history = page === "tasks" ? "tasks" : page === "backups" && tab === "还原记录" ? "restore" : "";
+  const [historyPage, setHistoryPage] = useState(1);
+  const pageKey = history ? new URLSearchParams({ history, page: historyPage, query, filter }).toString() : "";
+  const focus = dialog?.type === "task" ? dialog.id : dialog?.taskId || "";
+  const requestPath = "/state?compact=true" + (pageKey ? "&" + pageKey : "") +
+    (focus ? "&focus=" + encodeURIComponent(focus) : "");
+  const currentRequest = useRef(requestPath);
+  currentRequest.current = requestPath;
   const refreshSequence = useRef(0);
   const appliedRefresh = useRef(0);
   const refresh = async () => {
     const sequence = ++refreshSequence.current;
-    const next = await api("/state");
-    if (sequence > appliedRefresh.current) {
+    const path = currentRequest.current;
+    const next = await api(path);
+    if (path === currentRequest.current && sequence > appliedRefresh.current) {
       appliedRefresh.current = sequence;
-      setState({ ...empty, ...next });
+      const params = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+      params.delete("compact");
+      params.delete("focus");
+      setState({ ...empty, ...next, pageKey: params.toString() });
     }
     return next;
   };
@@ -207,6 +219,11 @@ export default function App() {
     window.addEventListener("session-expired", expire);
     return () => window.removeEventListener("session-expired", expire);
   }, []);
+  useEffect(() => {
+    if (!session?.authenticated || !history && !focus) return;
+    const timeout = setTimeout(() => refresh().catch(setError), history && query ? 220 : 0);
+    return () => clearTimeout(timeout);
+  }, [requestPath, session?.authenticated]);
   const activeWork = Boolean(flow?.protectionTaskId) || state.tasks.some(taskInProgress) ||
     state.downloads.some(isDownloadActive);
   useEffect(() => {
@@ -251,6 +268,7 @@ export default function App() {
       const id = location.hash.slice(1);
       if (menus.some((item) => item[0] === id)) {
         setPage(id);
+        setHistoryPage(1);
         setQuery("");
         setFilter("全部");
       }
@@ -276,6 +294,7 @@ export default function App() {
   const go = (id) => {
     location.hash = id;
     setPage(id);
+    setHistoryPage(1);
     setQuery("");
     setFilter("全部");
   };
@@ -437,13 +456,14 @@ export default function App() {
           aria-label={label}
           placeholder={label}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          maxLength={history ? 256 : undefined}
+          onChange={(event) => { setHistoryPage(1); setQuery(event.target.value); }}
         />
       </div>
       <Select
         aria-label="列表筛选"
         value={filter}
-        onChange={(event) => setFilter(event.target.value)}
+        onChange={(event) => { setHistoryPage(1); setFilter(event.target.value); }}
       >
         {options.map((option) => (
           <option key={option} value={option}>{optionLabel(option)}</option>
@@ -571,9 +591,10 @@ export default function App() {
       {!compact && <ListFooter count={rows.length} unit="条记录" />}
     </>
   );
+  const taskPage = state.pageKey === pageKey ? state.taskPage : null;
   const taskRows = (rows, compact = false) => (
     <>
-      <TableRegion label="任务记录">
+      <TableRegion key={compact ? "recent" : pageKey} label="任务记录">
         <table>
           <thead>
             <tr>
@@ -635,9 +656,18 @@ export default function App() {
             })}
           </tbody>
         </table>
-        {!rows.length && <Empty text="暂无任务记录" />}
+        {!rows.length && <Empty text={!compact && !taskPage ? error ? "任务读取失败，请刷新" : "正在读取任务…"
+          : !compact && (query.trim() || filter !== "全部") ? "没有匹配的任务" : "暂无任务记录"} />}
       </TableRegion>
-      {!compact && <ListFooter count={rows.length} />}
+      {!compact && <ListFooter count={taskPage?.total ?? "—"}>
+        {taskPage?.pages > 1 && <span className="task-pages">
+          <button className="link" disabled={taskPage.page <= 1}
+            onClick={() => setHistoryPage(taskPage.page - 1)}>上一页</button>
+          <span aria-live="polite">{taskPage.page} / {taskPage.pages}</span>
+          <button className="link" disabled={taskPage.page >= taskPage.pages}
+            onClick={() => setHistoryPage(taskPage.page + 1)}>下一页</button>
+        </span>}
+      </ListFooter>}
     </>
   );
   if (!session)
@@ -671,7 +701,8 @@ export default function App() {
         ? item.archivedByMigrationTo && matches({ ...item, status: "已迁移" })
         : !item.archivedByMigrationTo && matches(item.requiresLocalAdoption ? { ...item, status: "待接入" } : item))
     : deployedInstances.filter(matches);
-  const tasks = state.tasks.filter(matches);
+  const pageIds = new Set(taskPage?.ids);
+  const tasks = state.tasks.filter((item) => pageIds.has(item.id));
   const backups = state.backups.filter(matches);
   const media = (
     mediaTab === "package" ? state.packages : state.plugins
@@ -682,7 +713,7 @@ export default function App() {
       : null;
   const selectedTask =
     dialog?.type === "task"
-      ? state.tasks.find((item) => item.id === dialog.id) || dialog.task
+      ? state.tasks.find((item) => item.id === dialog.id) || dialog.task || { id: dialog.id, title: "任务详情" }
       : null;
   const selectedBackup =
     dialog?.type === "backup"
@@ -691,7 +722,7 @@ export default function App() {
   const selectedOptions = selectedBackup && restoreOptions(selectedBackup, state.instances, state.packages);
   const selectedOrigin = selectedBackup && backupOrigin(selectedBackup, state.instances);
   const producingTask = selectedBackup && !selectedBackup.importedAt &&
-    state.tasks.find((item) => item.id === selectedBackup.taskId);
+    (selectedBackup.producingTask || state.tasks.find((item) => item.id === selectedBackup.taskId));
   const selectedDownload = dialog?.type === "download-detail"
     ? state.downloads.find((item) => item.id === dialog.id) : null;
   const selectedMedia =
@@ -1022,6 +1053,7 @@ export default function App() {
                       className={item === tab ? "selected" : ""}
                       onClick={() => {
                         setTab(item);
+                        setHistoryPage(1);
                         setQuery("");
                         setFilter("全部");
                       }}
@@ -1044,7 +1076,7 @@ export default function App() {
                       "成功",
                       "失败",
                     ])}
-                    {taskRows(tasks.filter((item) => item.kind === "restore"))}
+                    {taskRows(tasks)}
                   </>
                 ) : (
                   <>
@@ -1409,29 +1441,14 @@ export default function App() {
               <PageHeading title="任务中心" />
               <ModuleSummary
                 items={[
-                  { label: "全部任务", value: state.tasks.length },
-                  {
-                    label: "执行中",
-                    value: state.tasks.filter(taskInProgress).length,
-                    tone: "green",
-                  },
-                  {
-                    label: "待处理",
-                    value: state.tasks.filter(
-                      (item) => item.status === "待验收",
-                    ).length,
-                    tone: "amber",
-                  },
-                  {
-                    label: "失败 / 待核查",
-                    value: state.tasks.filter((item) =>
-                      ["失败", "已中断", "状态待确认"].includes(item.status),
-                    ).length,
-                  },
+                  { label: "全部任务", value: state.taskCounts?.total ?? "—" },
+                  { label: "执行中", value: state.taskCounts?.running ?? "—", tone: "green" },
+                  { label: "待处理", value: state.taskCounts?.waiting ?? "—", tone: "amber" },
+                  { label: "失败 / 待核查", value: state.taskCounts?.failed ?? "—" },
                 ]}
               />
               <section className="panel">
-                <ListHeading title="任务记录" count={tasks.length} />
+                <ListHeading title="任务记录" count={taskPage?.total ?? "—"} />
                 {toolbar("搜索任务、编号或实例", [
                   "全部",
                   "执行中",
@@ -1579,6 +1596,7 @@ export default function App() {
             const item = state.instances.find((instance) => instance.id === id);
             if (item) setDialog({ type: "automation", item });
           }}
+          onCheckRuntime={(item) => start("check", item)}
           onStartSource={(item) => setDialog({ type: "service", item, action: "start", fromTask: dialog })}
           onAbort={(task, returnPort = false) => setDialog({ type: "abort", item: task, returnPort, originInstanceId: dialog.originInstanceId })}
           onReleaseProtection={(task) => setDialog({ type: "release-protection", item: task, previous: dialog })}
@@ -1797,7 +1815,7 @@ export default function App() {
           appliedRefresh.current = ++refreshSequence.current;
           setState((current) => ({ ...current, backups: current.backups.filter((item) => !ids.has(item.id)) }));
           setDialog(null);
-          if (pending) setError(`已移除记录，仍有 ${pending} 份备份文件未删除。请检查数据卷权限，重启运维中心后会重试。`);
+          if (pending) setError(`已移除记录，保留了 ${pending} 份待核对文件。请查看平台日志，核对文件是否被替换及数据卷权限。`);
           else notify(`已删除 ${removed} 份备份`);
           void refresh().catch(setError);
         }} />}
@@ -2097,7 +2115,7 @@ export default function App() {
               : dialog.item.registrationOnly
               ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
               : dialog.item.checkReturnedPort
-              ? "将核对 V3 停服及临时端口、V2 原端口和服务状态。无需再次停止已恢复的 V2。"
+              ? "请先停止 V3 应用和配套服务。将核对两端的端口、服务状态和 dectl 指向。V3 已退回临时端口时，无需再次停止已恢复的 V2。"
               : dialog.item.beforeTargetClaim
               ? dialog.item.sameHostMigration
                 ? "请确认 V2 应用已停止、MySQL 仍在运行，且部署进程已结束。将核对 V3 目录和容器。"
