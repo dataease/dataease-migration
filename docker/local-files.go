@@ -186,11 +186,8 @@ var fileLocks = map[string]*sync.Mutex{"v2": {}, "v3": {}}
 // verifies the marker and the original mount, never a path supplied by the JVM.
 var archiveReceipt = regexp.MustCompile(`^[A-Za-z0-9]{8}\.[0-9a-f-]{36}$`)
 
-func unusedArchive(receipt string) bool {
-	if !archiveReceipt.MatchString(receipt) {
-		return false
-	}
-	dir := "/opt/dataease-operations/.dataease-uninstalled-" + receipt[:8]
+func unusedArchive(suffix string) bool {
+	dir := hostState + "/.dataease-uninstalled-" + suffix
 	var items []struct{ Mounts []struct{ Source string } }
 	if !inspect("containers/json?all=1", &items) {
 		return false
@@ -205,6 +202,8 @@ func unusedArchive(receipt string) bool {
 	return true
 }
 
+var localArchiveAction = regexp.MustCompile(`^archive-(run|lookup)-([a-f0-9]{64})-([a-z0-9][a-z0-9_-]*)$`)
+
 func localFiles(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) != 5 || roots[parts[3]] == "" || r.Method != "POST" {
@@ -216,7 +215,7 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 	lock.Lock()
 	defer lock.Unlock()
 	if receipt, ok := strings.CutPrefix(action, "purge-"); ok {
-		if unusedArchive(receipt) {
+		if archiveReceipt.MatchString(receipt) && unusedArchive(receipt[:8]) {
 			cmd := exec.Command("/usr/local/sbin/de-uninstall-archive", "purge", "mounted", dir, receipt)
 			cmd.Env = []string{"PATH=/usr/bin:/bin"}
 			if output, err := cmd.Output(); err == nil {
@@ -236,19 +235,32 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
 		return
 	}
+	args := []string{action, dir, strconv.Itoa(appID)}
+	if match := localArchiveAction.FindStringSubmatch(action); match != nil {
+		action = "archive-" + match[1]
+		args[0] = action
+		args = append(args, match[2], match[3])
+		if !unusedArchive(match[2][:8]) {
+			refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
+			return
+		}
+	} else if action == "archive-run" || action == "archive-lookup" {
+		refuse(w, http.StatusForbidden, "FILES", "REQUEST")
+		return
+	}
 	switch action {
 	case "deployment", "resources":
 		if deploymentAccess(dir, action == "resources") == nil {
 			fmt.Fprint(w, "ready")
 			return
 		}
-	case "gateway-check", "gateway-export", "gateway-import", "mysql-check", "mysql-copy", "mysql-restore", "mysql-clean", "archive":
-		if !permitsFiles(dir, action) {
+	case "gateway-check", "gateway-export", "gateway-import", "mysql-check", "mysql-copy", "mysql-restore", "mysql-clean", "archive-space", "archive-run", "archive-lookup":
+		if action != "archive-space" && !permitsFiles(dir, action) {
 			log.Printf("Local %s %s refused: deployment, mount or state mismatch", parts[3], action)
 			refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
 			return
 		}
-		cmd := exec.Command("/usr/local/sbin/de-local-files", action, dir, strconv.Itoa(appID))
+		cmd := exec.Command("/usr/local/sbin/de-local-files", args...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin"}
 		if output, err := cmd.Output(); err == nil {
 			w.Write(output)
@@ -270,7 +282,7 @@ func permitsFiles(dir, action string) bool {
 	if !inspect("containers/json?all=1&filters="+url.QueryEscape(string(filter)), &items) {
 		return false
 	}
-	if action == "archive" {
+	if action == "archive-run" || action == "archive-lookup" {
 		if len(items) != 0 {
 			return false
 		}

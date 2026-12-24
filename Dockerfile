@@ -47,7 +47,11 @@ COPY --chmod=0700 src/main/resources/operations/uninstall-archive.sh /usr/local/
 COPY --chmod=0755 docker/setup-code /usr/local/bin/setup-code
 
 COPY --from=application-build /build/target/dataease-migration-${APP_VERSION}.jar /opt/apps/app.jar
-COPY plugins /opt/apps/plugins
+# Normalize only the packaged plugins, even for a checkout made with umask 077.
+COPY --chown=0:61537 plugins/ /opt/apps/plugins/
+RUN chmod 0750 /opt/apps/plugins && chmod 0640 /opt/apps/plugins/*.jar && \
+    /bin/setpriv --reuid=61537 --regid=61537 --clear-groups \
+    /bin/sh -ec 'for jar in /opt/apps/plugins/*.jar; do test -f "$jar" && test -r "$jar" || exit 1; done'
 
 # SQLite JDBC extracts its native library at startup. Docker tmpfs mounts may be noexec.
 ENV JAVA_OPTIONS="-Dorg.sqlite.tmpdir=/home/migration/sqlite"

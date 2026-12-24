@@ -67,10 +67,17 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
     const reconciliation = task.reconciliation;
     if (reconciliation?.status === "blocked" && reconciliation.diagnostic)
       return { summary: task.error || reconciliation.diagnostic.reason, action: reconciliation.diagnostic.advice };
-    if (task.kind === "uninstall") return {
-      summary: "卸载中断，实例仍锁定。",
-      action: "请确认原服务器上没有遗留的卸载进程，再点击「核查执行状态」。核查不会删除归档。",
+    if (task.onlineBackupInterrupted) return {
+      summary: "在线备份中断，实例仍锁定。",
+      action: "确认没有遗留的备份进程或 SQL 后，点击「核查执行状态」。无需停服。",
     };
+    if (task.kind === "uninstall") {
+      const failure = task.uncertaintyReason === "service_restart" ? null : task.failureDiagnostic;
+      return {
+        summary: failure?.reason || "卸载中断，实例仍锁定。",
+        action: [failure?.advice, "确认卸载和归档进程均已结束后，点击「核查执行状态」。"].filter(Boolean).join(" "),
+      };
+    }
     const interrupted = task.interruptedStage || task.currentStage;
     const upgrade = task.kind === "upgrade";
     return {

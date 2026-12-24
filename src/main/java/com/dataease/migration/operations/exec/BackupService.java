@@ -315,16 +315,14 @@ public class BackupService {
             Path artifact = root.resolve(id + ".debackup");
             Map<String, Object> record = new LinkedHashMap<>(manifest);
             Optional<Boolean> registry = data ? Optional.of(hasPluginRegistry(database.readManifest(payload))) : Optional.empty();
-            try {
-                encrypt(zip, artifact);
-                record.put("artifactPath", artifact.toString());
-                record.put("sha256", ArchiveSupport.sha256(artifact));
-                record = verify(record);
-            } catch (Exception failure) {
-                try { Files.deleteIfExists(artifact); }
-                catch (IOException cleanup) { failure.addSuppressed(cleanup); }
-                throw failure;
-            }
+            // A restart cleans .work-* directories. Publish only a complete, verified file.
+            Path staged = temp.resolve(artifact.getFileName());
+            encrypt(zip, staged);
+            record.put("artifactPath", staged.toString());
+            record.put("sha256", ArchiveSupport.sha256(staged));
+            record = verify(record);
+            Files.move(staged, artifact, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            record.put("artifactPath", artifact.toString());
             log.accept("备份已完成AES-GCM加密、文件清单和SHA-256校验");
             return new CreatedBackup(record, registry);
         } finally {

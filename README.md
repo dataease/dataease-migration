@@ -75,4 +75,4 @@ java -jar target/dataease-migration-1.1.jar
 
 手册源文件在 [docs/](docs/index.md)。修改 Markdown 或截图后，前端构建会自动生成 `/help.html`，Maven 发行 ZIP 同时保留 Markdown 和原图。
 
-维护者更新版本时，修改 `pom.xml` 的项目版本，再执行 `python3 docker/version.py --sync` 同步镜像、Compose 和文档。去掉 `--sync` 可仅检查一致性。预发布标签使用 `v<版本>-rc.1` 格式。更新主版本标签和 `latest` 时，选择正式版本及 AMD64、ARM64 双架构。
+维护者更新版本时，修改 `pom.xml` 的项目版本，再执行 `python3 docker/version.py --sync` 同步镜像、Compose 和文档。去掉 `--sync` 可仅检查一致性。正式镜像使用 `v<版本>` 标签，必须同时构建 AMD64 和 ARM64，可选更新主版本和 `latest`。单架构验证使用 `dev` 或 `v<版本>-rc.1`。

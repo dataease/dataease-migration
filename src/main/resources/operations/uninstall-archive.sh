@@ -87,15 +87,20 @@ if [[ "$action" == seal ]]; then
     printf '%s\n' "$receipt"
     exit 0
 fi
-[[ "$action" == purge && "$receipt" =~ ^[a-zA-Z0-9]{8}\.[0-9a-f-]{36}$ ]]
+[[ ( "$action" == purge || "$action" == verify ) && "$receipt" =~ ^[a-zA-Z0-9]{8}\.[0-9a-f-]{36}$ ]]
 [[ -f "$marker" && ! -L "$marker" && "$(stat -c %h -- "$marker")" == 1 ]]
 [[ "$(< "$marker")" == "$(proof "$receipt")" ]]
+if [[ "$action" == verify ]]; then exit 0; fi
 # Refuse unexpected siblings, bind mounts (including same-device mounts) and
 # Docker references, even for stopped containers. Mounted mode checks Docker in Go.
 shopt -s nullglob dotglob
 entries=("$archive"/*)
 # Report expected safety blocks separately without exposing file names.
-[[ ${#entries[@]} == 2 ]] || exit 41
+if [[ "$mode" == mounted && -f "$archive/.ops-origin" && ! -L "$archive/.ops-origin" ]]; then
+    [[ ${#entries[@]} == 3 && "$(< "$archive/.ops-origin")" =~ ^[0-9a-f]{64}$ ]] || exit 41
+else
+    [[ ${#entries[@]} == 2 ]] || exit 41
+fi
 while read -r _ _ _ _ mount _; do
     printf -v mount '%b' "$mount"
     [[ "$mount" != "$archive" && "$mount" != "$archive/"* ]] || exit 42
@@ -115,6 +120,7 @@ cd -P -- "$archive"
 [[ "$(< .ops-uninstalled)" == "$(proof "$receipt")" ]]
 rm -rf --one-file-system -- "./${root##*/}"
 [[ ! -e "./${root##*/}" && ! -L "./${root##*/}" ]]
+if [[ "$mode" == mounted ]]; then rm -f -- .ops-origin; fi
 rm -- .ops-uninstalled
 rmdir -- "$archive"
 printf 'removed\n'

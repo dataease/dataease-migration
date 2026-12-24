@@ -98,19 +98,118 @@ case "$action" in
         real_dir "$mysql"
         rm -rf -- "$patch/mysql-upgraded" "$patch/mysql-next"
         ;;
-    archive)
+    archive-space|archive-run|archive-lookup)
+        # Bind mounts cannot be atomically renamed into the archive. Copy first, then
+        # retire only the recorded entries after the copy and receipt are durable.
+        export LC_ALL=C
+        base=/opt/dataease-operations
+        helper=/usr/local/sbin/de-uninstall-archive
+        [[ "$(realpath -- "$base")" == "$base" && -d "$base" && -w "$base" ]]
         exec 9<"$root"
-        flock -n 9
-        real_dir .ops-install-claim
+        flock -n 9 || { echo busy; exit 0; }
+        check_space() {
+            local needed available
+            needed=$(du -skx -- "$root" | cut -f1)
+            available=$(df -Pk -- "$base" | awk 'END {print $4}')
+            [[ "$needed" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ ]]
+            needed=$((needed + needed / 20 + 8192))
+            if (( available < needed )); then
+                printf 'space %s %s\n' "$needed" "$available"
+                exit 0
+            fi
+        }
+        archive=
+        if [[ "$action" != archive-space ]]; then
+            expected=$4 project=$5
+            [[ "$expected" =~ ^[0-9a-f]{64}$ && "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+            suffix=${expected:0:8}
+            archive=$base/.dataease-uninstalled-$suffix
+        fi
         while read -r _ _ _ _ mount _; do
             printf -v mount '%b' "$mount"
-            [[ "$mount" != "$root/"* ]]
+            if [[ "$mount" == "$root/"* || ( -n "$archive" && ( "$mount" == "$archive" || "$mount" == "$archive/"* ) ) ]]; then
+                echo mounted; exit 0
+            fi
         done < /proc/self/mountinfo
-        archive=$(mktemp -d /opt/dataease-operations/.dataease-uninstalled-XXXXXXXX)
-        mkdir -- "$archive/${root##*/}"
-        shopt -s dotglob nullglob
-        mv -- "$root"/* "$archive/${root##*/}/"
-        /usr/local/sbin/de-uninstall-archive seal mounted "$root" "${archive##*-}" || printf 'untracked\n'
+        if [[ "$action" == archive-space ]]; then
+            check_space
+            echo ready
+            exit
+        fi
+        payload=$archive/${root##*/}
+        work=$archive/.pending
+        changed() { echo changed; exit 0; }
+        binding=$(printf '%s\n' "$expected" "$project" "$root" "$(stat -c '%i:%w' -- "$root")" | sha256sum | cut -d' ' -f1)
+        original() { [[ "$("$helper" identify mounted "$root" "$project")" == "$expected" ]] || changed; }
+        if absent "$archive"; then
+            if [[ "$action" == archive-lookup ]]; then echo untracked; exit; fi
+            original
+            check_space
+            init=$(mktemp -d "$base/.archive-preparing-XXXXXXXX")
+            printf '%s\n' "$binding" > "$init/.ops-origin"
+            mkdir "$init/.pending"
+            mv -Tn -- "$init" "$archive"
+            absent "$init"
+        fi
+        [[ ! -L "$archive" && "$(stat -c '%u:%a' "$archive")" == 0:700 &&
+           -f "$archive/.ops-origin" && ! -L "$archive/.ops-origin" &&
+           "$(< "$archive/.ops-origin")" == "$binding" ]] || changed
+        # Directory timestamps change as their children are removed. Pin the inode
+        # for directories and also size and nanosecond modification time for files.
+        inventory() {
+            (cd "$1" && find . -xdev -mindepth 1 \( -type d -printf 'd:%D:%i:%p\0' -o -printf '%y:%D:%i:%s:%T@:%p\0' \) | sort -z)
+        }
+        sealed() {
+            [[ -f "$archive/.ops-uninstalled" && ! -L "$archive/.ops-uninstalled" ]] || changed
+            receipt=$(sed -n '2p' "$archive/.ops-uninstalled")
+            [[ "${receipt%%.*}" == "$suffix" ]] || changed
+            "$helper" verify mounted "$root" "$receipt" || changed
+        }
+        if ! absent "$work"; then
+            [[ -d "$work" && ! -L "$work" ]] || changed
+            if absent "$work/ready"; then
+                original
+                # No source entry is removed in the copying phase, even on ENOSPC.
+                rm -rf --one-file-system -- "$payload"
+                rm -f -- "$archive/.ops-uninstalled"
+                check_space
+                inventory "$root" > "$work/source"
+                # Send only a failure category to the API. cp diagnostics can contain
+                # private filenames, and free space may recover as the copy is removed.
+                if ! copy_error=$(cp -ax -- "$root" "$payload" 2>&1 | awk '
+                    /No space left on device|Disk quota exceeded/ { full=1 }
+                    /Permission denied|Read-only file system|Operation not permitted/ { denied=1 }
+                    END { print full ? "copy-full" : denied ? "copy-denied" : "copy-failed" }
+                '); then
+                    rm -rf --one-file-system -- "$payload"
+                    echo "$copy_error"; exit 0
+                fi
+                original
+                inventory "$root" | cmp -s - "$work/source" || changed
+                inventory "$payload" > "$work/copy"
+                "$helper" seal mounted "$root" "$suffix" > "$work/receipt"
+                sync -f "$archive"
+                mv -T -- "$work/receipt" "$work/ready"
+                sync -f "$archive"
+            fi
+            sealed
+            [[ "$receipt" == "$(< "$work/ready")" ]] || changed
+            inventory "$payload" | cmp -s - "$work/copy" || changed
+            # A retry may see a subset of the original tree. Never remove additions
+            # or replacements, or follow links. Directories must be empty to remove.
+            find . -xdev -depth -mindepth 1 -print0 > "$work/remaining"
+            inventory "$root" > "$work/current"
+            comm -z -23 "$work/current" "$work/source" > "$work/unexpected"
+            [[ ! -s "$work/unexpected" ]] || changed
+            xargs -0 -r rm -fd -- < "$work/remaining"
+            [[ -z "$(ls -A)" ]] || changed
+            sync -f "$root"
+            mv -T -- "$work" "$archive/.finished"
+        fi
+        sealed
+        [[ -z "$(ls -A)" ]] || changed
+        rm -rf --one-file-system -- "$archive/.finished"
+        printf '%s\n' "$receipt"
         ;;
     *) exit 1 ;;
 esac

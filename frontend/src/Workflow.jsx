@@ -945,7 +945,7 @@ export default function Workflow({
           </div>
           {kind === "backup" ? (
             <p className="wf-help">
-              保存后按计划执行，本次不立即运行；新备份校验通过后才清理旧副本。
+              保存后按计划执行。新备份校验通过后，只清理同类旧副本。
             </p>
           ) : (
             <Notice>保存后按计划执行，本次不会立即运行。</Notice>

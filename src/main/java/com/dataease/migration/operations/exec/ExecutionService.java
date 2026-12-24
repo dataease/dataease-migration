@@ -2220,6 +2220,18 @@ public class ExecutionService {
 
     public void validateUninstall(Map<String, Object> i, Map<String, String> c) throws Exception {
         validateUninstall(i, c, sha256(vendorDectlProgram()));
+        if (managedLocal(i)) {
+            String result = host.capture(i, c, localFiles(i, "archive-space")).strip();
+            String[] size = result.split(" ");
+            if (size.length == 3 && "space".equals(size[0]))
+                throw OperationDiagnostic.failure("核对卸载目标", "归档空间",
+                        "本机归档空间不足。含预留空间至少需要 " + (Long.parseLong(size[1]) + 1023) / 1024
+                                + " MiB，可用 " + Long.parseLong(size[2]) / 1024 + " MiB。",
+                        "请释放归档盘空间后重试。尚未移除容器。");
+            if ("mounted".equals(result))
+                throw new IllegalStateException("本机安装目录内有独立挂载，请核对挂载后重试。尚未移除容器。");
+            if (!"ready".equals(result)) throw new IllegalStateException("本机安装目录正在使用，未移除容器。");
+        }
     }
 
     public String installedDatabaseContainer(Map<String, Object> i, Map<String, String> c) throws Exception {
@@ -2354,7 +2366,14 @@ public class ExecutionService {
                 + "elif " + removed + "; then printf removed; else printf incomplete; fi");
         if ("present".equals(result)) return new UninstallCheck(false, "");
         host.run(i, c, COMPOSE + " version --short", line -> {});
-        if ("removed".equals(result)) return new UninstallCheck(true, "");
+        if ("removed".equals(result)) {
+            if (managedLocal(i) && identity.matches("[0-9a-f]{64}")) {
+                String receipt = localArchive(i, c, identity, true);
+                host.run(i, c, HostCommands.localDectl(path(text(i, "path", "")), "unlink"), line -> {});
+                return new UninstallCheck(true, receipt);
+            }
+            return new UninstallCheck(true, "");
+        }
         if (!"incomplete".equals(result) || !identity.matches("[0-9a-f]{64}"))
             throw OperationDiagnostic.failure("核对卸载结果", "原目录归属",
                     "容器已移除，缺少原目录的归属凭据。", "请在原服务器人工核对并归档旧目录，再核查执行状态。");
@@ -2363,13 +2382,10 @@ public class ExecutionService {
         requireSeparateDockerPaths(i, c, true);
         log.accept("项目容器已移除，正在核对原安装目录和挂载占用。");
         boolean local = managedLocal(i);
-        String value = host.capture(i, c, archiveCommand(local ? "check-mounted" : "resume",
-                path(text(i, "path", "")), project) + " " + quote(identity)).strip();
-        if (local && value.equals("ready")) {
-            value = host.capture(i, c, localFiles(i, "archive")).strip();
-            host.run(i, c, HostCommands.localDectl(path(text(i, "path", "")), "unlink"), line -> {});
-        }
-        if (!value.matches(ARCHIVE_RECEIPT) && !(local && value.equals("untracked"))) {
+        String value = local ? localArchive(i, c, identity, false) :
+                host.capture(i, c, archiveCommand("resume", path(text(i, "path", "")), project)
+                        + " " + quote(identity)).strip();
+        if (!value.matches(ARCHIVE_RECEIPT)) {
             String reason = switch (value) {
                 case "changed" -> "安装目录、部署标识或 Compose 文件已变化。";
                 case "busy" -> "原卸载进程未结束或项目容器仍存在。";
@@ -2382,10 +2398,41 @@ public class ExecutionService {
         log.accept("已继续归档原目录，未重复移除容器或清理镜像。");
         var resultAfterMove = verifyUninstalled(i, c, identity, false, log);
         if (!resultAfterMove.removed()) throw new IllegalStateException("归档后检测到同名项目容器，请重新核查。");
-        return new UninstallCheck(true, value.matches(ARCHIVE_RECEIPT) ? value : "");
+        if (local && !value.equals(resultAfterMove.receipt()))
+            throw new IllegalStateException("未能复核本次归档凭据，请重新核查。");
+        return new UninstallCheck(true, value);
     }
 
-    public String uninstall(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+    private String localArchive(Map<String, Object> i, Map<String, String> c, String identity, boolean lookup)
+            throws Exception {
+        String project = text(i, "composeProject", "");
+        if (!identity.matches("[0-9a-f]{64}") || !project.matches("[a-z0-9][a-z0-9_-]*"))
+            throw new IllegalArgumentException("缺少本次卸载的目录凭据。");
+        String action = (lookup ? "archive-lookup-" : "archive-run-") + identity + "-" + project;
+        String result = host.capture(i, c, localFiles(i, action)).strip();
+        if (result.matches(ARCHIVE_RECEIPT)) return result;
+        if (lookup && "untracked".equals(result)) return "";
+        String step = "本机卸载归档";
+        if (result.startsWith("space ") || result.equals("copy-full"))
+            throw OperationDiagnostic.failure(step, "归档空间", "归档盘空间不足，原文件已保留。",
+                    "请释放归档盘空间或增加配额，再从本任务继续归档。");
+        if (result.equals("copy-denied"))
+            throw OperationDiagnostic.failure(step, "归档权限", "复制归档时访问被拒绝，原文件已保留。",
+                    "请核对安装目录的读取权限和归档盘的写入权限，再继续归档。");
+        if (result.equals("copy-failed"))
+            throw OperationDiagnostic.failure(step, "复制安装目录", "归档复制未完成，原文件已保留。",
+                    "请检查归档盘空间和写入权限，再从本任务继续归档。");
+        if (result.equals("changed"))
+            throw OperationDiagnostic.failure(step, "核对目录归属", "原安装目录或归档内容与卸载记录不一致，已停止清理。",
+                    "请核对部署标识、Compose 文件和目录内的文件变动，确认原归档完整后重试。");
+        if (result.equals("mounted"))
+            throw OperationDiagnostic.failure(step, "核对挂载", "安装目录或归档目录中存在独立挂载，已停止清理。",
+                    "请核对挂载用途，移出独立挂载后重试。");
+        throw OperationDiagnostic.failure(step, "核对目录占用", "无法确认归档归属或目录仍在使用，已停止清理。",
+                "请核对原安装目录、挂载和残留进程后重试。");
+    }
+
+    public String uninstall(Map<String, Object> i, Map<String, String> c, String identity, Consumer<String> log) throws Exception {
         byte[] program = vendorDectlProgram();
         String expected = sha256(program);
         String mysqlOnly = validateUninstall(i, c, expected);
@@ -2415,7 +2462,8 @@ public class ExecutionService {
         boolean mounted = HostCommands.managedLocal(i);
         String receipt = "";
         if (mounted) {
-            receipt = host.capture(i, c, localFiles(i, "archive")).strip();
+            log.accept("正在复制本机数据，归档写入完成后再清理原目录。");
+            receipt = localArchive(i, c, identity, false);
             host.run(i, c, HostCommands.localDectl(root, "unlink"), line -> {});
         }
         String removed = mounted ? "contents=$(ls -A -- " + quote(root) + ") && test -z \"$contents\""

@@ -53,6 +53,26 @@ public final class OperationsStore {
         return readList(collection, "SELECT payload FROM operations_records WHERE collection = ? ORDER BY sequence");
     }
 
+    // A service restart only needs a bounded list of IDs. Close the cursor before
+    // loading and updating each complete record, including its original log.
+    public synchronized List<String> taskIdsInStates(Set<String> states) {
+        if (states.isEmpty()) return List.of();
+        String slots = String.join(",", java.util.Collections.nCopies(states.size(), "?"));
+        String sql = "SELECT id FROM operations_records WHERE collection = 'tasks'"
+                + " AND json_extract(payload, '$.state') IN (" + slots + ") ORDER BY sequence";
+        try (PreparedStatement query = database.prepareStatement(sql)) {
+            int index = 1;
+            for (String state : states) query.setString(index++, state);
+            try (ResultSet rows = query.executeQuery()) {
+                List<String> ids = new ArrayList<>();
+                while (rows.next()) ids.add(rows.getString(1));
+                return ids;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot read unfinished operations", failure);
+        }
+    }
+
     // Never put these projections back into the store. Keep log lines out of the
     // Java object graph when polling the dashboard, including for legacy records.
     public synchronized List<Map<String, Object>> taskIndex() {
@@ -178,7 +198,14 @@ public final class OperationsStore {
         try {
             database.setAutoCommit(false);
             try (PreparedStatement update = database.prepareStatement(sql)) {
-                for (var task : linkedTasks) put("tasks", String.valueOf(task.get("id")), task);
+                // Apply only the credential-link patch to each complete task. A list
+                // projection must never overwrite the stored execution log.
+                for (var patch : linkedTasks) {
+                    String taskId = String.valueOf(patch.get("id"));
+                    var complete = get("tasks", taskId);
+                    complete.putAll(patch);
+                    put("tasks", taskId, complete);
+                }
                 for (String id : ids) {
                     update.setString(1, id);
                     if (update.executeUpdate() != 1)

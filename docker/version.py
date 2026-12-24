@@ -41,11 +41,14 @@ def main():
             release = re.fullmatch(rf"[vV]?({NUMBER})(?:[-_][A-Za-z0-9][A-Za-z0-9_.-]*)?", tag)
             if not release or release[1] != version:
                 sys.exit(f"镜像标签应与项目版本 {version} 一致，预发布版本请使用 v{version}-rc.1 格式")
-    if args.latest:
-        if args.tag not in (version, "v" + version):
-            sys.exit(f"仅正式版本 v{version} 可同时更新主版本和 latest")
+    stable_tag = "v" + version
+    if args.latest and args.tag != stable_tag:
+        sys.exit(f"仅正式版本 {stable_tag} 可同时更新主版本和 latest")
+    if args.tag and re.fullmatch(rf"[vV]?{NUMBER}", args.tag):
+        if args.tag != stable_tag:
+            sys.exit(f"正式镜像标签必须为 {stable_tag}，与 Compose 默认镜像一致")
         if sorted((args.platforms or "").split(",")) != ["linux/amd64", "linux/arm64"]:
-            sys.exit("更新主版本和 latest 必须同时构建 linux/amd64 和 linux/arm64")
+            sys.exit("正式镜像必须同时构建 linux/amd64 和 linux/arm64，单架构测试请使用预发布标签")
 
     changes = {}
     for name, patterns in REFERENCES.items():
