@@ -214,6 +214,32 @@ public final class MediaService {
         return packageDisplay(record);
     }
 
+    // Only cache successful digest checks in this process, bound to the inode and change time.
+    private final Map<String, String> retainedDigests = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> entry) { return size() > 1024; }
+    });
+
+    public String backupFileState(Map<String, Object> record) throws Exception {
+        Path file = getPath(record);
+        MessageDigest state = MessageDigest.getInstance("SHA-256");
+        boolean unix = file.getFileSystem().supportedFileAttributeViews().contains("unix");
+        addFileState(state, file.getParent(), file, unix);
+        return HexFormat.of().formatHex(state.digest());
+    }
+
+    public String checkRetainedBackup(Map<String, Object> record) throws Exception {
+        String state = backupFileState(record);
+        Path file = getPath(record);
+        String digest = text(record.get("sha256"));
+        boolean cacheable = file.getFileSystem().supportedFileAttributeViews().contains("unix");
+        boolean cached = cacheable && digest.equals(retainedDigests.get(state));
+        if (!(record.get("sizeBytes") instanceof Number size) || size.longValue() != Files.size(file)
+                || (!cached && !digest.equals(ArchiveSupport.sha256(file))) || !state.equals(backupFileState(record)))
+            throw bad("备份文件已变化，请重新校验。");
+        if (cacheable) retainedDigests.put(state, digest);
+        return state;
+    }
+
     public boolean reusable(Map<String,Object> record) throws Exception {
         try {
             if ("package".equals(record.get("kind"))) {

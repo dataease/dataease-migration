@@ -201,16 +201,39 @@ public class SshCommandExecutor {
     public static final class LocalForward implements AutoCloseable {
         private final int port;
         private final Session session;
+        private final String destination;
+        private final int destinationPort;
         private final boolean shared;
         private boolean closed;
 
-        private LocalForward(int port, Session session, boolean shared) {
+        private LocalForward(int port, Session session, boolean shared, String destination, int destinationPort) {
             this.port = port;
             this.session = session;
             this.shared = shared;
+            this.destination = destination;
+            this.destinationPort = destinationPort;
         }
 
         public int port() { return port; }
+
+        // The local listener hides the SSH channel-open error behind a socket reset.
+        // Only after a failed request, probe the same route on the existing session.
+        public synchronized boolean administrativelyProhibited() {
+            if (closed || !session.isConnected() || Thread.currentThread().isInterrupted()) return false;
+            ChannelDirectTCPIP probe = null;
+            try {
+                probe = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                probe.setHost(destination);
+                probe.setPort(destinationPort);
+                probe.connect(2000);
+                return false;
+            } catch (JSchException unavailable) {
+                // JSch puts the SSH_OPEN_ADMINISTRATIVELY_PROHIBITED reason in exitStatus.
+                return probe != null && probe.getExitStatus() == 1;
+            } finally {
+                if (probe != null) probe.disconnect();
+            }
+        }
 
         @Override public synchronized void close() {
             if (closed) return;
@@ -233,7 +256,7 @@ public class SshCommandExecutor {
         try {
             int local = session.setPortForwardingL("127.0.0.1", 0, destination, port);
             var sessions = transports.get();
-            return new LocalForward(local, session, sessions != null && sessions.containsValue(session));
+            return new LocalForward(local, session, sessions != null && sessions.containsValue(session), destination, port);
         } catch (Exception failure) {
             releaseTransport(session);
             throw failure;

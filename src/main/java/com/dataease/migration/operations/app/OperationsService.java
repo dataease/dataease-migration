@@ -149,12 +149,14 @@ public final class OperationsService {
 
     @PostConstruct
     public synchronized void recoverInterruptedTasks() {
+        recoverBackupPublications();
         recoverPlanSubmissions();
         var interrupted = Set.of("checking_acceptance", "queued", "running", "aborting", "accepting", "reconciling");
         for (String taskId : store.taskIdsInStates(interrupted)) {
             var task = store.get("tasks", taskId);
             String state = text(task, "state");
-            if ("checking_acceptance".equals(state)) {
+            var verificationTarget = interruptedVerificationTarget(task);
+            if (verificationTarget.isPresent()) {
                 String detail = "运维服务重启时中断了运行核验，请重新核验。";
                 markStageFailed(task, detail);
                 var acceptance = new LinkedHashMap<>(map(task, "acceptance"));
@@ -164,8 +166,12 @@ public final class OperationsService {
                         "error", detail, "currentCheck", "", "liveChecks", List.of(), "acceptance", acceptance));
                 task.remove("currentCheckStartedAt");
                 task.remove("stageActivity");
+                task.putIfAbsent("executionEndedAt", now());
+                task.put("duration", duration(task));
                 appendLog(task, detail);
-                store.put("tasks", text(task, "id"), task);
+                var target = verificationTarget.get();
+                target.put("status", "待验收");
+                store.saveInstanceAndTask(target, task);
                 continue;
             }
             // saveInstanceAndTask commits the verified old deployment and this flag
@@ -187,7 +193,8 @@ public final class OperationsService {
                 continue;
             }
             boolean neverStarted = "queued".equals(state) && !hasExecutionEvidence(task);
-            if (MUTATIONS.contains(text(task, "kind")) && !neverStarted && !readOnlyStage(task)) {
+            if (MUTATIONS.contains(text(task, "kind")) && !neverStarted
+                    && ("reconciling".equals(state) || !readOnlyStage(task))) {
                 markReconciliationRequired(
                         text(task, "id"),
                         null,
@@ -196,7 +203,8 @@ public final class OperationsService {
                 continue;
             }
             task.put("state", "failed");
-            if (neverStarted) task.put("targetUnchanged", true);
+            boolean untouched = neverStarted || "checking".equals(preparationPhase(task));
+            if (untouched) task.put("targetUnchanged", true);
             task.put("status", "失败");
             task.put("endedAt", now());
             task.put("failureStage", text(task, "currentStage"));
@@ -208,10 +216,78 @@ public final class OperationsService {
                             ? "调度器已确认暂停，后续核验因运维服务重启中断。请刷新实际状态。"
                             : "只读检查在服务重启时中断，未自动续跑，可重新运行检查。");
             markStageFailed(task, text(task, "error"));
-            if (neverStarted && !map(map(task, "command"), "registeredHostSnapshot").isEmpty())
-                store.saveInstanceAndTask(map(map(task, "command"), "registeredHostSnapshot"), task);
-            else if (!neverStarted || !store.discardPendingTarget(task)) store.put("tasks", text(task, "id"), task);
+            if (!untouched || !restorePendingRegistration(task)) store.put("tasks", taskId, task);
         }
+    }
+
+    private void recoverBackupPublications() {
+        for (var receipt : store.list("pendingBackups")) {
+            String id = text(receipt, "id");
+            try {
+                if (store.find("backups", id).isPresent() || store.find("retiredBackups", id).isPresent()) {
+                    store.remove("pendingBackups", id);
+                    continue;
+                }
+                media.getPath(receipt);
+                var verified = execution.verifyBackup(receipt);
+                if (!id.equals(text(verified, "id")) || !"backup".equals(verified.get("kind"))
+                        || !text(receipt, "sha256").equals(verified.get("sha256"))) throw conflict("备份身份不符。");
+                // Never infer a completed task, rollback point or active plan from a recovered file.
+                var recovered = new LinkedHashMap<>(receipt);
+                recovered.remove("stagingDirectory");
+                recovered.putAll(obj("interruptedCopy", true, "createdAt", text(verified, "date")));
+                store.publishBackup(recovered);
+                platformLogs.publish(PlatformLogs.Level.INFO, "备份恢复", "中断的备份已重新校验并补登记。", id);
+            } catch (Exception unavailable) {
+                platformLogs.publish(PlatformLogs.Level.WARN, "备份恢复",
+                        "待登记备份未通过核对。请检查备份卷和文件完整性，恢复后重启重试。", id);
+            }
+        }
+    }
+
+    private Optional<Map<String, Object>> interruptedVerificationTarget(Map<String, Object> task) {
+        if (!ACCEPTANCE_KINDS.contains(text(task, "kind"))) return Optional.empty();
+        String state = text(task, "state"), stage = text(task, "currentStage");
+        // A legacy worker used running / accepting for the check as well as the cutover.
+        boolean verifying = "checking_acceptance".equals(state)
+                ? stage.isBlank() || REGISTER_TARGET_STAGE.equals(stage) || RUNTIME_CHECK_STAGE.equals(stage)
+                : Set.of("running", "accepting").contains(state) && RUNTIME_CHECK_STAGE.equals(stage);
+        var snapshot = map(task, "targetInstanceSnapshot");
+        String targetId = text(task, "targetId");
+        if (!verifying || targetId.isBlank() || !targetId.equals(text(snapshot, "id"))) return Optional.empty();
+        return store.find("instances", targetId).filter(target ->
+                Set.of("核验中", "待验收").contains(text(target, "status"))
+                        && sameTaskDeployment(target, snapshot)
+                        && text(target, "hostIdentity").equals(text(snapshot, "hostIdentity"))
+                        && text(target, "databaseIdentity").equals(text(snapshot, "databaseIdentity")));
+    }
+
+    private boolean restorePendingRegistration(Map<String, Object> task) {
+        return restorePendingRegistration(task, List.of());
+    }
+
+    private boolean restorePendingRegistration(Map<String, Object> task, List<Map<String, Object>> checked) {
+        var command = map(task, "command");
+        String id = text(command, "newTargetId");
+        if (id.isBlank() || !id.equals(text(task, "targetId")) || bool(task, "dataChanged")
+                || bool(task, "deploymentStarted")) return false;
+        var pending = store.find("instances", id).orElse(Map.of());
+        var original = map(command, "registeredHostSnapshot");
+        if (original.isEmpty()) original = map(task, "retryRegistration");
+        if (!original.isEmpty()) {
+            boolean confirmed = "resolved".equals(text(map(task, "reconciliation"), "status"))
+                    && "状态待确认".equals(text(pending, "status")) && text(task, "id").equals(text(pending, "deploymentId"));
+            if (!id.equals(text(original, "id")) || !confirmed && !Set.of("待安装", "恢复准备中").contains(text(pending, "status"))
+                    || pending.containsKey("stagedMysqlContainer")
+                    || !text(pending, "deploymentId").isBlank() && !text(task, "id").equals(text(pending, "deploymentId")))
+                return false;
+            var registrations = new ArrayList<>(checked);
+            registrations.add(original);
+            store.saveInstancesAndTask(registrations, task);
+        } else if (!store.discardPendingTarget(task, checked)) return false;
+        String created = text(pending, "initialAdminCredentialRef");
+        if (!created.equals(text(original, "initialAdminCredentialRef"))) discardSubmissionCredential(created);
+        return true;
     }
 
     @PreDestroy
@@ -1143,7 +1219,7 @@ public final class OperationsService {
                 target.put("composeProject", command.get("sameHostTargetProject"));
             }
             pending = new LinkedHashMap<>(target);
-            if (command.containsKey("installHostId") && retryId.isBlank()) pending.put("provisionalInstallTask", id);
+            if (retryId.isBlank() && !sameHostMigration(command)) pending.put("provisionalInstallTask", id);
             pending.put("status", kind.equals("install") || sameHostMigration(command) ? "待安装" : "恢复准备中");
             pending.put("revision", number(registration, "revision") + 1);
             pending.put("credentialRef", command.get("credentialRef"));
@@ -1200,6 +1276,10 @@ public final class OperationsService {
                         text(target, "version"),
                         "automation",
                         pausedAutomation());
+        if (!text(command, "newTargetId").isBlank()) {
+            task.put("preparationPhase", "checking");
+            if (registration.isEmpty()) store.find("instances", targetId).ifPresent(old -> task.put("retryRegistration", old));
+        }
         String purpose = text(command, "restorePurpose");
         if (purpose.isBlank()) purpose = text(command, "purpose");
         if (rehearsalTarget(target) || "rehearsal".equals(text(command, "purpose"))) purpose = "rehearsal";
@@ -1245,7 +1325,7 @@ public final class OperationsService {
             task.put("error", "任务队列已满或服务正在停止，未执行环境变更。");
             task.put("endedAt", now());
             if (registration.isEmpty()) {
-                if (!store.discardPendingTarget(task)) store.put("tasks", id, task);
+                if (!restorePendingRegistration(task)) store.put("tasks", id, task);
             }
             else store.saveInstanceAndTask(registration, task);
             throw conflict("任务队列已满，请稍后重新预检查。");
@@ -1300,6 +1380,7 @@ public final class OperationsService {
                     execution.checkSourceSyncIdle(source, sourceCredentials);
                     var running = execution.runningMigrationServices(source, sourceCredentials);
                     sourceRunningBeforeMigration = running;
+                    updateTask(taskId, obj("preparationPhase", "source"));
                     stage(taskId, "停止 V2 应用与配套服务", 6, "V2 仅保留内置 MySQL 运行。", () -> {
                         stopIfRunning(source, sourceCredentials, running, log);
                         execution.validateMigrationIdentity(source, execution.inspect(source, sourceCredentials));
@@ -1308,6 +1389,7 @@ public final class OperationsService {
                     });
                     stage(taskId, "创建并校验源端保护备份", 12,
                             () -> createMigrationProtection(taskId, source, sourceCredentials, true, log));
+                    updateTask(taskId, obj("preparationPhase", "deploying"));
                     stage(taskId, "在同一主机准备独立 V3", 22, () -> {
                         execution.install(store.get("packages", required(command, "packageId")), target,
                                 targetCredentials, false, log, new ExecutionService.InstallProgress() {
@@ -1415,6 +1497,7 @@ public final class OperationsService {
             } else if (kind.equals("backup")) {
                 String scope = text(command, "scope");
                 beginStage(taskId, BACKUP_RECHECK, 5);
+                if (!text(command, "planId").isBlank()) requireRoutineBackup(source);
                 var inspection = execution.inspectBackupSource(source, sourceCredentials, scope);
                 var observed = inspection.instance();
                 execution.validateBackupIdentity(source, inspection, scope);
@@ -1431,6 +1514,8 @@ public final class OperationsService {
                 if (pause && vendor && services.contains(text(observed, "applicationService")) != appRunning)
                     throw conflict("核对备份范围期间应用启停状态发生变化，请等待服务稳定后重试。");
                 boolean running = vendor ? !services.isEmpty() : appRunning;
+                if (pause && running && recoveryRequired(source))
+                    throw conflict("实例待恢复，暂不能自动停启服务。请选择在线备份，或停止应用后再备份。");
                 updateCurrentStage(taskId, services.isEmpty() ? "" : "备份后将恢复：" + String.join("、", services), true);
                 if (pause && running) {
                     backupServiceChange = true;
@@ -1527,7 +1612,7 @@ public final class OperationsService {
                 }
                 if (text(command, "targetId").isBlank()) {
                     target.put("operationPurpose", "restore");
-                    updateTask(taskId, obj("deploymentStarted", true));
+                    updateTask(taskId, obj("deploymentStarted", true, "preparationPhase", "deploying"));
                     execution.install(store.get("packages", text(command, "packageId")), target,
                             targetCredentials, false, log, installProgress(taskId, 5, 40, false));
                 } else if (protectionRecovery) {
@@ -1659,6 +1744,7 @@ public final class OperationsService {
                     execution.adoptNativeForUpgrade(store.get("packages", required(command, "vendorRollbackPackageId")),
                             target, targetCredentials, log);
                 }
+                if ("install".equals(kind)) updateTask(taskId, obj("preparationPhase", "deploying"));
                 execution.install(installationMedia,
                         target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId, 0, 100, freshInstall));
                 target.remove("operationPurpose");
@@ -1780,9 +1866,7 @@ public final class OperationsService {
                         updateTask(taskId, obj("automationChangeStarted", true));
                     });
                 }
-                Map<String, Object> flags = new LinkedHashMap<>(pausedAutomation());
-                for (var row : maps(result.get("jobs")))
-                    if (bool(row, "enabled") && flags.containsKey(text(row, "category"))) flags.put(text(row, "category"), true);
+                var flags = automationFlags(result);
                 setInstance(source, obj("automation", flags, "automationCheckedAt", now()));
                 updateTask(taskId, obj("automationResult", result));
                 if (pause) {
@@ -1991,7 +2075,8 @@ public final class OperationsService {
                         markStageFailed(taskId, "恢复目标服务失败：" + detail);
                     }
                 }
-                boolean needsReconciliation = MUTATIONS.contains(kind) && (uncertainCompletion(failure) || rollbackInterrupted
+                boolean uncertainGrant = failure instanceof ExecutionService.AutomationUpdateFailure update && !update.paused();
+                boolean needsReconciliation = MUTATIONS.contains(kind) && (uncertainGrant || uncertainCompletion(failure) || rollbackInterrupted
                         || kind.equals("uninstall") && changed && !bool(failedTask, "uninstallCommitted"))
                         && !readOnlyStage(store.get("tasks", taskId));
                 String retained = stageDiagnostic == null ? "请在任务中查看失败原因。" : stageDiagnostic.retainedMessage();
@@ -2070,7 +2155,15 @@ public final class OperationsService {
                                                 : " 已在目标写入前中止，请核对应用状态后重新预检查。"));
                         markStageFailed(latest, reason);
                         var registration = map(command, "registeredHostSnapshot");
-                        if (command.containsKey("installHostId") && store.discardPendingTarget(latest)) {
+                        if (failure instanceof ExecutionService.AutomationUpdateFailure update && update.paused()) {
+                            var current = store.get("instances", text(latest, "instanceId"));
+                            current.putAll(obj("automation", pausedAutomation(), "automationCheckedAt", now()));
+                            latest.put("automationPausedAt", now());
+                            latest.put("error", update.getMessage());
+                            store.saveInstanceAndTask(current, latest);
+                        } else if ("checking".equals(preparationPhase(latest)) && restorePendingRegistration(latest)) {
+                            appendLog(taskId, "尚未开始部署，已还原服务器登记。");
+                        } else if (command.containsKey("installHostId") && store.discardPendingTarget(latest)) {
                             discardSubmissionCredential(text(freshTarget, "initialAdminCredentialRef"));
                             appendLog(taskId, "已撤销本次同机另装的临时登记，原实例保留。");
                         } else if (sameHostMigration(command) && store.discardPendingTarget(latest)) {
@@ -3263,6 +3356,10 @@ public final class OperationsService {
     private Map<String, Object> taskView(Map<String, Object> task, Map<String, Object> target,
             List<Map<String, Object>> visibleInstances, boolean summary) {
         var result = publicRecord(summary ? taskSummary(task) : task);
+        if ("reconciliation_required".equals(text(task, "state")) && "checking".equals(preparationPhase(task)))
+            result.put("registrationOnly", true);
+        if ("reconciliation_required".equals(text(task, "state")) && sourceOnlyRecovery(task))
+            result.put("sourceOnlyRecovery", true);
         if ("reconciliation_required".equals(text(task, "state")) && interruptedOnlineBackup(task))
             result.put("onlineBackupInterrupted", true);
         if ("uninstall".equals(task.get("kind")) && "reconciliation_required".equals(task.get("state"))
@@ -3359,6 +3456,13 @@ public final class OperationsService {
         Map<String, Object> instance;
         synchronized (this) { instance = requireUnlocked(id); requireAutomationAccepted(instance); }
         return execution.automation(instance, secrets(instance));
+    }
+
+    private static Map<String, Object> automationFlags(Map<String, Object> result) {
+        var flags = new LinkedHashMap<>(pausedAutomation());
+        for (var row : maps(result.get("jobs")))
+            if (bool(row, "enabled") && flags.containsKey(text(row, "category"))) flags.put(text(row, "category"), true);
+        return flags;
     }
 
     private synchronized void recordAutomationPause(String id, Map<String, Object> instance, int running) {
@@ -3809,8 +3913,13 @@ public final class OperationsService {
         Map<String, Object> task;
         Set<String> ids;
         boolean onlineBackup;
+        boolean automationCheck;
+        boolean registrationOnly;
         synchronized (this) {
             task = store.get("tasks", id);
+            automationCheck = "automation".equals(task.get("kind"));
+            // Jobs interrupted by an older controller may already be awaiting manual reconciliation.
+            registrationOnly = "checking".equals(preparationPhase(task));
             onlineBackup = interruptedOnlineBackup(task);
             if (!"reconciliation_required".equals(text(task, "state")))
                 throw conflict("该任务当前不需要现场核查，不能使用此入口解锁。");
@@ -3831,6 +3940,7 @@ public final class OperationsService {
             ids = operationIds(map(task, "command"));
             for (String key : List.of("instanceId", "targetId"))
                 if (!text(task, key).isBlank()) ids.add(text(task, key));
+            if (registrationOnly || sourceOnlyRecovery(task)) ids.remove(targetId);
             task.put("state", "reconciling");
             task.put("status", "核查中");
             task.put(
@@ -3845,7 +3955,9 @@ public final class OperationsService {
                             "confirmedAt",
                             now(),
                             "statement",
-                            "uninstall".equals(task.get("kind")) ? "管理员已确认卸载和归档进程均已结束，将核查原主机上的卸载结果。"
+                            registrationOnly ? "部署前检查中断，已确认原命令结束，将核对服务器登记。"
+                                    : automationCheck ? "已确认原控制请求结束，将读取实际调度状态。"
+                                    : "uninstall".equals(task.get("kind")) ? "管理员已确认卸载和归档进程均已结束，将核查原主机上的卸载结果。"
                                     : onlineBackup ? "管理员已确认没有遗留备份进程和 SQL，将核对原实例及运行状态。"
                                     : "管理员已在现场核对遗留进程和 SQL；平台将核查相关应用的停止状态。"));
             store.put("tasks", id, task);
@@ -3859,7 +3971,7 @@ public final class OperationsService {
                 && maps(task.get("stages")).stream().anyMatch(stage ->
                         STOP_SOURCE_MYSQL_STAGE.equals(text(stage, "title")) && !text(stage, "startedAt").isBlank());
         try {
-            if (ids.isEmpty()) throw OperationDiagnostic.failure("现场核查", check,
+            if (ids.isEmpty() && !registrationOnly) throw OperationDiagnostic.failure("现场核查", check,
                     "任务缺少关联实例。", "请按任务编号核对原实例登记。");
             for (String instanceId : ids) {
                 boolean target = instanceId.equals(text(task, "targetId"));
@@ -3883,6 +3995,22 @@ public final class OperationsService {
                 checking = endpoint;
                 check = "读取连接凭据";
                 var credentials = secrets(endpoint);
+                if (automationCheck || registrationOnly) {
+                    check = automationCheck ? "读取自动任务实际状态" : "核对原实例身份与运行状态";
+                    var actual = execution.inspect(endpoint, credentials).instance();
+                    String status = text(actual, "status");
+                    if (!sameTaskDeployment(endpoint, map(task, "instanceSnapshot"))
+                            || !versionMatches(endpoint, actual) || !text(endpoint, "hostIdentity").equals(text(actual, "hostIdentity"))
+                            || !text(endpoint, "composeProject").equals(text(actual, "composeProject"))
+                            || !Set.of("运行中", "已停止").contains(status))
+                        throw conflict("实例身份或运行状态已变化，无法完成核查。");
+                    var observation = obj("instanceId", endpoint.get("id"), "applicationState", status,
+                            "checkedAt", now(), "status", "passed");
+                    if (automationCheck) observation.put("automation", "已停止".equals(status)
+                            ? pausedAutomation() : automationFlags(execution.automation(endpoint, credentials)));
+                    observations.add(observation);
+                    continue;
+                }
                 if (onlineBackup) {
                     check = "核对在线备份来源和运行状态";
                     var snapshot = map(task, "instanceSnapshot");
@@ -3933,7 +4061,12 @@ public final class OperationsService {
             synchronized (this) {
                 task = store.get("tasks", id);
                 if (!"reconciling".equals(text(task, "state"))) throw conflict("核查状态已变化，未解除实例锁。");
-                updateCurrentStage(id, onlineBackup ? "已核对在线备份来源和实际运行状态，未更改服务或自动任务。"
+                String automationResult = automationCheck && observations.stream()
+                        .anyMatch(row -> map(row, "automation").containsValue(true))
+                        ? "仍有自动任务获准运行，请在实例详情的「管理自动任务」中核对或暂停。"
+                        : "当前没有获准运行的自动任务。请核对中断期间的执行记录。";
+                updateCurrentStage(id, registrationOnly ? "中断时尚未开始部署，无需停止应用。"
+                        : automationCheck ? automationResult : onlineBackup ? "已核对在线备份来源和实际运行状态，未更改服务或自动任务。"
                         : "已核对相关实例的应用停止状态。", true);
                 task = store.get("tasks", id);
                 Map<String, Object> reconciliation =
@@ -3945,7 +4078,7 @@ public final class OperationsService {
                 task.put("state", "failed");
                 task.put("status", "失败");
                 task.put("endedAt", now());
-                task.put("error", onlineBackup ? "在线备份中断，核查已通过并解锁。请查看备份列表，按需重新备份。"
+                task.put("error", automationCheck ? automationResult : onlineBackup ? "在线备份中断，核查已通过并解锁。请查看备份列表，按需重新备份。"
                         : "现场核查完成，相关应用已停止，实例锁已解除。"
                         + (endpoints.stream().anyMatch(endpoint -> !text(endpoint, "stagedMysqlContainer").isBlank())
                                 ? "新部署未完成，已保留安装目录和内置数据库。"
@@ -3957,12 +4090,22 @@ public final class OperationsService {
                 for (var observation : observations) {
                     var instance = store.get("instances", text(observation, "instanceId"));
                     instance.putAll(obj("status", observation.get("applicationState"), "automationCheckedAt", ""));
-                    if (!onlineBackup) instance.put("automation", pausedAutomation());
+                    if (automationCheck) instance.putAll(obj("automation", observation.get("automation"), "automationCheckedAt", now()));
+                    else if (!onlineBackup && !registrationOnly) instance.put("automation", pausedAutomation());
                     if (observation.containsKey("migrationDatabaseStopped"))
                         instance.put("migrationDatabaseStopped", observation.get("migrationDatabaseStopped"));
                     checkedInstances.add(instance);
                 }
-                store.saveInstancesAndTask(checkedInstances, task);
+                if (registrationOnly) {
+                    task.put("targetUnchanged", true);
+                    task.put("error", "中断时尚未开始部署，已恢复原登记。请重新发起操作。");
+                    if (!restorePendingRegistration(task, checkedInstances))
+                        throw conflict("临时登记与原任务不匹配，未解锁。请核对目标实例。");
+                } else if (sourceOnlyRecovery(task)) {
+                    task.put("error", "已核对 V2 停止状态并解锁。尚未创建 V3，可重新发起迁移。");
+                    if (!store.discardPendingTarget(task, checkedInstances))
+                        throw conflict("V3 临时登记与任务不匹配，请核对服务器和安装目录。");
+                } else store.saveInstancesAndTask(checkedInstances, task);
                 return publicRecord(task);
             }
         } catch (Exception error) {
@@ -4034,11 +4177,13 @@ public final class OperationsService {
         boolean interrupted = Thread.interrupted() || hasInterruptCause(failure);
         try {
             Map<String, Object> task = store.get("tasks", id);
+            boolean retrying = "reconciling".equals(text(task, "state"));
             task.put("state", "reconciliation_required");
             task.put("status", "状态待确认");
             task.put("interruptedAt", now());
             task.remove("endedAt");
-            if (!RECONCILE_STAGE.equals(text(task, "currentStage")) || text(task, "interruptedStage").isBlank())
+            if (text(task, "interruptedStage").isBlank()
+                    || (!retrying && !RECONCILE_STAGE.equals(text(task, "currentStage"))))
                 task.put("interruptedStage", text(task, "currentStage"));
             if (text(task, "failureStage").isBlank()) task.put("failureStage", text(task, "currentStage"));
             task.put("uncertaintyReason", reason);
@@ -4065,6 +4210,13 @@ public final class OperationsService {
                 // a network timeout or require stopping other applications or SQL.
                 message = detail.isBlank() ? "卸载中断，尚未确认归档结果。" : detail.strip();
                 next = "请确认卸载和归档进程均已结束，再点击「核查执行状态」。";
+            } else if ("checking".equals(preparationPhase(task))) {
+                next = "尚未部署。确认原命令已结束后，请点击「核查执行状态」。";
+            } else if (sourceOnlyRecovery(task)) {
+                next = "V3 尚未部署。仅需核对 V2 应用已停止，保留 MySQL 运行。";
+            } else if ("automation".equals(task.get("kind"))) {
+                message = "自动任务授权结果待核实，任务可能仍在运行。";
+                next = "确认原控制请求已结束，再点击「核查执行状态」。无需停服。";
             } else if (interruptedOnlineBackup(task)) {
                 next = "请确认没有遗留的备份进程或 SQL，再核查解锁。无需停服。";
             } else {
@@ -4080,10 +4232,12 @@ public final class OperationsService {
             Set<String> ids = operationIds(map(task, "command"));
             for (String key : List.of("instanceId", "targetId"))
                 if (!text(task, key).isBlank()) ids.add(text(task, key));
+            if (sourceOnlyRecovery(task)) ids.remove(text(task, "targetId"));
             var affected = new ArrayList<Map<String, Object>>();
             for (String instanceId : ids)
                 store.find("instances", instanceId).ifPresent(instance -> {
                     clearHealthReport(instance);
+                    if ("automation".equals(task.get("kind"))) instance.remove("automationCheckedAt");
                     instance.putAll(obj("status", "状态待确认",
                             "recoveryRequired", bool(instance, "recoveryRequired")
                                     || instanceId.equals(text(task, "targetId")) && bool(task, "dataChanged")));
@@ -4095,8 +4249,34 @@ public final class OperationsService {
         }
     }
 
+    // The checkpoint advances before the first possible host mutation, independently
+    // of progress text. Old tasks only qualify at a known pre-deployment stage.
+    private static String preparationPhase(Map<String, Object> task) {
+        var command = map(task, "command");
+        if (bool(task, "dataChanged") || bool(task, "deploymentStarted") || !text(command, "targetId").isBlank()
+                || text(command, "newTargetId").isBlank() || !text(command, "newTargetId").equals(text(task, "targetId")))
+            return "";
+        String phase = text(task, "preparationPhase");
+        if (!phase.isBlank()) return phase;
+        String stage = text(task, "interruptedStage");
+        if (stage.isBlank()) stage = text(task, "currentStage");
+        if (sameHostMigration(command)) {
+            if ("复核同机部署与源端身份".equals(stage)) return "checking";
+            if (Set.of("停止 V2 应用与配套服务", "创建并校验源端保护备份").contains(stage)) return "source";
+        }
+        if ("install".equals(task.get("kind")) && "复核已登记服务器".equals(stage)
+                || "restore".equals(task.get("kind")) && RESTORE_TARGET_RECHECK.equals(stage)) return "checking";
+        return "";
+    }
+
+    private static boolean sourceOnlyRecovery(Map<String, Object> task) {
+        return sameHostMigration(map(task, "command")) && "source".equals(preparationPhase(task))
+                && !text(task, "instanceId").isBlank() && !text(task, "instanceId").equals(text(task, "targetId"));
+    }
+
     private static boolean readOnlyStage(Map<String, Object> task) {
         if (bool(task, "dataChanged") || bool(task, "deploymentStarted")) return false;
+        if ("checking".equals(preparationPhase(task))) return true;
         String stage = text(task, "currentStage");
         var command = map(task, "command");
         return switch (text(task, "kind")) {
@@ -4161,7 +4341,7 @@ public final class OperationsService {
             if (stages.stream().noneMatch(stage -> title.equals(text(stage, "title"))))
                 stages.add(obj("title", title, "status", "pending"));
         task.put("stages", stages);
-        task.putAll(obj("state", "accepting", "status", "执行中", "error", "", "currentStage", "",
+        task.putAll(obj("state", "checking_acceptance", "status", "执行中", "error", "", "currentStage", "",
                 "currentCheck", "", "progress", 0, "acceptance", acceptance));
         store.put("tasks", id, task);
         try {
@@ -4175,7 +4355,7 @@ public final class OperationsService {
 
     private void executeAcceptance(String id, Map<String, Object> target, ExecutionService.Inspection justRegistered) {
         Map<String, Object> task = store.get("tasks", id);
-        boolean initial = "running".equals(text(task, "state"));
+        boolean initial = justRegistered != null;
         ExecutionService.DectlChange dectlChange = null;
         try {
             var latest = runAcceptanceChecks(id, target, task, RUNTIME_CHECK_STAGE, initial ? 95 : 10, justRegistered);
@@ -4890,6 +5070,13 @@ public final class OperationsService {
     private void requireCurrentPlan(Map<String, Object> plan) {
         if (plan != null && store.find(planCollection(plan), text(plan, "id")).filter(plan::equals).isEmpty())
             throw conflict("计划在提交前已修改、暂停或删除，本次没有创建任务。");
+        if (plan != null && "plans".equals(planCollection(plan)))
+            requireRoutineBackup(store.get("instances", text(plan, "instanceId")));
+    }
+
+    private void requireRoutineBackup(Map<String,Object> instance) {
+        if (recoveryRequired(instance))
+            throw conflict("实例待恢复，本次计划备份已跳过，原备份保留。恢复完成后按计划继续。");
     }
 
     // All plan timestamps use the same wall clock displayed in the UI (Asia/Shanghai).
@@ -5057,49 +5244,82 @@ public final class OperationsService {
         }
     }
 
-    private synchronized void pruneRetention(Map<String, Object> command, String taskId) throws Exception {
+    private record RetentionSet(int keep, List<Map<String, Object>> candidates) {}
+
+    private RetentionSet retentionSet(Map<String, Object> command, String taskId) {
         String planId = text(command, "planId");
-        if (planId.isBlank()) return;
+        if (planId.isBlank()) return null;
         var plan = store.find("plans", planId).orElse(null);
         if (plan == null || !text(plan, "instanceId").equals(text(command, "sourceId"))
-                || !text(plan, "scope").equals(text(command, "scope"))) return;
+                || !text(plan, "scope").equals(text(command, "scope"))) return null;
         long retention = number(plan, "retention");
         if (retention < 1 || retention > 365) throw bad("计划保留份数无效。");
         // A server registration can outlive the installation that created its plan.
         var current = store.find("instances", text(plan, "instanceId")).orElse(null);
-        if (current == null || vacant(current)) return;
+        if (current == null || vacant(current) || recoveryRequired(current) || !bool(plan, "enabled")) return null;
+        // Use the actual result, not the plan's current settings. A plan may have been
+        // edited while it ran and metadata-only exports may be forced online.
+        var fresh = store.find("backups", text(store.get("tasks", taskId), "backupId")).orElse(null);
+        if (fresh == null || !taskId.equals(fresh.get("taskId")) || !planId.equals(fresh.get("planId"))
+                || !Set.of("online", "pause").contains(text(fresh, "consistent"))) return null;
+        var candidates = new ArrayList<Map<String,Object>>();
+        for (var backup : store.list("backups")) {
+            if (!planId.equals(backup.get("planId")) || !current.get("id").equals(backup.get("instanceId"))
+                    || !plan.get("scope").equals(backup.get("scope"))
+                    || !fresh.get("consistent").equals(backup.get("consistent"))
+                    || !text(fresh, "restoreMode").equals(text(backup, "restoreMode"))
+                    || bool(fresh, "metadataOnly") != bool(backup, "metadataOnly")
+                    || bool(backup, "recoveryCopy") || bool(backup, "interruptedCopy")
+                    || !"已校验".equals(backup.get("status")) || backup.containsKey("importedAt")
+                    || BackupService.checksRelease(backup) && !bool(backup, "releaseChecked")
+                    || !BackupService.belongsToDeployment(backup, current)) continue;
+            candidates.add(backup);
+        }
+        Collections.reverse(candidates);
+        if (candidates.size() <= retention || !fresh.get("id").equals(candidates.get(0).get("id"))) return null;
+        return new RetentionSet((int) retention, candidates);
+    }
+
+    private void pruneRetention(Map<String, Object> command, String taskId) throws Exception {
+        RetentionSet selection;
+        synchronized (this) {
+            selection = retentionSet(command, taskId);
+        }
+        if (selection == null) return;
+
+        // Do not hold the controller or SQLite lock while hashing large archives.
+        var retained = selection.candidates().subList(0, selection.keep());
+        var states = new ArrayList<String>();
+        for (var backup : retained) {
+            try {
+                states.add(media.checkRetainedBackup(backup));
+            } catch (Exception failure) {
+                if (hasInterruptCause(failure)) throw failure;
+                store.recordBackupCheck(backup, "校验失败", false, "");
+                String warning = "保留的备份 " + text(backup, "id") + " 无法确认完整性，已跳过清理。请检查备份库并重新校验。";
+                appendLog(taskId, warning);
+                platformLogs.publish(PlatformLogs.Level.WARN, "备份计划", warning, taskId);
+                return;
+            }
+        }
         Set<String> expired = new LinkedHashSet<>();
-        synchronized (store) {
-            // Use the actual result, not the plan's current settings. A plan may have been
-            // edited while it ran and metadata-only exports may be forced online.
-            var fresh = store.find("backups", text(store.get("tasks", taskId), "backupId")).orElse(null);
-            if (fresh == null || !taskId.equals(fresh.get("taskId")) || !planId.equals(fresh.get("planId"))
-                    || !Set.of("online", "pause").contains(text(fresh, "consistent"))) return;
-            var candidates = new ArrayList<Map<String,Object>>();
-            for (var backup : store.list("backups")) {
-                if (!planId.equals(backup.get("planId")) || !current.get("id").equals(backup.get("instanceId"))
-                        || !plan.get("scope").equals(backup.get("scope"))
-                        || !fresh.get("consistent").equals(backup.get("consistent"))
-                        || !text(fresh, "restoreMode").equals(text(backup, "restoreMode"))
-                        || bool(fresh, "metadataOnly") != bool(backup, "metadataOnly")
-                        || !"已校验".equals(backup.get("status")) || backup.containsKey("importedAt")
-                        || BackupService.checksRelease(backup) && !bool(backup, "releaseChecked")
-                        || !BackupService.belongsToDeployment(backup, current)) continue;
-                candidates.add(backup);
-            }
-            Collections.reverse(candidates);
-            if (candidates.size() <= retention || !fresh.get("id").equals(candidates.get(0).get("id"))) return;
-            media.getPath(fresh);
-            var tasks = newestTasks();
-            var references = backupReferences(tasks);
-            for (int i = (int) retention; i < candidates.size(); i++) {
-                Map<String, Object> backup = candidates.get(i);
-                if (backupBlock(backup, references).isEmpty()) {
-                    media.backupForCleanup(backup);
-                    expired.add(text(backup, "id"));
+        synchronized (this) {
+            synchronized (store) {
+                if (!selection.equals(retentionSet(command, taskId))) return;
+                var tasks = newestTasks();
+                var references = backupReferences(tasks);
+                for (int i = selection.keep(); i < selection.candidates().size(); i++) {
+                    var backup = selection.candidates().get(i);
+                    if (backupBlock(backup, references).isEmpty()) {
+                        media.backupForCleanup(backup);
+                        expired.add(text(backup, "id"));
+                    }
                 }
+                for (int i = 0; i < retained.size(); i++)
+                    if (!states.get(i).equals(media.backupFileState(retained.get(i))))
+                        throw conflict("保留的备份已变化，已跳过清理。");
+                retireBackups(expired, tasks);
             }
-            retireBackups(expired, tasks);
         }
         for (String id : expired) media.finishBackupCleanup(id);
     }
@@ -5177,8 +5397,10 @@ public final class OperationsService {
                     adminReferences(instance, latestAccountChange(instance, tasks), tasks, true));
         }
         String planId = text(map(task, "command"), "planId");
-        if (!planId.isBlank()) backup.put("planId", planId);
-        return store.put("backups", id, backup);
+        if ("backup".equals(task.get("kind")) && recoveryRequired(instance))
+            backup.put("recoveryCopy", true);
+        else if (!planId.isBlank()) backup.put("planId", planId);
+        return store.publishBackup(backup);
     }
 
     // The installer has verified MySQL, but the application container may not exist
@@ -5295,7 +5517,8 @@ public final class OperationsService {
         target.put("environmentConfig", environmentConfig(target));
         synchronized (this) {
             var current = store.get("tasks", taskId);
-            current.putAll(obj("targetInstanceSnapshot", target, "version", target.get("version")));
+            current.putAll(obj("targetInstanceSnapshot", target, "version", target.get("version"),
+                    "state", "checking_acceptance"));
             finishStage(current, "passed", "已复核安装版本和目标身份。");
             store.saveInstanceAndTask(target, current);
         }
@@ -5515,6 +5738,9 @@ public final class OperationsService {
             }
             startStage(task, current);
             task.put("stages", stages);
+            // Persist the change of phase before any cutover or rollback command can run.
+            if ("checking_acceptance".equals(task.get("state")) && !RUNTIME_CHECK_STAGE.equals(name))
+                task.put("state", STOP_SOURCE_MYSQL_STAGE.equals(name) || SWITCH_DECTL_STAGE.equals(name) ? "accepting" : "running");
             task.put("currentStage", name);
             task.remove("stageActivity");
             task.remove("currentCheckStartedAt");
@@ -6542,7 +6768,8 @@ public final class OperationsService {
                                                 "releasemode", "releaseconfirmed", "isolationsupported",
                                                 "isolatewithoutports", "artifactpath",
                                                 "command",
-                                                "archivebinding", "mediarepairid",
+                                                "archivebinding", "mediarepairid", "retryregistration", "preparationphase",
+                                                "provisionalinstalltask", "stagingdirectory", "grantid",
                                                 "fingerprint",
                                                 "machineidentity",
                                                 "peerproject", "peerdirectory",

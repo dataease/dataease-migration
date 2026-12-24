@@ -39,6 +39,7 @@ final class AutomationManager {
             Map<String, Object> instance, Map<String, String> credentials) throws Exception {
         String runtime = Objects.toString(raw.get("snapshot"), "");
         String epoch = Objects.toString(raw.get("epoch"), "");
+        raw.remove("grantId");
         var result = decorate(raw, instance, credentials);
         if (instance.get("id") instanceof String id && runtime.matches("[a-f0-9]{64}") && !epoch.isBlank()
                 && channel.containerId().matches("[a-f0-9]{64}"))
@@ -98,27 +99,34 @@ final class AutomationManager {
             if (jobs.stream().filter(row -> selected.contains(row.get("id")) && Boolean.TRUE.equals(row.get("available"))).count() != selected.size())
                 throw new IllegalArgumentException("所选任务不存在、业务记录不可识别或不支持恢复");
             // Keep the validated snapshot and the conditional write on the same container.
-            String change = json.writeValueAsString(Map.of("snapshot", guardSnapshot, "selected", selected));
+            String epoch = Objects.toString(raw.get("epoch"), "");
+            if (epoch.isBlank()) throw new IllegalStateException("无法确认调度器身份，请刷新后重试。");
+            String grantId = raw.containsKey("grantId") ? UUID.randomUUID().toString() : "";
+            String change = json.writeValueAsString(Map.of("snapshot", guardSnapshot, "selected", selected, "grantId", grantId));
             beforeWrite.run();
-            Map<String, Object> result = read(channel.control(change));
-            Map<String, Object> verified = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
-            Map<String, Object> decorated;
-            try { decorated = catalog(channel, verified, instance, credentials); }
-            catch (Exception unavailable) {
-                revoke(channel);
-                throw new IllegalStateException("业务配置回读未完成，已撤销全部恢复授权，请重新检查");
+            Map<String, Object> receipt = Map.of();
+            ContainerApplicationHttp.Response response = null;
+            try {
+                response = channel.control(change);
+                receipt = read(response);
+                var verified = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
+                if (!epoch.equals(receipt.get("epoch")) || !epoch.equals(verified.get("epoch"))
+                        || !grantId.isEmpty() && (!grantId.equals(receipt.get("grantId")) || !grantId.equals(verified.get("grantId"))))
+                    throw new IllegalStateException("调度器或授权已变化。");
+                var decorated = catalog(channel, verified, instance, credentials);
+                Set<String> actual = new HashSet<>();
+                for (var row : jobs(verified)) if (Boolean.TRUE.equals(row.get("enabled"))) actual.add(String.valueOf(row.get("id")));
+                if (!actual.equals(new HashSet<>(selected))
+                        || jobs(decorated).stream().anyMatch(row -> selected.contains(row.get("id")) && !Boolean.TRUE.equals(row.get("available")))
+                        || !Objects.equals(before.get("businessSnapshot"), decorated.get("businessSnapshot")))
+                    throw new IllegalStateException("实际调度状态与选择不一致。");
+                return decorated;
+            } catch (Exception failure) {
+                if (response != null && response.status() == 409) throw failure; // Guard refused the change.
+                boolean paused = revoke(channel, epoch, grantId, receipt);
+                pauseTargets.remove(instance.get("id"));
+                throw new ExecutionService.AutomationUpdateFailure(paused);
             }
-            Set<String> actual = new HashSet<>();
-            for (var row : jobs(verified)) if (Boolean.TRUE.equals(row.get("enabled"))) actual.add(String.valueOf(row.get("id")));
-            if (jobs(decorated).stream().anyMatch(row -> selected.contains(row.get("id")) && !Boolean.TRUE.equals(row.get("available")))
-                    || !actual.equals(new HashSet<>(selected))
-                    || !Objects.equals(result.get("epoch"), verified.get("epoch"))
-                    || !Objects.equals(before.get("businessSnapshot"), decorated.get("businessSnapshot"))) {
-                // Revoke every grant if the independent runtime read-back disagrees.
-                revoke(channel);
-                throw new IllegalStateException("实际调度状态与选择不一致，已撤销全部恢复授权，请重新检查");
-            }
-            return decorated;
         }
     }
 
@@ -152,13 +160,26 @@ final class AutomationManager {
         }
     }
 
-    private void revoke(ContainerApplicationHttp channel) throws Exception {
+    private boolean revoke(ContainerApplicationHttp channel, String epoch, String grantId, Map<String, Object> receipt) {
         try {
-            read(channel.control(json.writeValueAsString(Map.of("revoke", true, "selected", List.of()))));
+            Map<String,Object> change;
+            if (!grantId.isBlank()) {
+                // The guard matches this specific write under its scheduler lock, even if the first reply was lost.
+                change = Map.of("revoke", true, "epoch", epoch, "grantId", grantId, "selected", List.of());
+            } else {
+                // Previously deployed guards support conditional pause but not conditional revoke.
+                if (!epoch.equals(receipt.get("epoch")) || !(receipt.get("snapshot") instanceof String snapshot)
+                        || snapshot.isBlank()) return false;
+                change = Map.of("snapshot", snapshot, "selected", List.of());
+            }
+            var result = read(channel.control(json.writeValueAsString(change)));
             var actual = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
-            if (!schedulingSuspended(actual)) throw new IllegalStateException();
+            return epoch.equals(result.get("epoch")) && epoch.equals(actual.get("epoch"))
+                    && schedulingSuspended(result) && schedulingSuspended(actual)
+                    && jobs(actual).stream().allMatch(job -> Boolean.FALSE.equals(job.get("enabled")));
         } catch (Exception unavailable) {
-            throw new java.net.SocketException("撤销后的实际调度暂停状态未确认，请先现场核查");
+            if (unavailable instanceof InterruptedException) Thread.currentThread().interrupt();
+            return false;
         }
     }
 

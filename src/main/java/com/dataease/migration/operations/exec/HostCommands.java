@@ -358,10 +358,19 @@ public class HostCommands {
                 try (var in = request.getInputStream()) {
                     return new ContainerApplicationHttp.Response(status, in.readNBytes(8193));
                 }
+            } catch (java.io.IOException failure) {
+                if (route != null && route.administrativelyProhibited())
+                    throw forwardingDenied("业务端口", port).asFailure(failure);
+                throw failure;
             } finally {
                 request.disconnect();
             }
         }
+    }
+
+    static OperationDiagnostic forwardingDenied(String service, int port) {
+        return new OperationDiagnostic("SSH 端口转发", "服务器拒绝转发到" + service + " " + port + "。",
+                "请核对 SSH 账号的 AllowTcpForwarding 和 PermitOpen 设置。", "");
     }
 
     SshCommandExecutor.LocalForward forwardDatabase(Map<String, Object> instance,
