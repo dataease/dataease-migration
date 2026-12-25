@@ -319,6 +319,28 @@ func managedProject(name string) bool {
 	return false
 }
 
+// Never forward arbitrary container updates. Docker's CLI also sends default
+// resource fields, so rebuild the request from the only two allowed policies.
+func restartPolicyOnly(r *http.Request) bool {
+	var input struct{ RestartPolicy struct{ Name string } }
+	if !readBody(r, &input) {
+		return false
+	}
+	name := input.RestartPolicy.Name
+	if name != "no" && name != "always" {
+		return false
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.Header.Del("Content-Length")
+	r.TransferEncoding = nil
+	return true
+}
+
 func admit(ok bool, reason string) string {
 	if ok {
 		return ""
@@ -401,6 +423,8 @@ func authorize(r *http.Request, path string) string {
 			return admit(get, "METHOD")
 		case "start", "stop", "restart", "kill", "rename", "wait":
 			return admit(post, "METHOD")
+		case "update":
+			return admit(post && len(parts) == 3 && restartPolicyOnly(r), "RESTART_POLICY")
 		case "archive":
 			file := r.URL.Query().Get("path")
 			return admit((role == "mysql" && get && file == "/var/lib/mysql/auto.cnf") ||

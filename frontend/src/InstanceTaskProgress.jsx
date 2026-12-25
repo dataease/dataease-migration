@@ -1,5 +1,5 @@
 import React from "react";
-import { taskFailureText } from "./taskLog";
+import { taskFailureText, upgradeRecoverySummary } from "./taskLog";
 import { Badge } from "./ui";
 import { Button, taskInProgress, taskResult, taskResultLabel, tone } from "./components";
 import TaskStageList, { taskStageView } from "./TaskStageList";
@@ -8,7 +8,7 @@ export default function InstanceTaskProgress({ task, name, onOpen }) {
   const active = taskInProgress(task);
   const { stages, failure, focused } = taskStageView(task, active);
   const detail = active ? task.currentCheck || task.stageActivity
-    : task.upgradeRecovered ? "升级失败，已恢复原版本和数据。自动任务保持暂停。"
+    : task.upgradeRecovered ? upgradeRecoverySummary(task)
     : task.state === "failed" && task.upgradeRollbackError ? "回退失败，" + task.upgradeRollbackError
     : taskFailureText(task, stages[failure]?.detail || task.error);
   const openLabel = task.status === "待验收" ? "查看处理方式"

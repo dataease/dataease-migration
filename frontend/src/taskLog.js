@@ -61,7 +61,19 @@ export function failureSummary(task) {
   return { reason, advice };
 }
 
+export function portReturnLabel(task) {
+  if (task.sourceAlreadyRestored) return "完成端口交还";
+  if (task.temporaryPortSaved) return task.restartSource ? "继续恢复 V2" : "完成端口交还";
+  return task.restartSource ? "交还端口并恢复 V2" : "交还 V2 端口";
+}
+
 // Keep the original failure in the log, but only suggest the action still relevant now.
+export function upgradeRecoverySummary(task, version = "升级前版本") {
+  if (task.upgradeBackupRestored === false) return "版本未切换，已启动原服务，未还原备份。自动任务保持暂停。";
+  if (task.upgradeBackupRestored || task.v2ComponentUpgrade) return `已回退到${version}，数据已恢复，自动任务保持暂停。`;
+  return "原版本已恢复，自动任务保持暂停。";
+}
+
 export function recoveryGuide(task, { backup, canRecover, recoveryProgress, target }) {
   if (task.state === "reconciliation_required") {
     const reconciliation = task.reconciliation;
@@ -74,6 +86,10 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
     if (task.registrationOnly) return {
       summary: "部署前检查中断，尚未写入目标。",
       action: "确认原命令已结束，点击「核查执行状态」恢复原登记。无需停服。",
+    };
+    if (task.checkMigrationServices) return {
+      summary: "V2 恢复结果待确认，两端仍锁定。",
+      action: "确认没有遗留命令或 SQL 后，点击「核查执行状态」。已恢复原状的服务无需停服。",
     };
     if (task.checkReturnedPort) return {
       summary: task.temporaryPortSaved ? "V3 已退回临时端口，V2 恢复结果待确认。" : "端口切换中断，需要核对 V2 和 V3 的实际状态。",
@@ -104,6 +120,10 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
         action: [failure?.advice, "确认卸载和归档进程均已结束后，点击「核查执行状态」。"].filter(Boolean).join(" "),
       };
     }
+    if (task.v2ComponentUpgrade && task.dataChanged) return {
+      summary: "V2 组件升级或回退中断，实例仍锁定。",
+      action: "停止应用及配套服务，保持 MySQL 和数据目录现状。确认遗留进程和 SQL 已结束后核查，再从原任务继续回退升级。",
+    };
     const interrupted = task.interruptedStage || task.currentStage;
     const upgrade = task.kind === "upgrade";
     return {
@@ -122,12 +142,17 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
   if (task.portReturned) return { summary: task.migrationImpact || task.error };
   if (task.portReturnBlocked) return {
     summary: task.portReturnBlocked,
-    action: task.portReturnWaiting ? undefined
+    action: task.recheckBackupId ? "停止 V3 应用及配套服务，确认没有遗留进程后，点击「重新核查端口」。"
+      : task.portReturnWaiting ? undefined
       : "先保留新增数据，核对两端服务、实际端口和 dectl 指向。如需恢复，请用对应版本的停写整体备份在空机重建。",
   };
   if (task.portReturnPending && task.canReturnPort) return {
     summary: task.reconciliation?.status === "resolved" ? task.error : "端口交还未完成。",
-    action: "排除日志中的问题后，在本任务继续交还端口。",
+    action: task.sourceAlreadyRestored ? "保持 V3 停止，点击「完成端口交还」。无需重启 V2。"
+      : task.temporaryPortSaved ? `确认 V3 已停写，点击「${portReturnLabel(task)}」。` : "先交还 V2 业务端口，再还原 V3 目标保护备份。",
+  };
+  if (task.requiresPortReturn && task.state === "failed") return {
+    summary: "V2 业务端口尚未交还。", action: "请先在原任务完成端口交还，再还原 V3 目标保护备份。",
   };
   if (task.canReturnPort) return {
     summary: "V3 仍使用 V2 的业务端口。",
@@ -155,7 +180,14 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
   }
   if (task.kind !== "upgrade") return null;
   const version = backup?.version ? ` ${backup.version}` : "升级前版本";
-  if (task.upgradeRecovered) return { summary: `已自动回退到${version}，数据已恢复，自动任务保持暂停。` };
+  if (task.upgradeRecovered) return { summary: upgradeRecoverySummary(task, version) };
+  if (task.rollbackBlockReason) return { summary: "回退条件尚未满足，请先处理上方提示。" };
+  if (task.v2ComponentUpgrade && task.state === "failed" && task.dataChanged && target?.recoveryRequired && task.currentTarget !== false)
+    return { summary: "V2 升级未完成，需同时恢复应用和 MySQL。",
+      action: task.canResumeV2Rollback ? "排除故障后，点击「继续回退升级」。"
+        : !backup ? "未找到升级前的整体备份，请检查备份记录和存储卷。"
+        : backup.status !== "已校验" ? "请检查备份文件，在「备份记录」重新校验升级前的整体备份后再回退。"
+        : "请核对两版离线包、实例登记和任务占用情况，排除问题后再回退。" };
   if (canRecover) return {
     summary: "目标已变更，尚未恢复。",
     action: `点击「还原目标保护备份」，用升级前的备份恢复到${version}。`,

@@ -260,12 +260,13 @@ public final class OperationsStore {
         saveInstancesAndTask(List.of(instance), task);
     }
 
-    public synchronized void registerInstance(Map<String, Object> instance, String probeId) {
+    public synchronized void registerInstance(Map<String, Object> instance, String probeId, String retired) {
         try {
             database.setAutoCommit(false);
             try {
                 put("instances", String.valueOf(instance.get("id")), instance);
                 remove("probes", probeId);
+                if (!retired.isBlank()) put("retiredConnections", retired, Map.of());
                 database.commit();
             } catch (SQLException | RuntimeException failure) {
                 database.rollback();
@@ -284,12 +285,21 @@ public final class OperationsStore {
 
     public synchronized void saveInstancesAndTask(List<Map<String, Object>> instances, Map<String, Object> task,
             String consumedPrecheckId) {
+        saveInstancesAndTasks(instances, List.of(task), consumedPrecheckId);
+    }
+
+    public synchronized void saveInstanceAndTasks(Map<String, Object> instance, List<Map<String, Object>> tasks) {
+        saveInstancesAndTasks(List.of(instance), tasks, null);
+    }
+
+    private void saveInstancesAndTasks(List<Map<String, Object>> instances, List<Map<String, Object>> tasks,
+            String consumedPrecheckId) {
         try {
             database.setAutoCommit(false);
             try {
                 if (consumedPrecheckId != null) remove("prechecks", consumedPrecheckId);
                 for (var instance : instances) put("instances", String.valueOf(instance.get("id")), instance);
-                put("tasks", String.valueOf(task.get("id")), task);
+                for (var task : tasks) put("tasks", String.valueOf(task.get("id")), task);
                 database.commit();
             } catch (SQLException | RuntimeException failure) {
                 database.rollback();

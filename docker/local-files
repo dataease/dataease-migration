@@ -22,6 +22,15 @@ check_gateway() {
 mysql=data/mysql
 patch=.ops-v2-patch
 gateway=data/etcd_data
+original_directory() {
+    local witness
+    real_dir "$patch"
+    real_dir "$1"
+    for witness in "$patch/mysql-source" "$patch/mysql-clean-stop"; do
+        regular "$witness"
+        [[ "$(cat "$witness")" == "$(stat -c '%d:%i' -- "$1")" ]]
+    done
+}
 check_patch_config() {
     local part
     for part in env application release; do
@@ -76,26 +85,63 @@ case "$action" in
         absent "$patch/mysql-next"
         absent "$patch/mysql-original"
         cp -aT --reflink=auto -- "$mysql" "$patch/mysql-next"
-        # Configuration may have changed while copying a large MySQL directory.
+        ;;
+    mysql-switch)
+        # Only the supervisor can enter this step, after rechecking the stopped owner.
+        real_dir "$mysql"
+        real_dir "$patch"
+        real_dir "$patch/mysql-next"
+        regular "$patch/config-saved"
+        original_directory "$mysql"
+        absent "$patch/mysql-original"
         check_patch_config
         mv -T -- "$mysql" "$patch/mysql-original"
+        original_directory "$patch/mysql-original"
         if ! mv -T -- "$patch/mysql-next" "$mysql"; then
+            original_directory "$patch/mysql-original"
             mv -T -- "$patch/mysql-original" "$mysql"
             exit 1
         fi
         ;;
+    mysql-recovery-id)
+        origin="$patch/mysql-original"
+        if absent "$origin"; then
+            real_dir "$patch/mysql-upgraded"
+            origin="$mysql"
+        fi
+        original_directory "$origin"
+        file="$origin/auto.cnf"
+        regular "$file"
+        [[ $(stat -c %s -- "$file") -le 4096 ]]
+        sed -nE 's/^server-uuid[[:space:]]*=[[:space:]]*([a-fA-F0-9-]{36})[[:space:]]*$/\1/p' "$file"
+        ;;
     mysql-restore)
         real_dir data
-        real_dir "$patch/mysql-original"
-        absent "$patch/mysql-upgraded"
-        if ! absent "$mysql"; then real_dir "$mysql"; mv -T -- "$mysql" "$patch/mysql-upgraded"; fi
+        original_directory "$patch/mysql-original"
+        if ! absent "$mysql"; then
+            real_dir "$mysql"
+            absent "$patch/mysql-upgraded"
+            mv -T -- "$mysql" "$patch/mysql-upgraded"
+        elif ! absent "$patch/mysql-next"; then
+            real_dir "$patch/mysql-next"
+            absent "$patch/mysql-upgraded"
+            mv -T -- "$patch/mysql-next" "$patch/mysql-upgraded"
+        elif ! absent "$patch/mysql-upgraded"; then
+            # Resume after the first rename. Never replace either saved tree.
+            real_dir "$patch/mysql-upgraded"
+        fi
+        original_directory "$patch/mysql-original"
         mv -T -- "$patch/mysql-original" "$mysql"
+        original_directory "$mysql"
         ;;
     mysql-clean)
         absent "$patch" && exit 0
         real_dir "$patch"
         absent "$patch/mysql-original"
         real_dir "$mysql"
+        if ! absent "$patch/mysql-upgraded" || ! absent "$patch/mysql-clean-stop"; then
+            original_directory "$mysql"
+        fi
         rm -rf -- "$patch/mysql-upgraded" "$patch/mysql-next"
         ;;
     archive-space|archive-run|archive-lookup)

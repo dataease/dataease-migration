@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // The host marker and DMI may be readable by root only. The JVM only needs
@@ -203,6 +204,12 @@ func unusedArchive(suffix string) bool {
 }
 
 var localArchiveAction = regexp.MustCompile(`^archive-(run|lookup)-([a-f0-9]{64})-([a-z0-9][a-z0-9_-]*)$`)
+var localMysqlAction = regexp.MustCompile(`^mysql-(hold|restore)-([a-f0-9]{64})$`)
+var localMysqlCopy = regexp.MustCompile(`^mysql-copy-([a-f0-9]{64})-([a-f0-9]{64})$`)
+
+type mysqlOperation struct {
+	id, startDigest string
+}
 
 func localFiles(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
@@ -236,6 +243,17 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args := []string{action, dir, strconv.Itoa(appID)}
+	var mysql mysqlOperation
+	if match := localMysqlAction.FindStringSubmatch(action); match != nil {
+		action, mysql.id = "mysql-"+match[1], match[2]
+		args[0] = action
+	} else if match := localMysqlCopy.FindStringSubmatch(action); match != nil {
+		action, mysql.id, mysql.startDigest = "mysql-copy", match[1], match[2]
+		args[0] = action
+	} else if action == "mysql-hold" || action == "mysql-copy" || action == "mysql-restore" {
+		refuse(w, http.StatusForbidden, "FILES", "REQUEST")
+		return
+	}
 	if match := localArchiveAction.FindStringSubmatch(action); match != nil {
 		action = "archive-" + match[1]
 		args[0] = action
@@ -254,15 +272,44 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "ready")
 			return
 		}
-	case "gateway-check", "gateway-export", "gateway-import", "mysql-check", "mysql-copy", "mysql-restore", "mysql-clean", "archive-space", "archive-run", "archive-lookup":
-		if action != "archive-space" && !permitsFiles(dir, action) {
+	case "gateway-check", "gateway-export", "gateway-import", "mysql-check", "mysql-copy", "mysql-recovery-id", "mysql-restore", "mysql-hold", "mysql-clean", "archive-space", "archive-run", "archive-lookup":
+		if action != "archive-space" && !permitsFiles(dir, action, &mysql) {
 			log.Printf("Local %s %s refused: deployment, mount or state mismatch", parts[3], action)
+			refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
+			return
+		}
+		if action == "mysql-hold" {
+			// No generic container-update endpoint. The request can only disable
+			// restart on the exact stopped MySQL owner of this V2 cold copy.
+			client := http.Client{Transport: daemon, Timeout: 10 * time.Second}
+			resp, err := client.Post("http://localhost/containers/"+mysql.id+"/update", "application/json",
+				strings.NewReader(`{"RestartPolicy":{"Name":"no","MaximumRetryCount":0}}`))
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
 			refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
 			return
 		}
 		cmd := exec.Command("/usr/local/sbin/de-local-files", args...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin"}
 		if output, err := cmd.Output(); err == nil {
+			if action == "mysql-copy" {
+				// The copy can take minutes. Only this request may switch a completed
+				// copy, and only if MySQL has stayed stopped throughout.
+				if !permitsFiles(dir, action, &mysql) {
+					refuse(w, http.StatusConflict, "FILES", "FILE_OWNER")
+					return
+				}
+				move := exec.Command("/usr/local/sbin/de-local-files", "mysql-switch", dir, strconv.Itoa(appID))
+				move.Env = cmd.Env
+				if move.Run() != nil {
+					refuse(w, http.StatusConflict, "FILES", "FILES")
+					return
+				}
+			}
 			w.Write(output)
 			return
 		}
@@ -276,7 +323,14 @@ func localFiles(w http.ResponseWriter, r *http.Request) {
 
 // The fixed directory alone is insufficient: check the live Compose owner,
 // bind mount and service state again at the privileged boundary.
-func permitsFiles(dir, action string) bool {
+func permitsFiles(dir, action string, mysql *mysqlOperation) bool {
+	if mysql.id != "" {
+		saved := dir + "/.ops-v2-patch/config-saved"
+		st, err := os.Lstat(saved)
+		if dir != roots["v2"] || !bound(dir, saved) || err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+	}
 	filter, _ := json.Marshal(map[string][]string{"label": {project + ".working_dir=" + dir}})
 	var items []struct{ ID string }
 	if !inspect("containers/json?all=1&filters="+url.QueryEscape(string(filter)), &items) {
@@ -316,10 +370,16 @@ func permitsFiles(dir, action string) bool {
 		role, source, dest = "mysql", "/data/mysql", "/var/lib/mysql"
 	}
 	matches := 0
+	var owner string
 	for _, item := range items {
 		var current struct {
-			Config deployment
-			State  struct{ Status string }
+			Config     deployment
+			HostConfig struct{ RestartPolicy struct{ Name string } }
+			State      struct {
+				Status, StartedAt                            string
+				Running, Paused, Restarting, Dead, OOMKilled bool
+				ExitCode                                     int
+			}
 			Mounts []struct {
 				Type, Source, Destination string
 				RW                        bool
@@ -334,14 +394,64 @@ func permitsFiles(dir, action string) bool {
 		if current.Config.refusal() != "" || current.Config.Labels[project+".working_dir"] != dir {
 			return false
 		}
-		if action != "mysql-check" && action != "gateway-check" && action != "mysql-clean" && current.State.Status != "exited" && current.State.Status != "created" {
+		if action != "mysql-check" && action != "mysql-recovery-id" && action != "gateway-check" && action != "mysql-clean" && current.State.Status != "exited" && current.State.Status != "created" {
 			return false
+		}
+		state := current.State
+		if role == "mysql" && (state.Paused || state.Restarting || state.Dead ||
+			action == "mysql-copy" && (state.Status != "exited" || state.Running || state.ExitCode != 0 || state.OOMKilled) ||
+			(action == "mysql-restore" || action == "mysql-hold") && state.Running ||
+			(action == "mysql-copy" || action == "mysql-restore") && current.HostConfig.RestartPolicy.Name != "no") {
+			return false
+		}
+		if action == "mysql-copy" {
+			if state.StartedAt == "" || mysql.startDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(state.StartedAt))) {
+				return false
+			}
 		}
 		for _, m := range current.Mounts {
 			if m.Type == "bind" && m.Source == dir+source && m.Destination == dest && m.RW {
 				matches++
+				owner = item.ID
 			}
 		}
 	}
-	return matches == 1
+	if matches != 1 || (mysql.id != "" && owner != mysql.id) {
+		return false
+	}
+	if action == "mysql-copy" || action == "mysql-restore" || action == "mysql-hold" || action == "mysql-clean" || action == "mysql-recovery-id" {
+		return exclusiveMysqlMount(dir, owner)
+	}
+	return true
+}
+
+// Include stopped containers and mounts of parent directories. The supervisor
+// itself holds the configured host bind; no other peer may own either tree.
+func exclusiveMysqlMount(dir, owner string) bool {
+	var items []struct {
+		ID     string
+		Mounts []struct{ Type, Source, Destination string }
+	}
+	if !inspect("containers/json?all=1", &items) {
+		return false
+	}
+	self, found := setupContainer(), false
+	for _, item := range items {
+		for _, m := range item.Mounts {
+			if m.Type != "bind" || (m.Source == dir && m.Destination == dir && strings.HasPrefix(item.ID, self)) {
+				continue
+			}
+			if item.ID == owner && m.Source == dir+"/data/mysql" && m.Destination == "/var/lib/mysql" {
+				found = true
+				continue
+			}
+			for _, tree := range []string{dir + "/data/mysql", dir + "/.ops-v2-patch"} {
+				if m.Source == "" || m.Source == "/" || m.Source == tree || strings.HasPrefix(m.Source, tree+"/") ||
+					strings.HasPrefix(tree, m.Source+"/") {
+					return false
+				}
+			}
+		}
+	}
+	return found
 }

@@ -603,6 +603,18 @@ public final class MediaService {
         return packageDisplay(record);
     }
 
+    // Read-only availability probe. Do not invalidate catalogue entries while
+    // rendering task details, and never re-read multi-GB archives here.
+    public boolean rollbackPackageAvailable(Map<String, Object> record) {
+        if (!"package".equals(record.get("kind")) || !"已校验".equals(record.get("status"))
+                || needsPackageVerification(record)) return false;
+        try {
+            return Objects.equals(record.get(FILE_STATE), packageFileState(getPath(record)));
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
     private void checkPackageFileState(Map<String, Object> record) throws Exception {
         try {
             if (!Objects.equals(record.get(FILE_STATE), packageFileState(getPath(record))))

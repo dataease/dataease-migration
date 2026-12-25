@@ -1,22 +1,48 @@
-import { VENDOR_ENTERPRISE_ADAPTER } from "./instanceEnvironment.js";
+import { rehearsalTarget, VENDOR_ENTERPRISE_ADAPTER } from "./instanceEnvironment.js";
 
 export const date = (value) =>
   value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 
-// Match currentRecoveryTask on the server, including a failed attempt that
-// inherited the original protection backup. Tasks are ordered newest first.
+// A catalogue entry may be created long after the snapshot, especially on import.
+export function backupTime(backup) {
+  const time = backup?.recoveryPoint ||
+    (backup?.restoreMode === "manual" && !backup.importedAt ? backup.createdAt : null);
+  return typeof time === "string" && Number.isFinite(Date.parse(time)) ? date(time) : "未记录";
+}
+
+export const ambiguousRecoveryHint = "同一故障部署匹配到多个实例。请核对主机、安装目录和数据库，移除重复登记后再还原。";
+
+// Only the server can bind a failure to one deployment across registrations.
 export function currentProtection(state, taskId, target, backup) {
-  if (!target?.recoveryRequired || backup?.status !== "已校验" || backup.restoreMode === "manual"
+  if (!target?.recoveryRequired || target.ambiguousRecovery || !taskId || target.recoveryTaskId !== taskId
+      || target.portReturnTaskId || target.requiresComponentRollback
+      || backup?.recoveryCopy || backup?.interruptedCopy || unknownBackupOrigin(backup)
+      || backup?.status !== "已校验" || backup.restoreMode === "manual"
       || backup.scope !== "整体备份" || backup.instanceId !== target.id) return false;
   const task = state.tasks.find((item) => item.id === taskId);
-  if (task?.state !== "failed" || task.upgradeRecovered || !task.dataChanged || task.currentTarget === false
-      || !["upgrade", "migrate", "restore", "plugin"].includes(task.kind)
-      || task.targetId !== target.id || task.targetBackupId !== backup.id)
-    return false;
-  if (target.recoveryTaskId) return target.recoveryTaskId === taskId;
-  const latest = state.tasks.find((item) => item.targetId === target.id && item.currentTarget !== false && item.dataChanged);
-  return latest?.id === taskId || (latest?.kind === "restore" && latest.state === "failed"
-    && latest.inheritedProtectionTaskId === taskId && latest.targetBackupId === backup.id);
+  if (task?.protectionReleased || target.requiresPortReturn || task?.requiresPortReturn || (task?.portReturnPending && !task.portReturned)) return false;
+  return task?.state === "failed" && !task.ambiguousRecovery && !task.upgradeRecovered && !task.v2ComponentUpgrade
+    && !!task.dataChanged && task.currentTarget !== false && ["upgrade", "migrate", "restore", "plugin"].includes(task.kind)
+    && task.targetId === target.id && task.targetBackupId === backup.id;
+}
+
+export function stopTargetHint(task, backups = []) {
+  if (task.kind === "install")
+    return "请先核对本次安装的容器和目录。如需重试，请卸载本次部署后重新安装。";
+  const id = task.targetBackupId;
+  const protection = id && backups.find(item => item.id === id && item.instanceId === task.targetId);
+  if (task.faultCopyBeforeRestore || protection?.recoveryCopy || protection?.interruptedCopy)
+    return "请使用首次故障前已校验的整体备份恢复。";
+  const inherited = task.inheritedProtectionTaskId || task.protectionTaskId;
+  if (task.kind === "restore" && !inherited && (!id || id === task.backupId)) {
+    const input = task.backupId ? `输入备份 ${task.backupId}` : "输入备份";
+    return `请保留本次重建的${input}。如需重试，请核对并卸载本次部署，再用原备份在空服务器上重建。`;
+  }
+  if (protection && !protection.importedAt && protection.scope === "整体备份"
+      && (!protection.taskId || protection.taskId === (inherited || task.id)))
+    return `目标保护备份 ${id} 将保留。` + (protection.status === "已校验"
+      ? "请在任务详情核对恢复条件。" : "请在备份记录中核对文件并重新校验。");
+  return "请核对目标状态和可用的恢复点。";
 }
 
 export function canRebuildFromBackup(backup) {
@@ -61,12 +87,29 @@ export const backupStatusLabel = (status) => status === "版本不一致" ? "备
 export const sameVersion = (a, b) => Boolean(a && b) &&
   String(a).replace(/^v/i, "") === String(b).replace(/^v/i, "");
 
-export function restoreMismatch(backup, item) {
-  if (item.recoveryTaskId && backup?.scope !== "整体备份") return "该实例仍待恢复，请选择整体备份";
+// When the selector has no valid installed target, keep the reason visible.
+export function restoreConflict(backup, instances) {
+  return instances.find(item => item.status !== "未安装" && (backup.restoreConflicts?.[item.id]
+    || item.ambiguousRecovery && (item.id === backupInstanceId(backup) || backup.sourceHostIds?.includes(item.id))));
+}
+
+export function restoreMismatch(backup, item, purpose) {
+  if (item.ambiguousRecovery) return ambiguousRecoveryHint;
+  if (item.requiresPortReturn || item.portReturnTaskId) return "请先在原迁移任务交还 V2 业务端口";
+  if (item.requiresComponentRollback) return "请从原升级任务继续回退应用和 MySQL";
+  const conflict = backup?.restoreConflicts?.[item.id];
+  if (conflict) return conflict;
+  const rehearsal = rehearsalMismatch(backup, item, purpose);
+  if (rehearsal) return rehearsal;
+  if (item.recoveryRequired || item.recoveryTaskId) {
+    if (backup?.recoveryCopy || backup?.interruptedCopy) return "请选择首次故障前的整体备份";
+    if (unknownBackupOrigin(backup)) return "导入备份来源状态未确认，请选择来源明确的整体备份";
+    if (backup?.scope !== "整体备份" || backup.status !== "已校验") return "该实例仍待恢复，请选择故障前已校验的整体备份";
+  }
   const enterprise = backup?.restoreMode === "original-enterprise";
   if (enterprise && (item.id !== backupInstanceId(backup) || backup.currentInstanceDeployment === false)) {
     if (!canRebuildFromBackup(backup)) return "仅暂停写入的整体备份可覆盖其他实例";
-    if (matchesEnterpriseSource(backup, item) || item.id === backup.instanceId) return "请选其他服务器上的独立实例";
+    if (matchesBackupSource(backup, item) || item.id === backup.instanceId) return "请选其他服务器上的独立实例";
     if (item.dbMode !== "builtin") return "目标需要内置 MySQL";
   }
   if (enterprise !== (item.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER)
@@ -99,16 +142,17 @@ export function restoreOptions(backup, instances, packages) {
   const matches = instances.filter(item => item.status !== "未安装" && !restoreMismatch(backup, item));
   const original = matches.find(item => item.id === backupInstanceId(backup) && backup.currentInstanceDeployment !== false);
   const existing = original ? "原部署还原" : matches.length ? "已有实例还原" : "";
-  const source = backup.restoreMode === "original-enterprise"
-    && instances.find(item => item.id === backupInstanceId(backup));
+  const source = instances.find(item => item.id === backupInstanceId(backup));
   let existingDetail = "当前无匹配实例";
   if (original) existingDetail = original.name;
   else if (matches.length) existingDetail = `${matches.length} 个匹配实例`;
-  else if (source) {
-    if (source.status === "未安装" || backup.currentInstanceDeployment === false) existingDetail = "原部署已卸载或更换";
-    else if (source.version && !sameVersion(source.version, backup.version))
+  else {
+    const conflict = restoreConflict(backup, instances);
+    if (conflict) existingDetail = `${conflict.name} · ${restoreMismatch(backup, conflict)}`;
+    else if (source && (source.status === "未安装" || backup.currentInstanceDeployment === false)) existingDetail = "原部署已卸载或更换";
+    else if (source?.version && !sameVersion(source.version, backup.version))
       existingDetail = `${source.name} 当前为 ${source.version}，不能直接还原 ${backup.version} 备份`;
-    else existingDetail = restoreMismatch(backup, source);
+    else if (source) existingDetail = restoreMismatch(backup, source);
   }
   const rebuild = canRebuildFromBackup(backup);
   const media = rebuild && packages.some(item => matchingRestorePackage(backup, item) && readyToRebuild(backup, item));
@@ -124,12 +168,23 @@ export function restoreOptions(backup, instances, packages) {
   };
 }
 
-export function matchesEnterpriseSource(backup, instance) {
+function matchesBackupSource(backup, instance) {
   const source = backup?.instanceSnapshot;
-  if (backup?.restoreMode !== "original-enterprise" || !source || !instance) return false;
+  if (!backup || !instance) return false;
   if (instance.id && Array.isArray(backup.sourceHostIds)) return backup.sourceHostIds.includes(instance.id);
-  return Boolean((source.hostIdentity && source.hostIdentity === instance.hostIdentity)
-    || (source.host && source.host.toLowerCase() === instance.host?.toLowerCase()));
+  return Boolean((source?.hostIdentity && source.hostIdentity === instance.hostIdentity)
+    || (source?.host && source.host.toLowerCase() === instance.host?.trim().toLowerCase()));
+}
+
+export function rehearsalMismatch(backup, item, purpose) {
+  if (item?.requiresBusinessRecovery) return "请从首次失败任务还原目标保护备份";
+  if (purpose !== "rehearsal" && !rehearsalTarget(item)) return "";
+  if (!rehearsalTarget(item) && (item?.recoveryRequired || item?.recoveryTaskId))
+    return "该业务实例仍待恢复，请先恢复业务或选择其他演练服务器";
+  const original = item?.id && item.id === backupInstanceId(backup);
+  if (original && backup.currentInstanceDeployment && item.status !== "未安装"
+      && rehearsalTarget(item) && rehearsalTarget(backup.instanceSnapshot)) return "";
+  return original || matchesBackupSource(backup, item) ? "恢复演练请使用另一台独立服务器" : "";
 }
 
 // Coverage describes the saved, verified recovery point; it does not infer off-site safety.

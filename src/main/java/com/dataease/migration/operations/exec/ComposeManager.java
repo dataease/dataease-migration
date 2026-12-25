@@ -392,8 +392,11 @@ public class ComposeManager {
                             ((Map<String, Object>) details.get("State")).get("Running"));
         }
         i.put("status", running ? "运行中" : "已停止");
+        // The registered port is a preference, not proof that Compose still publishes it.
+        if (!enterprise)
+            i.put("businessPorts", businessPorts(appCfg, "8100"));
         if (enterprise) {
-            var entries = gatewayPorts(services);
+            var entries = businessPorts(services.get("apisix"), "9080");
             String choice = text(i, "port", "");
             boolean proxy = entries.isEmpty() && Boolean.TRUE.equals(i.get("businessProxy"))
                     && choice.matches("[1-9][0-9]{0,4}") && Integer.parseInt(choice) <= 65535;
@@ -1215,27 +1218,65 @@ public class ComposeManager {
         return applicationStates(i, c).containsValue(true);
     }
 
-    // Only persistent stops and cross-host migrations need a boot hold. A
-    // temporary backup stop must not change the host's startup configuration.
+    // A failed handback can leave an old port binding in a stopped container.
+    // Pin the actual containers, separately from the host's global dectl unit.
+    void migrationBoot(Map<String, Object> i, Map<String, String> c, String successor, Consumer<String> log)
+            throws Exception {
+        bootPolicy(i, c, successor.isEmpty() ? "park" : "handoff", successor, log);
+    }
+
+    void retireMigrationTarget(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        bootPolicy(i, c, "retire", "", log);
+    }
+
+    void resumeMigrationBoot(Map<String, Object> i, Map<String, String> c, boolean databaseOnly,
+            Consumer<String> log) throws Exception {
+        bootPolicy(i, c, databaseOnly ? "resume-db" : "resume", "", log);
+    }
+
+    // A temporary backup stop must not change the host's startup configuration.
     void managedBoot(Map<String, Object> i, Map<String, String> c, boolean hold, Consumer<String> log)
             throws Exception {
-        if (managedLocal(i) || Boolean.TRUE.equals(i.get("nativeInstallation"))
-                || !(isVendorEnterprise(i) || managedCommunity(i))) return;
+        if (hold && (managedLocal(i) || Boolean.TRUE.equals(i.get("nativeInstallation"))
+                || !(isVendorEnterprise(i) || managedCommunity(i)))) return;
+        bootPolicy(i, c, hold ? "hold" : "resume", "", log);
+    }
+
+    boolean migrationBootPending(Map<String, Object> i, Map<String, String> c, boolean source,
+            boolean databaseOnly) throws Exception {
+        String action = !source ? "check-retired" : databaseOnly ? "check-db" : "check-source";
+        return bootPolicy(i, c, action, "", ignored -> {});
+    }
+
+    private boolean bootPolicy(Map<String, Object> i, Map<String, String> c, String action,
+            String successor, Consumer<String> log) throws Exception {
+        boolean hold = Set.of("hold", "park", "retire").contains(action);
         String project = text(i, "composeProject", "");
         if (!project.matches("[a-z0-9][a-z0-9_-]*")) throw new IllegalArgumentException("无法核对实例的 Compose 项目。");
         try (var script = ComposeManager.class.getResourceAsStream("/operations/managed-boot.sh")) {
             if (script == null) throw new IllegalStateException("缺少实例开机启动管理程序。");
             String command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
-                    + " managed-boot " + (hold ? "hold " : "resume ") + quote(path(text(i, "path", "")))
-                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram()));
+                    + " managed-boot " + action + " " + quote(path(text(i, "path", "")))
+                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram()))
+                    + " " + quote(text(i, "applicationService", "")) + " " + quote(text(i, "databaseService", ""))
+                    + " " + quote(successor.isEmpty() ? "" : path(successor)) + (managedLocal(i) ? " local" : " host")
+                    + (isManagedEnterprise(i) ? " enterprise" : " standard");
             String result = host.capture(i, c, command).strip();
+            if (action.startsWith("check-")) {
+                if ("pending".equals(result)) return true;
+                if (result.isEmpty()) return false;
+                throw new IllegalStateException("未确认实例的开机启动设置。");
+            }
             String name = text(i, "name", "实例");
             if (hold && "held".equals(result)) log.accept(name + " 已暂停开机自启，重启服务器后仍保持停服。");
             else if (!hold && "restored".equals(result)) log.accept(name + " 已恢复停服前的开机启动设置。");
+            else if (hold && "containers".equals(result)) log.accept(name + " 已核对容器重启策略。主机自启不由平台管理，请核对主机配置。");
             else if (hold && "unmanaged".equals(result)) log.accept(name + " 的开机启动由主机管理，请核对自启设置。");
             else if (hold || !result.isEmpty()) throw new IllegalStateException("未确认实例的开机启动设置。");
+            return false;
         } catch (CommandFailure failure) {
-            throw new OperationDiagnostic("核对开机启动", hold ? "未能暂停实例自启，服务器重启后应用可能重新启动。"
+            throw new OperationDiagnostic("核对开机启动", action.startsWith("check-") ? "未能核对两端的开机启动设置。"
+                    : hold ? "未能暂停实例自启，服务器重启后应用可能重新启动。"
                     : "未能恢复停服前的自启设置。", "请检查 dataease.service、dectl 归属及 Docker 重启策略。", "")
                     .asFailure(failure);
         }
@@ -1285,7 +1326,8 @@ public class ComposeManager {
         List<String> services = migrationApplicationServices(i);
         var containers = serviceContainerIds(i, c, services);
         if (containers.isEmpty()) return Map.of();
-        String format = "{{.Id}} {{.State.Running}} {{index .Config.Labels \"com.docker.compose.project\"}} "
+        String format = "{{.Id}} {{if .State.Paused}}paused{{else if .State.Restarting}}restarting"
+                + "{{else}}{{.State.Running}}{{end}} {{index .Config.Labels \"com.docker.compose.project\"}} "
                 + "{{index .Config.Labels \"com.docker.compose.service\"}} "
                 + "{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}";
         String output = OperationDiagnostic.at("读取 Docker 容器状态", "核对服务运行状态与部署归属", () ->
@@ -1295,6 +1337,9 @@ public class ComposeManager {
         Map<String, Boolean> states = new LinkedHashMap<>();
         for (String line : output.lines().toList()) {
             String[] fields = line.split(" ", 5);
+            if (fields.length == 5 && Set.of("paused", "restarting").contains(fields[1]))
+                throw new IllegalStateException("服务 " + fields[3] + ("paused".equals(fields[1]) ? " 已暂停" : " 正在重启")
+                        + "，请等待状态稳定后再核查。");
             if (fields.length != 5 || !pending.remove(fields[0]) || !Set.of("true", "false").contains(fields[1])
                     || !fields[2].equals(i.get("composeProject")) || !services.contains(fields[3])
                     || !fields[4].equals(i.get("path")) || states.containsKey(fields[3]))
@@ -1307,7 +1352,6 @@ public class ComposeManager {
 
     boolean restoreMigrationServices(Map<String, Object> i, Map<String, String> c, List<String> previous,
             Consumer<String> log) throws Exception {
-        if (previous.isEmpty()) return false;
         boolean guarded;
         List<String> services = migrationApplicationServices(i);
         if (!services.containsAll(previous)) throw new IllegalStateException("实例服务清单已变化。");
@@ -1316,6 +1360,11 @@ public class ComposeManager {
             throw new IllegalStateException("备份或迁移前运行的服务容器不再完整。");
         if (states.entrySet().stream().anyMatch(entry -> entry.getValue() && !previous.contains(entry.getKey())))
             throw new IllegalStateException("发现原清单外的服务已启动，请核对实例运行状态。");
+        if (previous.isEmpty()) {
+            // Preserve an intentional application shutdown, including an older manual hold.
+            resumeMigrationBoot(i, c, true, log);
+            return false;
+        }
         var stopped = previous.stream().filter(service -> !states.get(service)).toList();
         boolean fullEnterprise = isManagedEnterprise(i) && previous.containsAll(services);
         try {
@@ -1331,7 +1380,7 @@ public class ComposeManager {
             if (guarded)
                 awaitGuard(i, c, log, fullEnterprise);
             if (fullEnterprise) awaitEnterprise(i, c, false, log);
-            if (previous.contains(app)) managedBoot(i, c, false, log);
+            managedBoot(i, c, false, log);
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
             throw failure;
@@ -1348,7 +1397,8 @@ public class ComposeManager {
     }
 
     // An observation belongs to one identity check. Do not retain the full inspect (including Env).
-    record DatabaseContainer(String id, boolean running, List<?> mounts) {}
+    record DatabaseContainer(String id, boolean running, List<?> mounts, String image, String reference,
+            String status, boolean cleanExit, boolean restartDisabled, String startedAt) {}
 
     boolean migrationDatabaseRunning(Map<String, Object> i, Map<String, String> c) throws Exception {
         return databaseContainer(i, c).running();
@@ -1398,7 +1448,49 @@ public class ComposeManager {
             throw new IllegalStateException("内置 MySQL 容器归属与已接入实例不一致。");
         if (!(actual.get("State") instanceof Map<?, ?> state) || !(state.get("Running") instanceof Boolean running))
             throw new IllegalStateException("无法确认内置 MySQL 容器的运行状态。");
-        return new DatabaseContainer(id, running, actual.get("Mounts") instanceof List<?> mounts ? mounts : List.of());
+        boolean stable = Boolean.FALSE.equals(state.get("Restarting")) && Boolean.FALSE.equals(state.get("Paused"))
+                && Boolean.FALSE.equals(state.get("Dead"));
+        String status = stable ? text(state, "Status", "") : "";
+        boolean clean = !running && "exited".equals(status) && Boolean.FALSE.equals(state.get("OOMKilled"))
+                && state.get("ExitCode") instanceof Number code && code.intValue() == 0;
+        boolean restartDisabled = actual.get("HostConfig") instanceof Map<?, ?> settings
+                && settings.get("RestartPolicy") instanceof Map<?, ?> policy && "no".equals(policy.get("Name"));
+        return new DatabaseContainer(id, running, actual.get("Mounts") instanceof List<?> mounts ? mounts : List.of(),
+                text(actual, "Image", ""), text(config, "Image", ""), status, clean, restartDisabled,
+                text(state, "StartedAt", ""));
+    }
+
+    // The managed-local agent repeats this check at the privileged filesystem boundary.
+    void requireExclusiveMysqlMount(Map<String, Object> i, Map<String, String> c, String owner) throws Exception {
+        if (managedLocal(i)) return;
+        String rows = host.capture(i, c, """
+                set -eu
+                ids=$(docker ps -aq --no-trunc)
+                test -n "$ids"
+                docker inspect --type container --format '{{.Id}} {{json .Mounts}}' $ids
+                """);
+        boolean found = false;
+        Path root = Path.of(path(text(i, "path", "")));
+        for (String row : rows.lines().toList()) {
+            String[] fields = row.split(" ", 2);
+            if (fields.length != 2 || !fields[0].matches("[a-f0-9]{64}"))
+                throw new IllegalStateException("无法核对容器的 MySQL 目录挂载。");
+            if (owner.equals(fields[0])) {
+                found = true;
+                continue;
+            }
+            var mounts = json.readTree(fields[1]);
+            if (!mounts.isArray() && !mounts.isNull()) throw new IllegalStateException("无法核对容器的 MySQL 目录挂载。");
+            for (var mount : mounts) {
+                if (!"bind".equals(mount.path("Type").asText())) continue;
+                Path source = Path.of(mount.path("Source").asText()).normalize();
+                if (!source.isAbsolute()) throw new IllegalStateException("无法核对容器的 MySQL 目录挂载。");
+                for (Path data : List.of(root.resolve("data/mysql"), root.resolve(".ops-v2-patch")))
+                    if (source.startsWith(data) || data.startsWith(source))
+                        throw new IllegalStateException("其他容器仍挂载 MySQL 数据或回退目录，请解除占用后重试。");
+            }
+        }
+        if (!found) throw new IllegalStateException("内置 MySQL 容器已变化，请重新核对。");
     }
 
     public boolean startExisting(Map<String, Object> i, Map<String, String> c, Consumer<String> log)
@@ -1565,17 +1657,26 @@ public class ComposeManager {
         }
     }
 
-    private static List<String> gatewayPorts(Map<?, ?> services) {
-        if (!(services.get("apisix") instanceof Map<?,?> api) || !(api.get("ports") instanceof List<?> ports))
+    private static List<String> businessPorts(Object service, String target) {
+        if (!(service instanceof Map<?,?> config) || !(config.get("ports") instanceof List<?> ports))
             return List.of();
         var choices = new LinkedHashSet<String>();
         for (var item : ports) {
             if (!(item instanceof Map<?,?> port) || !"tcp".equalsIgnoreCase(text(port, "protocol", "tcp"))
-                    || !"9080".equals(text(port, "target", ""))) continue;
+                    || !target.equals(text(port, "target", ""))) continue;
             String number = text(port, "published", "");
             if (number.matches("[1-9][0-9]{0,4}") && Integer.parseInt(number) <= 65535) choices.add(number);
+            else if ("8100".equals(target)) return List.of(); // An ephemeral mapping cannot be handed back.
         }
         return List.copyOf(choices);
+    }
+
+    public static void requireMigrationPort(Map<String, Object> observed) {
+        String port = text(observed, "port", "");
+        if (port.isBlank() || !List.of(port).equals(observed.get("businessPorts")))
+            throw OperationDiagnostic.failure("核对迁移端口", "检查 Compose 业务端口映射",
+                    "未找到与登记端口一致的唯一业务映射。",
+                    "请检查" + (isManagedEnterprise(observed) ? " APISIX 的 9080" : "应用的 8100") + " 端口映射后重新核查。");
     }
 
     private static Map<?, ?> publishedBusinessPort(List<?> ports, String target, boolean gateway) {
@@ -1596,7 +1697,7 @@ public class ComposeManager {
     }
 
     private static void gatewayBusinessPort(Map<String,Object> i, Map<?,?> services) {
-        var ports = gatewayPorts(services);
+        var ports = businessPorts(services.get("apisix"), "9080");
         if (ports.isEmpty() && Boolean.TRUE.equals(i.get("businessProxy"))) return;
         if (!ports.contains(text(i, "port", "")))
             throw new IllegalStateException("APISIX 业务端口与已确认的目标端口不一致。");

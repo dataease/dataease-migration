@@ -32,7 +32,7 @@ export const taskResult = (task) =>
 // A rollback still belongs in the failed-task filter.
 export const taskResultLabel = (task) =>
   task.kind === "upgrade" && task.state === "failed" && task.upgradeRecovered
-    ? "失败 · 已回退" : task.kind === "backup" && task.needsAttention && task.status === "成功"
+    ? (task.upgradeBackupRestored === false ? "失败 · 原服务已恢复" : "失败 · 已回退") : task.kind === "backup" && task.needsAttention && task.status === "成功"
       ? "成功 · 需关注" : taskResult(task);
 
 export function taskActivity(task) {

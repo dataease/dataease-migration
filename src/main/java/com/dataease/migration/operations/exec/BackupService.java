@@ -99,18 +99,40 @@ public class BackupService {
                 && readoptedVendorDeployment(saved, instance);
     }
 
+    public static Optional<Map<String,Object>> uniqueReadoption(Map<String,Object> backup,
+            List<Map<String,Object>> instances) {
+        if (instances.stream().anyMatch(row -> text(backup, "instanceId", "").equals(row.get("id"))))
+            return Optional.empty();
+        var matches = instances.stream().filter(item -> !"未安装".equals(item.get("status"))
+                && readoptedVendorBackup(backup, item)).limit(2).toList();
+        return matches.size() == 1 ? Optional.of(matches.get(0)) : Optional.empty();
+    }
+
     // Also used to carry the change timeline across registrations, never task privileges.
     public static boolean readoptedVendorDeployment(Map<?, ?> saved, Map<String, Object> instance) {
-        String machine = text(saved, "machineIdentity", "");
         return ComposeManager.isVendorEnterprise(instance) && !text(instance, "id", "").isBlank()
                 && text(instance, "deploymentId", "").isBlank() && text(saved, "deploymentId", "").isBlank()
                 && ComposeManager.VENDOR_ENTERPRISE_ADAPTER.equals(saved.get("deploymentAdapter"))
-                && (machine.isBlank() || machine.equals(instance.get("machineIdentity")))
-                && List.of("hostIdentity", "path", "composeProject").stream()
+                && !text(saved, "databaseService", "").isBlank()
+                && sameRecoveryIdentity(saved, instance);
+    }
+
+    // A probe can lose the registration and deployment IDs. Only carry the
+    // recovery restriction across that boundary, never backup ownership.
+    public static boolean sameRecoveryIdentity(Map<?, ?> saved, Map<String, Object> instance) {
+        String machine = text(saved, "machineIdentity", "");
+        return (machine.isBlank() || machine.equals(instance.get("machineIdentity")))
+                && sameDeploymentComponents(saved, instance);
+    }
+
+    // Matching components alone cannot authorize a recovery or transfer ownership.
+    public static boolean sameDeploymentComponents(Map<?, ?> saved, Map<String, Object> instance) {
+        return List.of("hostIdentity", "path", "composeProject").stream()
                         .allMatch(k -> !text(saved, k, "").isBlank() && saved.get(k).equals(instance.get(k)))
                 && !text(saved, "databaseIdentity", "").isBlank()
                 && saved.get("databaseIdentity").equals(instance.get("databaseIdentity"))
-                && List.of("dbName", "dbType", "applicationService", "databaseService").stream()
+                && text(saved, "databaseService", "").equals(text(instance, "databaseService", ""))
+                && List.of("dbName", "dbType", "applicationService").stream()
                         .allMatch(k -> !text(saved, k, "").isBlank() && saved.get(k).equals(instance.get(k)));
     }
 
@@ -530,13 +552,15 @@ public class BackupService {
         }
     }
 
+    public void restore(Map<String, Object> record, Map<String, Object> target, Map<String, String> c,
+            Consumer<String> log) throws Exception {
+        // Component rollback checkpoints its own WRITING phase before entering this method.
+        restore(record, target, c, log, () -> {});
+    }
+
     @SuppressWarnings("unchecked")
-    public void restore(
-            Map<String, Object> record,
-            Map<String, Object> target,
-            Map<String, String> c,
-            Consumer<String> log)
-            throws Exception {
+    void restore(Map<String, Object> record, Map<String, Object> target, Map<String, String> c,
+            Consumer<String> log, Runnable beforeWrite) throws Exception {
         Path temp = Files.createTempDirectory(root, ".restore-");
         try {
             Map<String, Object> manifest = unpack(record, temp);
@@ -605,12 +629,12 @@ public class BackupService {
             if (!scope.equals("资源备份")) {
                 // Data-only restores also need the target application's actual runtime route.
                 if (scope.equals("数据备份")) compose.inspect(target, runtime);
-                database.restoreDatabase(target, c, temp, log);
+                database.restoreDatabase(target, c, temp, log, beforeWrite);
                 new SharedEngineConfiguration(json, database).relocate(previousRoute, target, runtime);
             }
-            if (!scope.equals("数据备份")) replaceResources(target, c, extracted, selected, log);
+            if (!scope.equals("数据备份"))
+                replaceResources(target, c, extracted, selected, log, scope.equals("资源备份") ? beforeWrite : () -> {});
             if (otherDeployment) log.accept("已保留目标网关和端口，已按目标连接核对共库引擎。");
-            else if (otherDeployment) log.accept("已保留目标网关、路由及证书。");
             else if (rebuildGateway) log.accept("已保留目标新建的网关配置。启动时将初始化原厂网关路由。");
             log.accept("已还原备份内容；保留目标运行端数据库连接及数据库卷，目标应用尚未启动");
         } finally {
@@ -655,6 +679,30 @@ public class BackupService {
                 && Objects.equals(manifest.get(k), target.get(k)));
     }
 
+    // A local backup is bound to its registration. Imported media can rebind
+    // only after checking the exact directory and the live database below.
+    public static String restoreConflict(Map<String,Object> backup, Map<String,Object> target, boolean imported) {
+        if (!text(backup, "restoreMode", "").isBlank() || Boolean.TRUE.equals(target.get("freshRestoreTarget"))
+                || text(target, "id", "").equals(backup.get("instanceId"))) return "";
+        Map<?,?> saved = backup.get("instanceSnapshot") instanceof Map<?,?> m ? m : Map.of();
+        String originalHost = text(saved, "hostIdentity", "");
+        boolean sameHost = !originalHost.isBlank() && originalHost.equals(target.get("hostIdentity"));
+        String database = text(backup, "databaseIdentity", "");
+        boolean sameDatabase = !database.isBlank() && database.equals(target.get("databaseIdentity"));
+        if (sameHost && !text(saved, "path", "").isBlank() && !text(target, "path", "").isBlank()) {
+            try {
+                Path source = Path.of(path(text(saved, "path", "")));
+                Path dest = Path.of(path(text(target, "path", "")));
+                if (imported && sameDatabase && source.equals(dest)) return "";
+                if (source.startsWith(dest) || dest.startsWith(source))
+                    return "目标与备份来源共用安装目录，登记已变化。请选择原登记或独立目标。";
+            } catch (IllegalArgumentException invalid) {
+                return "无法核对来源或目标安装目录，请重新验证连接。";
+            }
+        }
+        return sameDatabase ? "目标与备份来源共用数据库。请选择原登记或独立数据库。" : "";
+    }
+
     private void validateIdentity(
             Map<String, Object> manifest,
             Map<String, Object> target,
@@ -676,7 +724,14 @@ public class BackupService {
                                         text(target, "operationPurpose", "")));
         Map<?, ?> snapshot = manifest.get("instanceSnapshot") instanceof Map<?, ?> s ? s : Map.of();
         boolean sameId = !freshTarget && Objects.equals(manifest.get("instanceId"), target.get("id"));
+        if (!sameId && !freshTarget && !imported && !Boolean.TRUE.equals(target.get("restoreToExisting"))
+                && readoptedVendorBackup(manifest, target))
+            sameId = uniqueReadoption(manifest, store.list("instances"))
+                    .filter(candidate -> target.get("id").equals(candidate.get("id"))).isPresent();
         String originalHost = text(snapshot, "hostIdentity", "");
+        if (rehearsal && !(sameId && "rehearsal".equals(snapshot.get("environmentPurpose")))
+                && matchesSourceHost(snapshot, target))
+            throw new IllegalArgumentException("恢复演练不能使用来源主机，请选择另一台服务器。");
         if (ORIGINAL_ENTERPRISE.equals(mode)) {
             if (!ComposeManager.isVendorEnterprise(target)
                     || !ComposeManager.VENDOR_ENTERPRISE_ADAPTER.equals(snapshot.get("deploymentAdapter")))
@@ -699,9 +754,6 @@ public class BackupService {
                 if (target.containsKey("protectedGateway") && !gateway.matches(target.get("protectedGateway")))
                     throw new IllegalArgumentException("目标网关配置与刚创建的保护备份不一致，未覆盖。");
             } else {
-                if (!sameId && !imported && readoptedVendorBackup(manifest, target)
-                        && store.find("instances", text(manifest, "instanceId", "")).isEmpty())
-                    sameId = true;
                 if (!sameId || !belongsToDeployment(manifest, target))
                     throw new IllegalArgumentException("请选择原部署，或使用整体备份在空服务器重建。");
                 if ("整体备份".equals(manifest.get("scope"))) {
@@ -720,6 +772,10 @@ public class BackupService {
                 || text(snapshot, "deploymentAdapter", "").startsWith("dataease-enterprise-")) {
             throw new IllegalArgumentException("备份的还原方式与目标部署不兼容。");
         }
+        if (!freshTarget && !sameId) {
+            String conflict = restoreConflict(manifest, target, imported);
+            if (!conflict.isBlank()) throw new IllegalArgumentException(conflict);
+        }
         // A fresh platform assigns new record IDs. Rebind only an imported backup whose
         // physical Docker host, exact deployment directory and live MySQL identity all match.
         if (!freshTarget && !sameId && imported && !originalHost.isBlank()
@@ -731,14 +787,6 @@ public class BackupService {
                 && text(manifest, "databaseIdentity", "").equals(identity(target, credentials)))
             sameId = true;
 
-        if (!sameId && !freshTarget
-                && !originalHost.isBlank()
-                && originalHost.equals(text(target, "hostIdentity", ""))) {
-            Path originalPath = Path.of(path(text(snapshot, "path", ""))),
-                    targetPath = Path.of(path(text(target, "path", "")));
-            if (originalPath.startsWith(targetPath) || targetPath.startsWith(originalPath))
-                throw new IllegalArgumentException("恢复目标与来源实际指向同一部署目录，已阻止异实例覆盖");
-        }
         if (rehearsal && sameId && !"rehearsal".equals(text(snapshot, "environmentPurpose", "")))
             throw new IllegalArgumentException("恢复演练不能覆盖来源生产实例");
         if (text(target, "applicationService", "").isBlank())
@@ -849,7 +897,7 @@ public class BackupService {
             for (Path protectedPath : protectedPaths)
                 if (destination.startsWith(protectedPath) || protectedPath.startsWith(destination))
                     throw new IllegalArgumentException(
-                            "备份资源与目标MySQL卷或数据库配置挂载冲突，未执行数据库或文件覆盖：" + relative);
+                            "备份资源与目标 MySQL 卷或配置挂载冲突，未覆盖该路径：" + relative);
         }
     }
 
@@ -989,7 +1037,7 @@ public class BackupService {
             Map<String, String> c,
             Path extracted,
             List<String> roots,
-            Consumer<String> log)
+            Consumer<String> log, Runnable beforeWrite)
             throws Exception {
         String remote = "/tmp/deops-restore-" + UUID.randomUUID();
         Path tar = Files.createTempFile("deops-restore-", ".tar.gz");
@@ -1016,18 +1064,26 @@ public class BackupService {
                             + " -xzf "
                             + quote(remote + "/resources.tar.gz"),
                     line -> {});
-            if (separateGateway(i, roots)) {
+            // Staging can take minutes. A newly mounted database directory must
+            // not be added back to the deletion set by the archive's root list.
+            Set<String> remove = new LinkedHashSet<>(resourceRoots(i, c, false, false));
+            remove.addAll(roots);
+            validateResourceBounds(i, c, List.copyOf(remove));
+            boolean localGateway = separateGateway(i, roots);
+            if (localGateway) {
                 String next = quote(path(text(i, "path", "")) + "/.ops-gateway-next");
                 host.run(i, c, "mkdir -m 700 -- " + next, line -> {});
                 try {
                     host.run(i, c, "cp -aT -- " + quote(remote + "/content/" + ComposeManager.ETCD_DATA)
                             + " " + next, line -> {});
+                    beforeWrite.run();
                     host.capture(i, c, HostCommands.localFiles(i, "gateway-import"));
                 } finally {
                     // A successful switch consumes this directory. Never delete a
                     // staging directory from another attempt if mkdir failed.
                     host.run(i, c, "rm -rf -- " + next, line -> {});
                 }
+                remove.remove(ComposeManager.ETCD_DATA);
                 roots = roots.stream().filter(root -> !ComposeManager.ETCD_DATA.equals(root)).toList();
             } else if (roots.contains(ComposeManager.ETCD_DATA) && ComposeManager.isVendorEnterprise(i)) {
                 String etcd = quote(remote + "/content/" + ComposeManager.ETCD_DATA + "/data");
@@ -1037,9 +1093,7 @@ public class BackupService {
                         + " && find " + etcd + " -type f -exec chmod 600 -- {} +"
                         + " && chmod 777 -- " + quote(remote + "/content/" + ComposeManager.ETCD_DATA), line -> {});
             }
-            List<String> current = resourceRoots(i, c, false, false);
-            Set<String> remove = new LinkedHashSet<>(current);
-            remove.addAll(roots);
+            if (!localGateway && !remove.isEmpty()) beforeWrite.run();
             for (String relative : remove) {
                 if (!relative.startsWith("data/") && !roots.contains(relative)) continue;
                 safeRelative(relative);
@@ -1300,6 +1354,14 @@ public class BackupService {
         BackupCipher.decrypt(source, output, key);
     }
 
+    // Legacy portable files could claim recorded=true before restore-created
+    // copies were classified. Retain the files, but do not promote that claim
+    // into a trusted recovery point when they are re-exported.
+    public static boolean originConfirmed(Map<String, Object> record) {
+        return !record.containsKey("importedAt") || Boolean.TRUE.equals(record.get("originRecorded"))
+                && (!record.containsKey("importSha256") || !text(record, "originalBackupId", "").isBlank());
+    }
+
     /** Exports only this backup payload, never the platform encryption key or credential vault. */
     public Path exportPortable(Map<String, Object> record, char[] password) throws Exception {
         BackupCipher.validatePassword(password);
@@ -1309,8 +1371,10 @@ public class BackupService {
             var manifest = unpack(record, temp);
             // The task outcome is known only after sealing the original backup. Include just
             // its safety classification in the authenticated portable payload, never the catalogue.
-            boolean known = !record.containsKey("importedAt") || Boolean.TRUE.equals(record.get("originRecorded"));
-            manifest.put("copyOrigin", Map.of("recorded", known,
+            String originalId = text(manifest, "id", "");
+            boolean known = originConfirmed(record) && !originalId.isBlank()
+                    && originalId.equals(text(record, record.containsKey("importedAt") ? "originalBackupId" : "id", ""));
+            manifest.put("copyOrigin", Map.of("schema", 2, "backupId", originalId, "recorded", known,
                     "recoveryCopy", Boolean.TRUE.equals(record.get("recoveryCopy")),
                     "interruptedCopy", Boolean.TRUE.equals(record.get("interruptedCopy"))));
             json.writeValue(temp.resolve("manifest.json").toFile(), manifest);
@@ -1361,10 +1425,16 @@ public class BackupService {
             }
         }
         Map<String, Object> verified = verify(record);
+        String originalId = text(verified, "id", "");
         for (String field : List.of("id", "kind", "artifactPath", "fileName"))
             if (record.containsKey(field)) verified.put(field, record.get(field));
         var origin = verified.remove("copyOrigin") instanceof Map<?,?> saved ? saved : Map.of();
-        boolean known = Boolean.TRUE.equals(origin.get("recorded"));
+        // Older exports marked every local backup as recorded, even when a
+        // previous failure was visible only in task history. Never promote them.
+        boolean known = Integer.valueOf(2).equals(origin.get("schema"))
+                && !originalId.isBlank() && originalId.equals(origin.get("backupId"))
+                && Boolean.TRUE.equals(origin.get("recorded"));
+        verified.put("originalBackupId", originalId);
         for (String flag : List.of("recoveryCopy", "interruptedCopy")) {
             if (!(origin.get(flag) instanceof Boolean)) known = false;
             if (Boolean.TRUE.equals(origin.get(flag))) verified.put(flag, true);
@@ -1412,6 +1482,7 @@ public class BackupService {
                         "machineIdentity",
                         "environmentPurpose"))
             if (i.containsKey(field)) result.put(field, i.get(field));
+        if ("演练".equals(i.get("tag"))) result.put("environmentPurpose", "rehearsal");
         return result;
     }
 

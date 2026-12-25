@@ -1,78 +1,172 @@
-# Keep a stopped, platform-managed deployment stopped across a host reboot.
-# MySQL and the vendor Compose files must remain untouched.
+# A stopped Compose service with restart=always can reclaim the migration port
+# when Docker restarts. Remember only the actual containers changed here.
 set -euo pipefail
 umask 077
 action=$1 root=$2 project=$3 launcher=$4
+app=${5:-dataease} db=${6:-} successor=${7:-} location=${8:-host}
 unit=/etc/systemd/system/dataease.service
 state=.ops-runtime/boot-hold
 cd -- "$root"
-[[ "$action" == hold || "$action" == resume ]] || exit 1
+case "$action" in hold|park|retire|resume|resume-db|handoff|check-source|check-db|check-retired) ;; *) exit 1 ;; esac
 [[ "$(pwd -P)" == "$root" && ! -L .ops-runtime && ! -L "$state" ]] || exit 1
 [[ ! -e "$state" || -f "$state" ]] || exit 1
-if [[ "$action" == resume && ! -e "$state" ]]; then exit 0; fi
-
-owns_unit() {
-    [[ -L /usr/local/bin/dectl && "$(readlink -- /usr/local/bin/dectl)" == "$root/bin/dectl" &&
-       -f "$unit" && ! -L "$unit" &&
-       "$(sha256sum -- "$unit" | cut -d' ' -f1)" == b349f8632fad28eda33f1b18f25941cbaebaa1393e65fbb746f868be8cc92e87 &&
-       -f bin/dectl && ! -L bin && ! -L bin/dectl &&
-       ( "$(sha256sum -- bin/dectl | cut -d' ' -f1)" == "$launcher" ||
-         "$(sha256sum -- bin/dectl | cut -d' ' -f1)" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ) &&
-       -f .ops-runtime/compose-project && ! -L .ops-runtime/compose-project &&
-       "$(cat .ops-runtime/compose-project)" == "$project" &&
-       "$(systemctl show dataease.service -p FragmentPath --value)" == "$unit" &&
-       -z "$(systemctl show dataease.service -p DropInPaths --value)" ]]
-}
-if ! owns_unit; then
-    [[ ! -e "$state" ]] || exit 1
-    echo unmanaged
+previous=
+if [[ -f "$state" ]]; then
+    read -r previous <"$state"
+    case "$previous" in containers|enabled|disabled|transferred|transferred-disabled) ;; *) exit 1 ;; esac
+elif [[ "$action" == resume* || "$action" == handoff || "$action" == check-source || "$action" == check-db ]]; then
     exit 0
 fi
+# A restart can succeed before the caller finishes restoring the boot receipt.
+if [[ "$action" == check-source ]]; then echo pending; exit 0; fi
 
-# Never use an ID read from disk as the target of a Docker command. Recheck
-# ownership, and leave containers recreated by Compose on their new policies.
-ids=$(docker ps --all --quiet --no-trunc --filter "label=com.docker.compose.project=$project" \
-    --filter "label=com.docker.compose.project.working_dir=$root")
-[[ -n "$ids" ]] || exit 1
-format='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}}'
-containers=$(docker inspect --type container --format "$format" $ids)
-changed=()
-while read -r id service running restart; do
-    case "$service" in dataease|etcd|apisix|api|task-actuator) ;; *) continue ;; esac
-    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || exit 1
-    if [[ "$action" == hold ]]; then
-        [[ "$running" == false ]] || exit 1
-        if [[ "$restart" == always ]]; then changed+=("$id"); fi
-    elif [[ "$restart" == no ]] && grep -Fxq -- "$id" "$state"; then
-        changed+=("$id")
-    fi
-done <<<"$containers"
-
-if [[ "$action" == hold ]]; then
-    enabled=$(systemctl is-enabled dataease.service || true)
-    [[ "$enabled" == enabled || "$enabled" == disabled ]] || exit 1
-    # Save before either operation so an interrupted hold can be undone.
-    tmp=$(mktemp .ops-runtime/.boot-hold.XXXXXX)
-    trap 'rm -f -- "$tmp"' EXIT
-    if [[ -e "$state" ]]; then
-        cat -- "$state" >"$tmp"
+owns_unit() {
+    local owner=$1 fragment overrides digest file dir
+    [[ "$location" == host && -f "$unit" && ! -L "$unit" ]] || return 1
+    digest=$(sha256sum -- "$unit" | cut -d' ' -f1) || exit 1
+    case "$digest" in
+        b349f8632fad28eda33f1b18f25941cbaebaa1393e65fbb746f868be8cc92e87) ;;
+        9aa7352af82fb42bf96fc473c0b7dd360e8b6ad4b9e61b6f3e9f76298a3ef80a)
+            [[ -L /usr/bin/dectl && "$(readlink -f /usr/bin/dectl)" == "$(readlink -f /usr/local/bin/dectl)" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    file=/usr/local/bin/dectl
+    if [[ -L "$file" ]]; then
+        file=$(readlink -- "$file") || exit 1
+        dir=${file%/*}
+        [[ ( "$dir" == "$owner/bin" || "$dir" == "$owner/.ops-runtime" ) &&
+           "$file" == "$dir/dectl" && ! -L "$dir" && -f "$file" && ! -L "$file" ]] || return 1
+        digest=$(sha256sum -- "$file" | cut -d' ' -f1) || exit 1
+        [[ "$digest" == "$launcher" || "$digest" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]] || return 1
+        if [[ "$owner" == "$root" ]]; then
+            local marker=.ops-runtime/compose-project
+            if [[ "$dir" == "$root/.ops-runtime" ]]; then marker=.ops-runtime/native-project; fi
+            [[ -f "$marker" && ! -L "$marker" && "$(cat "$marker")" == "$project" ]] || return 1
+        fi
     else
-        printf '%s\n' "$enabled" >"$tmp"
+        [[ "$owner" == "$root" && "$root" == */dataease2.0 && -f "$file" && -x "$file" ]] &&
+            grep -Fqx -- "DE_BASE=${root%/dataease2.0}" "$file" &&
+            grep -Fqx -- 'DE_RUNNING_BASE=${DE_BASE}/dataease2.0' "$file" || return 1
     fi
-    if (( ${#changed[@]} )); then printf '%s\n' "${changed[@]}" >>"$tmp"; fi
-    mv -T -- "$tmp" "$state"
-    if [[ "$enabled" == enabled ]]; then systemctl disable --quiet dataease.service; fi
-    [[ "$(systemctl is-enabled dataease.service || true)" == disabled ]] || exit 1
-    if (( ${#changed[@]} )); then docker update --restart=no "${changed[@]}" >/dev/null; fi
-    echo held
-else
-    read -r enabled <"$state"
-    [[ "$enabled" == enabled || "$enabled" == disabled ]] || exit 1
-    if (( ${#changed[@]} )); then docker update --restart=always "${changed[@]}" >/dev/null; fi
-    if [[ "$enabled" == enabled ]]; then
+    fragment=$(systemctl show dataease.service -p FragmentPath --value) || exit 1
+    overrides=$(systemctl show dataease.service -p DropInPaths --value) || exit 1
+    [[ -n "$fragment" ]] || exit 1
+    [[ "$fragment" == "$unit" && -z "$overrides" ]]
+}
+enable_if_saved() {
+    if [[ "$previous" == enabled || "$previous" == transferred ]]; then
         systemctl enable --quiet dataease.service
         systemctl is-enabled --quiet dataease.service
     fi
+}
+# Replace the receipt before changing startup. Never source it or pass a
+# saved ID to Docker. Recreated containers keep their own Compose policies.
+save() {
+    local header=$1
+    mkdir -p .ops-runtime
+    tmp=$(mktemp .ops-runtime/.boot-hold.XXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$header" >"$tmp"
+    if [[ -n "$previous" ]]; then tail -n +2 -- "$state" >>"$tmp"; fi
+    if (( ${#changed[@]} )); then printf '%s\n' "${changed[@]}" >>"$tmp"; fi
+    mv -T -- "$tmp" "$state"
+}
+changed=()
+if [[ "$action" == handoff ]]; then
+    [[ "$previous" != containers ]] || exit 0
+    [[ -n "$successor" && "$successor" != "$root" ]] && owns_unit "$successor" || exit 1
+    if [[ "$previous" == enabled ]]; then save transferred; fi
+    if [[ "$previous" == disabled ]]; then save transferred-disabled; fi
+    enable_if_saved
+    echo restored
+    exit 0
+fi
+enabled=containers
+if [[ "$action" == check-db ]]; then
+    # The global launcher may still belong to V3. Its ownership is checked
+    # separately before handback. Only inspect the V2 database receipt here.
+    [[ -n "$db" ]] || exit 1
+elif owns_unit "$root"; then
+    enabled=$(systemctl is-enabled dataease.service || true)
+    [[ "$enabled" == enabled || "$enabled" == disabled ]] || exit 1
+    if [[ "$previous" == containers && "$action" != check-retired ]]; then previous=$enabled; fi
+elif [[ "$previous" == enabled || "$previous" == disabled ]]; then
+    exit 1
+elif [[ "$previous" == transferred* ]]; then
+    # The system service now follows the successor. Never toggle it from the predecessor.
+    previous=containers
+elif [[ "$action" == hold && -z "$previous" ]]; then
+    echo unmanaged
+    exit 0
+fi
+# Restrict the lookup itself. An unrelated one-off or a community deployment's
+# auxiliary service may share both project and directory.
+services=("$app")
+if [[ "${9:-standard}" == enterprise ]]; then services+=(etcd apisix api task-actuator); fi
+if [[ -n "$db" && "$action" != hold ]]; then services+=("$db"); fi
+if [[ "$action" == check-db ]]; then services=("$db"); fi
+ids=()
+for name in "${services[@]}"; do
+    id=$(docker ps --all --quiet --no-trunc --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.project.working_dir=$root" \
+        --filter "label=com.docker.compose.service=$name" --filter "label=com.docker.compose.oneoff=False")
+    [[ "$id" != *$'\n'* ]] || exit 1
+    if [[ -n "$id" ]]; then ids+=("$id"); fi
+done
+(( ${#ids[@]} )) || exit 1
+format='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}}'
+containers=$(docker inspect --type container --format "$format" "${ids[@]}")
+while read -r id service running restart; do
+    matched=false
+    for name in "${services[@]}"; do
+        if [[ "$service" == "$name" ]]; then matched=true; break; fi
+    done
+    [[ "$matched" == true ]] || continue
+    if [[ ( "$action" == resume-db || "$action" == check-db ) && "$service" != "$db" ]]; then continue; fi
+    if [[ "$service" == "$db" && ( "$action" == hold || "$running" == true && ( "$action" == park || "$action" == retire || "$action" == check-retired ) ) ]]; then continue; fi
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    if [[ "$action" == resume* || "$action" == check-db ]]; then
+        if [[ "$restart" == no ]] && grep -Fxq -- "$id" "$state"; then changed+=("$id"); fi
+    else
+        [[ "$running" == false ]] || exit 1
+        if [[ "$restart" == always ]]; then changed+=("$id"); fi
+    fi
+done <<<"$containers"
+if [[ "$action" == check-* ]]; then
+    if (( ${#changed[@]} )) || [[ "$action" == check-retired && ( "$enabled" == enabled || "$previous" == enabled || "$previous" == disabled ) ]]; then
+        echo pending
+    fi
+    exit 0
+fi
+
+update_policy() {
+    local policy=$1 observed id
+    (( ${#changed[@]} )) || return 0
+    docker update --restart="$policy" "${changed[@]}" >/dev/null
+    observed=$(docker inspect --type container --format "$format" "${changed[@]}")
+    for id in "${changed[@]}"; do
+        grep -Eq "^$id [^ ]+ (true|false) $policy$" <<<"$observed" || exit 1
+    done
+}
+if [[ "$action" == resume* ]]; then
+    update_policy always
+    if [[ "$action" == resume-db ]]; then exit 0; fi
+    enable_if_saved
     rm -- "$state"
     echo restored
+else
+    save "${previous:-$enabled}"
+    if [[ "$enabled" == enabled ]]; then systemctl disable --quiet dataease.service; fi
+    if [[ "$enabled" != containers ]]; then
+        [[ "$(systemctl is-enabled dataease.service || true)" == disabled ]] || exit 1
+    fi
+    update_policy no
+    # On handback the V2 receipt owns systemd. V3 must not try to re-enable
+    # a unit that will point to a different deployment on its next start.
+    if [[ "$action" == retire && "$enabled" != containers ]]; then
+        previous=containers
+        changed=()
+        save containers
+    fi
+    if [[ "$enabled" == containers ]]; then echo containers; else echo held; fi
 fi

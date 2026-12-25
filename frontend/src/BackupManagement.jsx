@@ -2,7 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorNotice, Field, Modal, Notice, OperationFooter, Select, tone } from "./components";
 import { post } from "./api";
 import { bytes } from "./PackageDownloads";
-import { backupCopyLabel, backupOrigin, backupPurpose, backupProtection, backupStatusLabel, date, restoreOptions } from "./backupProtection";
+import { backupCopyLabel, backupOrigin, backupPurpose, backupProtection, backupStatusLabel, backupTime, restoreOptions } from "./backupProtection";
 import { ListFooter, TableRegion } from "./ModuleLayout";
 import { Badge, Empty } from "./ui";
 import "./backup-management.css";
@@ -54,7 +54,7 @@ export function BackupCleanup({ items, state, onClose, onRemoved }) {
         {items.map((item) => <li key={item.id}>
           <strong>{[item.name, backupOrigin(item, state.instances).group,
             backupCopyLabel(item) || backupPurpose(item, tasks.get(item.taskId))].filter(Boolean).join(" · ")}</strong>
-          <span>{item.id.slice(0, 11)} · {item.version} · {date(item.recoveryPoint || item.createdAt)} · {sizeLabel([item])}</span>
+          <span>{item.id.slice(0, 11)} · {item.version} · {backupTime(item)} · {sizeLabel([item])}</span>
         </li>)}
       </ul>
       <form id={form} onSubmit={submit}>
@@ -160,7 +160,7 @@ export function BackupRecords({ state, backups, query, filter, toolbar, onDetail
                     </small>
                   </td>
                   <td>
-                    {date(backup.recoveryPoint || backup.createdAt)}
+                    {backupTime(backup)}
                     <small>{[backupCopyLabel(backup), backup.restoredProtection || backup.lastRestoreKind === "rollback" ? "已用于回退"
                       : backup.lastRestoredAt ? "已还原" : purpose || (backup.restoreResourceCopy ? "恢复前副本" : backup.beforeRestore ? "还原前" : backup.beforeMigration ? "迁移前" : ""),
                       backup.lastDrillAt && "演练通过"].filter(Boolean).join(" · ")}</small>

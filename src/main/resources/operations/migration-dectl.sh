@@ -79,6 +79,14 @@ if [[ "$action" == check-native || "$action" == adopt-native ]]; then
     result managed
 fi
 if [[ "$action" == check ]]; then
+    # Managed units pass --boot. Older launchers cannot honor that contract.
+    unit=/etc/systemd/system/dataease.service
+    if [[ -f "$target" && ! -L "$target" && -f "$unit" && ! -L "$unit" ]]; then
+        case "$(sha256sum -- "$unit" | cut -d' ' -f1)" in
+            b349f8632fad28eda33f1b18f25941cbaebaa1393e65fbb746f868be8cc92e87|9aa7352af82fb42bf96fc473c0b7dd360e8b6ad4b9e61b6f3e9f76298a3ef80a)
+                known_launcher "$(sha256sum -- "$target" | cut -d' ' -f1)" || result incompatible ;;
+        esac
+    fi
     if exists "$link" && ! source_command "$link" && ! points_to "$link" "$target"; then
         result occupied
     fi

@@ -23,11 +23,11 @@ import { post } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
 import { InstanceAdminDialog, UploadDialog } from "./Dialogs";
 import {
-  backupInstanceId, backupStatusLabel, unknownBackupOrigin, canRebuildFromBackup, currentProtection, date, matchesEnterpriseSource,
-  matchingRestorePackage, readyToRebuild, restoreMismatch as mismatchForBackup, sameVersion,
+  ambiguousRecoveryHint, backupInstanceId, backupStatusLabel, backupTime, unknownBackupOrigin, canRebuildFromBackup, currentProtection, date, rehearsalMismatch,
+  matchingRestorePackage, readyToRebuild, restoreConflict, restoreMismatch as mismatchForBackup, sameVersion,
   supportsRestore as packageSupportsRestore,
 } from "./backupProtection";
-import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment, rehearsalTarget } from "./instanceEnvironment";
 const names = {
   migrate: "V2 → V3 迁移",
   backup: "创建备份",
@@ -104,7 +104,10 @@ export default function Workflow({
   onOpenTask,
   onManageEnvironment,
 }) {
-  const { kind, instance, backup } = flow;
+  const { kind, instance } = flow;
+  const currentBackup = flow.backup && state.backups.find(item => item.id === flow.backup.id);
+  const backup = currentBackup || flow.backup;
+  const [purpose, setPurpose] = useState(flow.purpose || "disaster");
   const emptyHost = (item) => item?.status === "未安装";
   const fixedTarget = state.instances.find((item) => item.id === flow.targetId);
   const additionalInstall = kind === "install" && !!flow.additionalInstall;
@@ -112,11 +115,10 @@ export default function Workflow({
     ? (Number(port) === 19080 ? 19081 : 19080) : port;
   const originalEnterprise = backup?.restoreMode === "original-enterprise";
   const allowsEmptyRestore = canRebuildFromBackup(backup);
-  const emptyHostMismatch = (item, mode = flow.purpose || "disaster") => item.requiresLocalAdoption ? "本机已有 DataEase，请先接入已有实例"
+  const emptyHostMismatch = (item, mode = purpose) => item.requiresLocalAdoption ? "本机已有 DataEase，请先接入已有实例"
     : item.needsHostConnection ? "请先在实例管理中连接宿主机"
     : backup?.arch !== item.arch ? "服务器架构与备份不匹配"
-    : mode === "rehearsal" && matchesEnterpriseSource(backup, item)
-      ? "恢复演练请使用另一台服务器" : "";
+    : rehearsalMismatch(backup, item, mode);
   const vendorWholeBackup = (item, selectedScope) =>
     item?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER && selectedScope === "整体备份";
   const vacantHosts = state.instances.filter(emptyHost);
@@ -128,7 +130,7 @@ export default function Workflow({
         || !source || source.operationLimits?.sameHost || !isV2(source.version) || !versionParts(source.version)
         || compareVersions(source.version, "v2.10.26") < 0 || source.dbType !== "MySQL"
         || source.dbMode === "external"
-        || state.instances.some((item) => !emptyHost(item) && isV3Target(item.version))) return [];
+        || state.instances.some((item) => !emptyHost(item) && isV3Target(item.version) && !rehearsalTarget(item))) return [];
     return state.packages.filter((item) => isV3Target(item.version) && item.edition === migrationEdition(source)
       && item.adapter === builtinAdapter && item.status === "已校验" && item.installSupported !== false
       && item.arch === source.arch && (!item.purposes || item.purposes.includes("install")));
@@ -140,7 +142,7 @@ export default function Workflow({
     ? state.packages.filter((item) => matchingRestorePackage(backup, item))
     : [];
   const usableRestorePackages = restorePackages.filter((item) => readyToRebuild(backup, item));
-  const restoreMismatch = (item) => mismatchForBackup(backup, item);
+  const restoreMismatch = (item) => mismatchForBackup(backup, item, purpose);
   const originalDeployment = kind === "restore" && backup?.currentInstanceDeployment !== false
     && state.instances.find((item) => !emptyHost(item) && item.id === backupInstanceId(backup));
   const originalIssue = originalDeployment ? restoreMismatch(originalDeployment) : "未找到原部署";
@@ -148,9 +150,10 @@ export default function Workflow({
   const hasRestoreTarget =
     kind === "restore" &&
     state.instances.some((item) => !emptyHost(item) && !restoreMismatch(item));
-  const protectionPackageId = flow.protectionTaskId
-    ? state.tasks.find((item) => item.id === flow.protectionTaskId)?.rollbackPackageId || flow.packageId
-    : "";
+  const protectionTask = flow.protectionTaskId && state.tasks.find(item => item.id === flow.protectionTaskId);
+  const protectionPackageId = flow.protectionTaskId ? protectionTask?.rollbackPackageId || flow.packageId : "";
+  const upgradePackageId = protectionTask?.rollbackUpgradePackageId;
+  const upgradeMedia = upgradePackageId && state.packages.find(item => item.id === upgradePackageId);
   const [step, setStep] = useState(0),
     [sourceId, setSourceId] = useState(instance?.id || ""),
     [targetId, setTargetId] = useState(flow.targetId || (flow.purpose === "rehearsal" ? "" : originalTarget?.id || "")),
@@ -165,7 +168,6 @@ export default function Workflow({
     [scope, setScope] = useState("整体备份"),
     [copySyncTaskLogs, setCopyLogs] = useState(false),
     [takeOverPort, setTakeOverPort] = useState(false),
-    [purpose, setPurpose] = useState(flow.purpose || "disaster"),
     [consistent, setConsistent] = useState("pause"),
     [scheduled, setScheduled] = useState(!!flow.scheduled),
     [time, setTime] = useState("02:00"),
@@ -253,33 +255,44 @@ export default function Workflow({
     : kind === "upgrade" || kind === "plugin" ? source
     : kind === "restore" && targetMode === "manual" ? config : target;
   const environment = instanceEnvironment(operationTarget);
-  const drillTarget = (item) => item?.environmentPurpose === "rehearsal" || item?.tag === "演练";
-  const lockedDrill = kind === "restore" && targetMode === "managed" && drillTarget(target);
-  const restorePurpose = lockedDrill ? "rehearsal" : purpose;
-  const rehearsal = restorePurpose === "rehearsal" || drillTarget(operationTarget);
+  const undoDrill = kind === "restore" && !!flow.protectionTaskId && backup?.restoresBusinessPurpose
+    && currentProtection(state, flow.protectionTaskId, target, backup);
+  const lockedDrill = kind === "restore" && targetMode === "managed" && rehearsalTarget(target) && !undoDrill;
+  const restorePurpose = undoDrill ? "recovery" : lockedDrill ? "rehearsal" : purpose;
+  const rehearsal = !undoDrill && (restorePurpose === "rehearsal" || rehearsalTarget(operationTarget));
   const vacantIntent = kind === "install" || kind === "restore" && targetMode === "vacant";
   const reuseHost = vacantIntent && (additionalInstall ? target?.canInstallAlongside && !target.archivedByMigrationTo : emptyHost(target));
   const freshRestore = kind === "restore" && targetMode !== "managed";
+  const partialRestoreNotice = backup?.scope === "数据备份"
+    ? "覆盖目标数据库，保留现有资源文件。备份中的账号和密码也会还原。"
+    : backup?.scope === "资源备份"
+      ? "覆盖资源与插件文件，保留现有数据库。登录仍用目标原密码。"
+      : "";
   const fixedRestore = kind === "restore" && targetMode === "managed"
     && (Boolean(flow.protectionTaskId) || (originalEnterprise && !allowsEmptyRestore));
-  const managedRestoreMismatch = (item) =>
-    (!flow.protectionTaskId && restoreMismatch(item)) ||
-    ((purpose === "rehearsal" || drillTarget(item)) && item.id === backupInstanceId(backup) &&
-      (!drillTarget(item) || backup?.instanceSnapshot?.environmentPurpose !== "rehearsal") ?
-        "演练不能覆盖备份来源实例" : "");
+  const rehearsalBlock = kind === "restore" && fixedTarget && rehearsalMismatch(backup, fixedTarget, "rehearsal");
+  const conflict = kind === "restore" && !hasRestoreTarget && !flow.protectionTaskId && restoreConflict(backup, state.instances);
   const protectionBusy = flow.protectionTaskId && !busy && taskByInstance.get(targetId);
   let targetError = "";
-  if (targetId && vacantIntent) {
+  if (kind === "restore" && (!currentBackup || backup.status !== "已校验" || backup.restoreMode === "manual")) {
+    targetError = "备份已移除或不再可用，请返回备份记录重新核对。";
+  } else if (kind === "restore" && targetMode === "manual" && step > 0) {
+    targetError = rehearsalMismatch(backup, config, purpose);
+  } else if (targetId && vacantIntent && (kind === "install" || step > 0 || flow.targetId)) {
     if (!reuseHost) targetError = additionalInstall ? "原实例状态已变化，请重新选择服务器。" : "目标服务器已安装 DataEase 或已被移除，请重新选择未安装 DataEase 的服务器。";
     else if (target.needsHostConnection) targetError = "请先在实例管理中连接宿主机。";
-    else if (kind === "restore") targetError = emptyHostMismatch(target, purpose);
+    else if (kind === "restore") targetError = emptyHostMismatch(target);
   } else if (targetId && kind === "restore" && targetMode === "managed" && (step > 0 || flow.targetId || fixedRestore)) {
     targetError = !target || emptyHost(target) ? "目标实例已卸载或已被移除，请重新选择恢复目标。"
+      : target.ambiguousRecovery ? ambiguousRecoveryHint
       : protectionBusy ? "目标实例已有未结束的任务，暂不能重复还原。"
       : flow.protectionTaskId && !busy && !currentProtection(state, flow.protectionTaskId, target, backup)
-        ? "当前恢复点或目标状态已变化，请从最新任务重新核对。" : managedRestoreMismatch(target);
+        ? "当前恢复点或目标状态已变化，请从最新任务重新核对。"
+      : undoDrill ? "" : flow.protectionTaskId ? rehearsalMismatch(backup, target, restorePurpose) : restoreMismatch(target);
   }
-  if (kind === "migrate" && step > 0) {
+  if (existingMigration && rehearsalTarget(target)) {
+    targetError = "该 V3 仅用于恢复演练。请选择其他业务实例作为迁移目标。";
+  } else if (kind === "migrate" && step > 0) {
     if (!source || !isV2(source.version) || source.archivedByMigrationTo)
       targetError = "V2 源实例已变化，请返回上一步重新选择。";
     else if (existingMigration && (!isV3Target(target?.version) || emptyHost(target)))
@@ -606,7 +619,7 @@ export default function Workflow({
         {items.map((item) => {
           const task = !scheduled && taskByInstance.get(item.id);
           const reason = task ? `${task.status} · 请先处理当前任务` : unavailable(item);
-          const drillOnly = kind === "restore" && targetMode === "managed" && drillTarget(item);
+          const drillOnly = kind === "restore" && targetMode === "managed" && rehearsalTarget(item);
           return (
             <option key={item.id} value={item.id} disabled={!!reason}>
               {[item.name, drillOnly && "仅限恢复演练", item.connection === "local" ? "本机管理" : item.host, item.version, item.dbType].filter(Boolean).join(" · ")} ·{" "}
@@ -672,7 +685,10 @@ export default function Workflow({
   };
   const protectionPackageIssue = !protectionPackageId ? "" : !media
     ? "找不到原升级任务的回退包。请核对软件包库和原任务记录。"
-    : mediaUnavailable(media) ? "原回退包不可用，请在软件包管理中重新校验。" : "";
+    : mediaUnavailable(media) ? "原回退包不可用，请在软件包管理中重新校验。"
+    // The gateway also needs the exact newer package, not a second copy of the backup version.
+    : upgradePackageId && (upgradeMedia?.status !== "已校验" || upgradeMedia.arch !== backup?.arch)
+      ? "网关回退还需原升级包。请返回升级任务核对并补回。" : "";
   const packageSelect = () => {
     const packages = kind === "plugin" ? state.plugins
       : sameHostMigration ? state.packages.filter((item) => isV3Target(item.version) && item.edition === migrationEdition(source))
@@ -995,9 +1011,9 @@ export default function Workflow({
           invalidate();
         }}
         onNext={next}
-        nextDisabled={progress?.state === "uncertain" || !!(kind === "upgrade" && limits.upgrade) || needsVerification || Boolean(step === 0 && rollbackIssue) || Boolean(flow.protectionTaskId && (targetError || protectionPackageIssue))
-          || (kind === "plugin" && Boolean(limitation || targetError))
-          || (step === 0 && existingMigration && !v3Targets.length)
+        nextDisabled={progress?.state === "uncertain" || !!(kind === "upgrade" && limits.upgrade) || needsVerification || Boolean(step === 0 && rollbackIssue) || Boolean(flow.protectionTaskId && protectionPackageIssue)
+          || (kind === "restore" && !!targetError) || (kind === "plugin" && Boolean(limitation || targetError))
+          || (step === 0 && existingMigration && !v3Targets.some(item => !rehearsalTarget(item)))
           || (step === steps.length - 1 && confirmRequired && (!targetName || confirm !== targetName || !!targetError))}
         nextLabel={
           step === steps.length - 1
@@ -1073,7 +1089,8 @@ export default function Workflow({
                   </Select>
                 </Field>
                 {targetMode === "managed" ? (
-                  v3Targets.length ? instanceSelect(targetId, setTargetId, "V3 目标实例", v3Targets)
+                  v3Targets.length ? instanceSelect(targetId, setTargetId, "V3 目标实例", v3Targets,
+                    item => rehearsalTarget(item) ? "仅限恢复演练" : "")
                     : <Notice>尚未接入 V3。已有 V3 请选「已安装但未接入的 V3」。使用内置 MySQL 的单机 V2 也可选择「在 V2 服务器上新建 V3」。</Notice>
                 ) : sameHostMigration ? (
                   !limits.sameHost && <Notice>新 V3 沿用 V2 的名称、环境标识和连接。请准备 V3 {migrationEditionName(source)}离线包和空闲端口。</Notice>
@@ -1152,13 +1169,14 @@ export default function Workflow({
                 <Facts
                   rows={[
                     ["备份来源", backup?.instanceName],
-                    ["恢复点", date(backup?.recoveryPoint || backup?.createdAt || backup?.date)],
+                    ["恢复点", backupTime(backup)],
                     ["版本 / 数据库", `${backup?.version} / ${backup?.dbType}`],
                     ["校验", backupStatusLabel(backup?.status)],
                     ["副本位置", backupLocation(backup || {})],
                   ]}
                 />
                 {lockedDrill && <Notice>当前目标仅用于恢复演练。故障恢复请另选业务实例或空服务器。</Notice>}
+                {undoDrill && <Notice>将还原演练前的业务环境。核验通过后恢复业务用途，自动任务保持暂停。</Notice>}
                 {!fixedRestore && (!originalEnterprise || allowsEmptyRestore) && (
                   <Field label="恢复用途">
                     <Select
@@ -1167,14 +1185,17 @@ export default function Workflow({
                       disabled={lockedDrill}
                       onChange={(event) => {
                         change(setPurpose, event.target.value);
-                        if (event.target.value === "rehearsal" && !flow.targetId && targetMode === "managed") {
-                          if (originalEnterprise) setTargetMode(hasVacantRestoreTarget ? "vacant" : "manual");
+                        if (event.target.value !== "rehearsal" || flow.targetId) return;
+                        if (targetMode === "managed" || (target && rehearsalMismatch(backup, target, "rehearsal")))
                           setTargetId("");
-                        }
+                        if (targetMode === "managed" && originalEnterprise)
+                          setTargetMode(vacantHosts.some(item => !emptyHostMismatch(item, "rehearsal")) ? "vacant" : "manual");
                       }}
                     >
                       <option value="disaster">故障恢复（含异机）</option>
-                      <option value="rehearsal">恢复演练</option>
+                      <option value="rehearsal" disabled={!!rehearsalBlock}>
+                        {rehearsalBlock ? "恢复演练（需另一台独立服务器）" : "恢复演练"}
+                      </option>
                     </Select>
                   </Field>
                 )}
@@ -1317,11 +1338,13 @@ export default function Workflow({
                         已安装的兼容实例{!hasRestoreTarget ? "（暂无匹配实例）" : ""}
                       </option>
                       <option value="vacant" disabled={!allowsEmptyRestore || !hasVacantRestoreTarget}>
-                        已添加的空服务器（含原机重建）{!allowsEmptyRestore ? "（需支持异机恢复的整体备份）" : !hasVacantRestoreTarget ? "（暂无匹配的服务器）" : ""}
+                        {rehearsal ? "已添加的独立空服务器" : "已添加的空服务器（含原机重建）"}
+                        {!allowsEmptyRestore ? "（需支持异机恢复的整体备份）" : !hasVacantRestoreTarget ? "（暂无匹配的服务器）" : ""}
                       </option>
                     </Select>
                   </Field>
                 )}
+                {conflict && <Notice tone="amber">{conflict.name} · {restoreMismatch(conflict)}</Notice>}
                 {(flow.targetId || fixedRestore) && target ? (
                   <Endpoint
                     instance={target}
@@ -1329,14 +1352,14 @@ export default function Workflow({
                     onManage={onManageConnection}
                   />
                 ) : targetMode === "vacant" ? (
-                  instanceSelect(targetId, setTargetId, "恢复目标服务器", vacantHosts, (item) => emptyHostMismatch(item, purpose))
+                  instanceSelect(targetId, setTargetId, "恢复目标服务器", vacantHosts, emptyHostMismatch)
                 ) : targetMode === "managed" ? (
                   instanceSelect(
                     targetId,
                     setTargetId,
                     "已有恢复目标",
                     state.instances.filter((item) => !emptyHost(item)),
-                    managedRestoreMismatch,
+                    restoreMismatch,
                   )
                 ) : null}
                 {freshRestore && (targetMode === "manual" || reuseHost) && (
@@ -1369,19 +1392,16 @@ export default function Workflow({
                   {backup?.recoveryCopy && "此副本创建于故障期间，数据可能不完整。"}
                   {freshRestore ? originalEnterprise
                     ? `在目标服务器部署 ${backup.version} 企业版，再还原数据库和资源。网关使用新部署的原厂路由，自定义路由和证书需重新配置。`
-                    : "在目标服务器部署匹配版本，再还原整体备份中的数据和资源。" : backup?.scope === "数据备份"
-                    ? "覆盖目标数据库，保留现有资源文件。"
-                    : backup?.scope === "资源备份"
-                      ? "覆盖目标资源与插件文件，保留现有数据库。"
-                      : originalEnterprise
+                    : "在目标服务器部署匹配版本，再还原整体备份中的数据和资源。"
+                    : partialRestoreNotice || (originalEnterprise
                         ? target?.id !== backupInstanceId(backup)
                           ? "先保护目标，再覆盖数据库、账号和资源。保留目标网关、端口与连接，按备份恢复管理员密码。"
                           : "覆盖原部署的数据库、资源与网关状态，保留端口、连接与 Compose 配置。"
-                        : "覆盖目标数据库、资源与部署配置。"}
+                        : "覆盖目标数据库、资源与部署配置。")}
                   {!originalEnterprise && backup?.scope !== "整体备份" &&
                     "此备份不能重建完整环境，须选择已有兼容实例。"}
                 {lockedDrill ? "当前目标仅用于恢复演练，自动任务保持暂停。故障恢复请更换目标。"
-                  : rehearsal && "演练前请在网络侧限制访问，自动任务保持暂停。"}
+                  : rehearsal && "请使用另一台独立服务器，演练前在网络侧限制访问，自动任务保持暂停。"}
                 </Notice>
               </>
             )}
@@ -1396,7 +1416,8 @@ export default function Workflow({
                 ...(kind === "migrate" && !sameHostMigration
                   ? [["V2 源实例", source?.name]]
                   : kind === "restore"
-                    ? [["备份来源", backup?.instanceName]]
+                    ? [["备份来源", backup?.instanceName],
+                       ["恢复点", [backup?.scope, backupTime(backup)].filter(Boolean).join(" · ")]]
                     : []),
                 [
                   sameHostMigration ? "同机实例" : ["migrate", "restore", "install", "plugin"].includes(kind)
@@ -1472,9 +1493,11 @@ export default function Workflow({
                       : "先检查升级条件与磁盘空间，通过后停服并创建整体保护备份。"
                   : kind === "plugin" ? "安装插件前会停服并创建整体备份。"
                   : flow.protectionTaskId ? "先保存当前资源副本，再用原任务的整体备份覆盖目标。"
+                  : partialRestoreNotice ? partialRestoreNotice
                   : originalEnterprise && !freshRestore && target?.id !== backupInstanceId(backup)
                     ? "先创建并校验目标保护备份，再覆盖数据库、账号与业务资源，保留目标网关和连接。"
-                    : "还原会覆盖目标中所选范围的数据。"}
+                    : freshRestore ? "安装后还原数据库和资源。" : "整体还原会覆盖目标数据库和资源。"}
+                {kind === "restore" && !partialRestoreNotice && "登录请使用备份时的账号和密码。"}
                 {rehearsal ? "请提前限制演练环境的网络访问。" : "启动时沿用目标网络和端口。"}自动任务保持暂停。
               </Notice>
             )}

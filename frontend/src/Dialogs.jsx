@@ -1,7 +1,7 @@
 import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge, ManualLink } from "./ui";
-import { currentProtection } from "./backupProtection";
-import { mergeTaskDetail, blockedAcceptance, checkSummary, failedMigrationCheck, failureSummary, taskFailureText, migrationImpact, recoveryGuide } from "./taskLog";
+import { ambiguousRecoveryHint, currentProtection, stopTargetHint } from "./backupProtection";
+import { mergeTaskDetail, blockedAcceptance, checkSummary, failedMigrationCheck, failureSummary, taskFailureText, migrationImpact, portReturnLabel, recoveryGuide } from "./taskLog";
 import {
   Button,
   Select,
@@ -29,7 +29,7 @@ import {
 } from "./components";
 import { api, post, put, uploadFile } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment } from "./instanceEnvironment";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, instanceEnvironment, rehearsalTarget } from "./instanceEnvironment";
 import TaskExecution from "./TaskExecution";
 
 function SetupCodeHelp({ container, customDirectory }) {
@@ -406,7 +406,9 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
     try {
       await register(probe);
     } catch (error) {
-      if (error.status === 410) setProbe(null);
+      // A changed registration invalidates the probe just like an expired one.
+      // Keep the in-memory form so the next click tests the connection again.
+      if (error.status === 409 || error.status === 410) setProbe(null);
       setError(error);
     } finally {
       setBusy(false);
@@ -615,6 +617,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
               ],
             ]}
           />
+          {rehearsalTarget(detected) && <Notice>该部署仅用于恢复演练，重新接入后仍保留演练用途。</Notice>}
           <OperationLimits instance={detected} />
         </section>
       )}
@@ -622,7 +625,7 @@ export function ConnectDialog({ instance, registerHost = false, containerized = 
     </Modal>
   );
 }
-export function UploadDialog({ kind, onClose, onSaved }) {
+export function UploadDialog({ kind, repair, onClose, onSaved }) {
   const [file, setFile] = useState(null),
     [password, setPassword] = useState(""),
     [transfer, setTransfer] = useState(null),
@@ -637,11 +640,14 @@ export function UploadDialog({ kind, onClose, onSaved }) {
       form.append("file", file);
       form.append("kind", kind);
       if (kind === "backup") form.append("password", password);
+      if (repair) form.append("repairPackageId", repair.id);
       const result = await uploadFile(
         kind === "backup" ? "/backups/import" : "/packages",
         form,
         (update) => setTransfer((current) => ({ ...current, ...update })),
       );
+      if (repair && result.id !== repair.id)
+        throw new Error("返回的软件包与原任务不匹配，请重新打开任务核对。");
       await onSaved(result);
     } catch (error) {
       setError(error);
@@ -657,7 +663,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
           ? "导入备份"
           : kind === "plugin"
             ? "上传插件包"
-            : "上传离线包"
+            : repair ? "补回回退所需的离线包" : "上传离线包"
       }
       onClose={onClose}
       busy={busy}
@@ -674,6 +680,11 @@ export function UploadDialog({ kind, onClose, onSaved }) {
         </>
       }
     >
+      {repair && <Notice tone="amber">{repair.reason}</Notice>}
+      {repair?.media && <Facts rows={[
+        ["原文件", repair.media.fileName || repair.media.name],
+        ["SHA-256 前缀", repair.media.sha256?.slice(0, 12)],
+      ]} />}
       <Field label="选择文件">
         <span className="file-picker">
           <span>{file?.name || "选择本地文件"}</span>
@@ -709,6 +720,7 @@ export function UploadDialog({ kind, onClose, onSaved }) {
         {kind === "backup"
           ? "导入只保存备份，不会还原实例。演练与异机保护状态需重新确认。"
           : kind === "plugin" ? "请选择原始 JAR 或 ZIP 插件包。"
+          : repair ? "请选择本次升级使用的原文件。平台会核对 SHA-256，校验通过后请在原任务中确认回退。"
           : "请选择完整离线包，无需解压。上传后自动校验。"}
       </Notice>
       {transfer && <div className="wf-check-progress">
@@ -805,7 +817,7 @@ export function ExportBackupDialog({ backup, onClose, onSaved }) {
   );
 }
 
-export function InstanceAdminDialog({ instance, uninstall, reset, save = false, acceptanceTaskId, onClose, onQueued, onChanged }) {
+export function InstanceAdminDialog({ instance, stale, uninstall, reset, save = false, acceptanceTaskId = instance.adminAcceptanceTaskId, onClose, onQueued, onChanged }) {
   const [password, setPassword] = useState("");
   const [saveExisting, setSaveExisting] = useState(save);
   const [purgeArchive, setPurgeArchive] = useState(false);
@@ -825,7 +837,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
 
   const canSubmit = password && (!saveExisting || dataeasePassword.trim())
     && (!purgeArchive || confirmName === instance.name);
-  const canUpdatePassword = !saveExisting && !reset && !uninstall && instance.canSaveDataEaseAdmin
+  const canUpdatePassword = !stale && !saveExisting && !reset && !uninstall && instance.canSaveDataEaseAdmin
     && [404, 409].includes(error?.status);
   const confirm = async (event) => {
     event.preventDefault();
@@ -836,11 +848,11 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
     try {
       const action = uninstall ? "uninstall" : reset ? "reset-admin" : saveExisting ? "save-admin" : "initial-admin";
       const result = await post(`/instances/${instance.id}/${action}`, reset || saveExisting
-        ? { password, confirmTargetName: instance.name, instanceRevision: instance.revision, acceptanceTaskId,
+        ? { password, confirmTargetName: instance.name, instanceRevision: instance.revision ?? 0, acceptanceTaskId,
             ...(saveExisting && { dataeaseAdminPassword: dataeasePassword }) }
         : uninstall ? { password, instanceRevision: instance.revision ?? 0, purgeArchive,
             ...(purgeArchive && { confirmTargetName: confirmName }) }
-          : { password });
+          : { password, instanceRevision: instance.revision ?? 0, acceptanceTaskId });
       if (uninstall) onQueued(result);
       else {
         setInitialAdmin(result);
@@ -848,6 +860,7 @@ export function InstanceAdminDialog({ instance, uninstall, reset, save = false, 
       }
     } catch (failure) {
       setError(failure);
+      if (!uninstall && failure.status === 409) onChanged?.();
     } finally {
       submitting.current = false;
       setPassword("");
@@ -1002,6 +1015,8 @@ function TaskIssue({ task, canRetry, canRecover, target, protection, recoveryPro
         ? "目标保护备份仅用于恢复迁移前的 V3。" : "")
     : canRecover
       ? retryingProtection ? "排除故障后可重试还原原任务的保护备份。" : "如需回退，点击「还原目标保护备份」。"
+      : task.failureStage === "任务已终止" && (task.kind === "install" || task.kind === "restore" && !task.targetBackupId)
+        ? stopTargetHint(task)
       : task.incompleteDeployment ? "如需重试，先在实例详情中卸载本次未完成的部署。"
       : task.kind === "install" && task.deploymentStarted ? "重试前请检查本次安装创建的容器和目录。"
       : task.kind === "automation" ? "刷新自动任务列表，核对调度状态。已启动的任务可能仍在执行。"
@@ -1155,6 +1170,7 @@ function TaskDialogContent({
   onRefresh,
   onRestore,
   onAbort,
+  onRepairPackage,
   onReleaseProtection,
   onStartSource,
   onCheckRuntime,
@@ -1203,7 +1219,8 @@ function TaskDialogContent({
   const failedCheck = failedMigrationCheck(task);
   const needsPortCheck = task.portReturnBlocked || task.canReturnPort || task.portReturnPending
     || (failedCheck && task.sameHostMigration && ["taking_over", "taken_over"].includes(task.portPhase));
-  const canRecover = !activeTargetTask && !needsPortCheck && protectionTask
+  const ambiguous = task.ambiguousRecovery || registeredTarget?.ambiguousRecovery;
+  const canRecover = !ambiguous && !activeTargetTask && !needsPortCheck && !task.rollbackBlockReason && protectionTask
     && currentProtection(state, protectionTask.id, registeredTarget, protection);
   const recovering = registeredTarget && protectionTask && activeTargetTask?.kind === "restore"
     && activeTargetTask.targetId === task.targetId && activeTargetTask.protectionTaskId === protectionTask.id;
@@ -1212,14 +1229,22 @@ function TaskDialogContent({
     && (item.protectionTaskId === protectionTask.id
       || (task.kind === "migrate" && task.state === "succeeded" && ["recovery", "disaster"].includes(item.restorePurpose)
         && item.scope === "整体备份" && !item.protectionTaskId)));
+  const reconnected = task.currentTarget === false && state.instances.find(item => item.recoveryTaskId === task.id);
+  const originalFailure = task.state === "failed" && task.firstFailureTaskId !== task.id && task.firstFailureTaskId;
+  const faultRetry = task.kind === "restore" && task.state === "failed" && (task.faultCopyBeforeRestore || protection?.recoveryCopy);
   const recoveryProgress = recovering ? `已发起目标保护备份还原，当前状态为「${activeTargetTask.status}」。`
-    : restored ? "已用本任务的保护备份完成还原。" : "";
-  const requiresReconciliation = task.state === "reconciliation_required";
+    : restored ? "已用本任务的保护备份完成还原。"
+    : ambiguous ? ambiguousRecoveryHint
+    : faultRetry ? "本次副本创建于故障期间，不能用于解除故障。"
+    : reconnected ? `原部署已重新接入为「${reconnected.name}」。请核对故障前的整体备份，无法原地还原时可用兼容备份在空机重建。` : "";
+  const requiresReconciliation = task.state === "reconciliation_required" || !!task.recheckBackupId;
   const blockers = blockedAcceptance(task);
   const showIssue = blockers.length > 0 || failedCheck || requiresReconciliation || task.state === "failed"
-    && (task.failureDiagnostic || task.failureReason || task.migrationImpact || task.portReturnBlocked || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
+    && (task.failureDiagnostic || task.failureReason || task.failureStage === "任务已终止" || task.migrationImpact || task.requiresPortReturn || task.canResumeV2Rollback
+      || (registeredTarget?.requiresComponentRollback && registeredTarget.recoveryTaskId === task.id)
+      || task.portReturnBlocked || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
   const resources = [];
-  if (showIssue && onInspect && protection && task.kind === "upgrade")
+  if (showIssue && onInspect && protection && (task.kind === "upgrade" || reconnected))
     resources.push({ type: "backup", id: protection.id, label: "查看保护备份" });
   if (showIssue && onInspect && (task.failureStage === "复核两端保护备份" || task.portReturnBlocked || failedCheck)) {
     for (const [id, label] of [[task.sourceBackupId, "查看 V2 备份"], [protectionId, "查看 V3 备份"]]) {
@@ -1231,22 +1256,29 @@ function TaskDialogContent({
     const media = state.packages.find(item => item.id === task.packageSnapshot.id);
     if (media) resources.push({ type: "media", id: media.id, label: "查看离线包 " + (media.version || "") });
   }
-  const showAdminPassword = currentChange && ["install", "migrate", "restore"].includes(task.kind)
+  const adminTask = registeredTarget?.adminAcceptanceTaskId;
+  const adminTarget = adminTask ? awaitingDecision && adminTask === task.id : currentChange;
+  const showAdminPassword = adminTarget && ["install", "migrate", "restore"].includes(task.kind)
     && registeredTarget?.canViewDataEaseAdmin;
   const showAdminSave = currentChange && task.kind === "migrate" && registeredTarget?.usesMigratedAdmin
     && registeredTarget.canSaveDataEaseAdmin;
-  const showAdminReset = task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
+  const showAdminReset = adminTarget && task.kind === "restore" && awaitingDecision && registeredTarget?.canResetDataEaseAdmin;
   if (cleaning && task.canCleanArchive)
     return <ArchiveCleanupDialog task={task} onRefresh={onRefresh} onClose={() => setCleaning(false)} />;
   const stoppedSource = task.canStartSource && state.instances.find((item) =>
     item.id === task.instanceId && item.status === "已停止" && !item.recoveryRequired);
   const verifyPlugin = task.canVerifyPluginRuntime && currentChange && registeredTarget;
-  const contextActions = (verifyPlugin || stoppedSource || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
+  const contextActions = (verifyPlugin || stoppedSource || originalFailure || task.canResumeV2Rollback
+    || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
         onClick={() => setCleaning(true)}>清理卸载归档</Button>}
       {recovering && <Button onClick={() => onOpenTask(activeTargetTask.id)}>查看恢复进度</Button>}
       {restored && !recovering && <Button onClick={() => onOpenTask(restored.id)}>查看还原任务</Button>}
+      {originalFailure && <Button onClick={() => onOpenTask(originalFailure)}>查看首次失败任务</Button>}
+      {task.canResumeV2Rollback && !task.rollbackBlockReason && (
+        <Button disabled={busy || !!loadError || !!activeTargetTask} onClick={() => onAbort(task)}>继续回退升级</Button>
+      )}
       {canRecover && (
         <Button onClick={() => onRestore(protection, task.targetId, protectionTask.id, protectionTask.rollbackPackageId)}>
           {retryingProtection ? "重试还原目标保护备份" : "还原目标保护备份"}
@@ -1254,7 +1286,7 @@ function TaskDialogContent({
       )}
       {task.canReleaseProtection && <Button disabled={busy} onClick={() => onReleaseProtection(task)}>放弃回退保护</Button>}
       {requiresReconciliation && (
-        <Button onClick={() => onReconcile(task)}>核查执行状态</Button>
+        <Button onClick={() => onReconcile(task)}>{task.recheckBackupId ? "重新核查端口" : "核查执行状态"}</Button>
       )}
       {verifyPlugin && (
         <Button disabled={busy || !!activeTargetTask} onClick={() => onCheckRuntime(registeredTarget)}>重新核验运行状态</Button>
@@ -1264,11 +1296,11 @@ function TaskDialogContent({
       )}
       {task.canReturnPort && !uninstalling && (
         <Button disabled={busy} onClick={() => onAbort(task, true)}>
-          {task.restartSource ? "交还端口并恢复 V2" : "交还 V2 端口"}
+          {portReturnLabel(task)}
         </Button>
       )}
-      {awaitingDecision && !task.portReturnPending && (
-        <Button disabled={busy} onClick={() => onAbort(task)}>
+      {awaitingDecision && !task.portReturnPending && !task.rollbackBlockReason && (
+        <Button disabled={busy || !!loadError} onClick={() => onAbort(task)}>
           {task.v2ComponentUpgrade || task.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
         </Button>
       )}
@@ -1323,6 +1355,11 @@ function TaskDialogContent({
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
             {loadError && <Notice tone="amber">详情更新失败，当前显示上次结果。<Button onClick={retryLoad}>重试</Button></Notice>}
+            {task.rollbackBlockReason && <Notice tone="amber">
+              {task.rollbackBlockReason}
+              {task.rollbackRepairPackageId && <Button small disabled={busy || !!loadError}
+                onClick={() => onRepairPackage(task.rollbackRepairPackageId, task.rollbackBlockReason)}>补回离线包</Button>}
+            </Notice>}
             {task.kind === "uninstall" && !running && task.archiveState &&
               (task.state === "succeeded" || task.failureStage === "清理本次卸载归档") ? (
               <ArchiveResult task={task} />
@@ -1380,8 +1417,10 @@ function TaskDialogContent({
             {awaitingDecision && registeredTarget?.needsComposeRestart && (
               <Notice tone="amber">该任务使用旧版端口配置。请终止任务，核对网络后重新执行。</Notice>
             )}
-            {awaitingDecision && task.kind === "restore" && !registeredTarget?.canViewDataEaseAdmin && (
-              <p>{task.restoredAdminAccount ? "请使用备份时的 DataEase 管理员密码。" : "请使用还原前的 DataEase 管理员密码。"}
+            {(awaitingDecision || task.state === "succeeded") && task.kind === "restore" && !showAdminPassword && (
+              <p>{task.restoredAdminAccount === true ? "本次还原使用备份时的 DataEase 账号和密码。"
+                : task.restoredAdminAccount === false ? "本次还原保留目标原有的 DataEase 账号和密码。"
+                : "请核对还原后的 DataEase 管理员密码。"}
                 {showAdminReset && "忘记密码可在此重置。"}</p>
             )}
             <ErrorNotice error={error} />

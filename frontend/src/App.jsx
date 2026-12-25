@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Empty, ManualLink } from "./ui";
+import { portReturnLabel } from "./taskLog";
 import {
   Button,
   Icon,
@@ -50,15 +51,16 @@ import InstanceTaskProgress from "./InstanceTaskProgress";
 import PlatformLogDialog from "./PlatformLogDialog";
 import { api, post, put, exportJson } from "./api";
 import { useTaskSubmission } from "./useTaskSubmission";
-import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment } from "./instanceEnvironment";
-import { backupInstanceId, backupOrigin, backupPurpose, backupProtection, unknownBackupOrigin, canRebuildFromBackup, date, restoreOptions } from "./backupProtection";
+import { INSTANCE_ENVIRONMENTS, VENDOR_ENTERPRISE_ADAPTER, applicationServices, instanceEnvironment, rehearsalTarget } from "./instanceEnvironment";
+import { ambiguousRecoveryHint, backupInstanceId, backupOrigin, backupPurpose, backupTime, backupProtection, unknownBackupOrigin, canRebuildFromBackup, date, restoreOptions, stopTargetHint } from "./backupProtection";
 const uninstalled = (item) => item?.status === "未安装";
+const instanceStatusHint = "显示运维中心上次记录的状态。主机断网或重启后，请运行健康检查。";
 function InstanceProtection({ instance, backups }) {
   const { protected: covered, label, backup, detail } = backupProtection(instance, backups);
   return (
     <td>
       <span className={covered ? "protected" : "protection-incomplete"}>{label}</span>
-      {backup && <small>{backup.restoreMode === "manual" ? "归档于" : "恢复点"} {date(backup.recoveryPoint || backup.createdAt)}</small>}
+      {backup && <small>{backup.restoreMode === "manual" ? "归档于" : "恢复点"} {backupTime(backup)}</small>}
       {detail && <small>{detail}</small>}
     </td>
   );
@@ -315,6 +317,9 @@ export default function App() {
     }
   };
   const active = (instance) => taskByInstance.has(instance.id);
+  const needsRollback = (item) => item.requiresComponentRollback || item.canResumeV2Rollback;
+  const removalBlock = (item) => item.portReturnTaskId ? "请先交还 V2 业务端口"
+    : needsRollback(item) ? "请先完成 V2 升级回退" : active(item) ? "先处理未完成的任务" : "";
   const showInstance = (id, taskId) => setDialog({ type: "instance", id, taskId });
   const start = (
     kind,
@@ -489,7 +494,7 @@ export default function App() {
             <tr>
               <th>名称 / 服务器</th>
               <th>版本 / 元数据库</th>
-              <th>运行状态</th>
+              <th title={instanceStatusHint}>最近状态</th>
               <th>数据保护</th>
               <th>操作</th>
             </tr>
@@ -512,7 +517,7 @@ export default function App() {
                       <small>
                         {instance.connection === "local" ? "运维中心所在服务器" : instance.host}{" "}
                         <span className="env-tag">
-                          {instanceEnvironment(instance)}
+                          {rehearsalTarget(instance) ? "演练" : instanceEnvironment(instance)}
                         </span>
                       </small>
                     </span>
@@ -573,9 +578,9 @@ export default function App() {
                       管理
                     </button>
                     {page === "instances" && !(instance.localBuiltin && uninstalled(instance)) && (
-                      <button type="button" className="link instance-remove" disabled={active(instance)}
+                      <button type="button" className="link instance-remove" disabled={Boolean(removalBlock(instance))}
                         aria-label={`${removeLabel(instance)} ${instance.name}`}
-                        title={active(instance) ? "先处理未完成的任务" : removeLabel(instance)}
+                        title={removalBlock(instance) || removeLabel(instance)}
                         onClick={() => setDialog({ type: "delete-instance", item: instance })}>
                         {instance.localBuiltin ? "解除" : uninstalled(instance) ? "移除" : "删除"}
                       </button>
@@ -707,6 +712,9 @@ export default function App() {
   const media = (
     mediaTab === "package" ? state.packages : state.plugins
   ).filter(matches);
+  const confirmationTarget = ["abort", "reconcile"].includes(dialog?.type)
+    ? state.instances.find(item => item.id === dialog.item.targetId)?.name || dialog.item.targetName
+    : "";
   const selectedInstance =
     dialog?.type === "instance"
       ? state.instances.find((item) => item.id === dialog.id)
@@ -869,7 +877,7 @@ export default function App() {
                   [
                     "纳管服务器",
                     serverCount,
-                      `当前 ${deployedInstances.length} 个实例 · ${runningCount} 个运行中`,
+                    `${deployedInstances.length} 个实例 · 上次记录 ${runningCount} 个运行中`,
                   ],
                   [
                     "需要关注",
@@ -967,7 +975,7 @@ export default function App() {
                 items={[
                   { label: "纳管服务器", value: serverCount },
                   {
-                  label: "运行中",
+                    label: "运行中（上次记录）",
                     value: runningCount,
                     tone: "green",
                   },
@@ -1248,7 +1256,7 @@ export default function App() {
                     <thead>
                       <tr>
                         <th>实例</th>
-                        <th>应用状态</th>
+                        <th title={instanceStatusHint}>最近状态</th>
                         <th>检查结论</th>
                         <th>最近检查</th>
                         <th>操作</th>
@@ -1554,8 +1562,9 @@ export default function App() {
       {dialog?.type === "upload" && (
         <UploadDialog
           kind={dialog.kind}
-          onClose={() => setDialog(null)}
-          onSaved={saved}
+          repair={dialog.repair}
+          onClose={() => setDialog(dialog.fromTask || null)}
+          onSaved={dialog.fromTask ? () => setDialog(dialog.fromTask) : saved}
         />
       )}
       {dialog?.type === "task-submitted" && (
@@ -1599,6 +1608,8 @@ export default function App() {
           onCheckRuntime={(item) => start("check", item)}
           onStartSource={(item) => setDialog({ type: "service", item, action: "start", fromTask: dialog })}
           onAbort={(task, returnPort = false) => setDialog({ type: "abort", item: task, returnPort, originInstanceId: dialog.originInstanceId })}
+          onRepairPackage={(id, reason) => setDialog({ type: "upload", kind: "package", fromTask: dialog,
+            repair: { id, reason, media: state.packages.find(item => item.id === id) } })}
           onReleaseProtection={(task) => setDialog({ type: "release-protection", item: task, previous: dialog })}
           onReconcile={(task) => setDialog({ type: "reconcile", item: task, originInstanceId: dialog.originInstanceId })}
           onInstanceAdmin={(item, type, acceptanceTaskId) => setDialog({
@@ -1610,6 +1621,7 @@ export default function App() {
         <InstanceAdminDialog
           key={`${dialog.type}-${dialog.item.id}`}
           instance={dialog.item}
+          stale={!state.instances.some((item) => item.id === dialog.item.id && item.revision === dialog.item.revision)}
           uninstall={dialog.type === "uninstall"}
           reset={dialog.type === "reset-admin"}
           save={dialog.type === "save-admin"}
@@ -1635,6 +1647,10 @@ export default function App() {
         const serviceAction = item.status === "已停止" ? "start" : item.status === "运行中" ? "stop" : null;
         const migratedSource = state.instances.find((source) => source.archivedByMigrationTo === id);
         const locked = active(item);
+        const handback = Boolean(item.portReturnTaskId);
+        const acceptingRestore = instanceTask?.kind === "restore" && instanceTask.state === "pending_acceptance"
+          && instanceTask.targetId === id && instanceTask.currentTarget !== false;
+        const removalReason = removalBlock(item);
         const executing = instanceTask && taskInProgress(instanceTask);
         const options = { returnInstanceId: id };
         const close = () => setDialog(null);
@@ -1659,12 +1675,15 @@ export default function App() {
         return (
           <Modal title={item.name} helpTopic="instances" className="instance-detail-dialog" onClose={close}
             footer={<OperationFooter contextActions={!(item.localBuiltin && vacant) &&
-              <Button className="button instance-remove" icon="trash" disabled={locked}
-                title={locked ? "先处理该实例的未完成任务" : undefined}
+              <Button className="button instance-remove" icon="trash" disabled={Boolean(removalReason)}
+                title={removalReason || undefined}
                 onClick={() => edit("delete-instance")}>{removeLabel(item)}</Button>
             }><Button onClick={close}>关闭</Button></OperationFooter>}>
             <div className="instance-connection-actions">
-              <Badge tone={tone(item.status)}>{item.requiresLocalAdoption ? "待接入" : statusLabel(item.status)}</Badge>
+              <Badge tone={tone(item.status)}>
+                {item.requiresLocalAdoption ? "待接入"
+                  : ["运行中", "已停止"].includes(item.status) ? `上次记录 · ${statusLabel(item.status)}` : statusLabel(item.status)}
+              </Badge>
               <div className="instance-detail-shortcuts">
                 {!(item.localBuiltin && vacant) && <Button small primary={item.needsHostConnection} disabled={locked} onClick={() => edit("connection")}>
                   {item.needsHostConnection ? "连接宿主机" : "连接设置"}
@@ -1686,10 +1705,22 @@ export default function App() {
             {item.needsComposeRestart && !locked && (
               <Notice tone="amber">旧版部署尚未应用原端口配置。请先限制网络访问，再{!serviceAction ? "重新检测实例状态" : serviceAction === "start" ? "启动实例" : "停止并启动实例"}。</Notice>
             )}
-            {item.recoveryTaskId && (
+            {rehearsalTarget(item) && <Notice>该实例仅用于恢复演练，不能用于业务恢复或授权自动任务。</Notice>}
+            {item.ambiguousRecovery && <Notice tone="amber">{ambiguousRecoveryHint}</Notice>}
+            {acceptingRestore && item.recoveryRequired && !item.ambiguousRecovery && !handback && (
+              <Notice tone="amber">还原尚待验收。请在当前任务中核对运行状态。
+                <button className="link" onClick={() => setDialog({ type: "task", id: instanceTask.id, originInstanceId: id })}>查看当前任务</button>
+              </Notice>
+            )}
+            {!acceptingRestore && item.recoveryRequired && !item.ambiguousRecovery && !handback && !item.recoveryTaskId && (
+              <Notice tone="amber">实例待恢复。请使用故障前已校验的整体备份还原。</Notice>
+            )}
+            {(handback || (!acceptingRestore && item.recoveryTaskId)) && (
               <Notice tone="amber">
-                上次变更未完成，请先还原整体备份。
-                <button className="link" onClick={() => setDialog({ type: "task", id: item.recoveryTaskId, originInstanceId: id })}>查看失败任务</button>
+                {handback ? "请先在原迁移任务交还 V2 业务端口，再变更两端实例。"
+                  : needsRollback(item) ? "V2 升级回退未完成，暂不能移除或卸载。请查看原任务。"
+                    : "上次变更未完成，请查看失败任务中的恢复方式。"}
+                <button className="link" onClick={() => setDialog({ type: "task", id: item.portReturnTaskId || item.recoveryTaskId, originInstanceId: id })}>查看失败任务</button>
               </Notice>
             )}
             {item.archivedByMigrationTo && (
@@ -1730,35 +1761,35 @@ export default function App() {
                       {serviceAction ? "健康检查" : "重新检测"}
                     </Button>
                     {item.canManageAutomation && (
-                      <Button small icon="clock" disabled={locked} onClick={() => edit("automation")}>管理自动任务</Button>
+                      <Button small icon="clock" disabled={locked || handback} onClick={() => edit("automation")}>管理自动任务</Button>
                     )}
                   </div>
                   <div className="instance-action-row instance-maintenance-actions" role="group" aria-label="版本与服务">
                     {item.canInstallAlongside && !item.archivedByMigrationTo && (
-                      <Button small icon="add" disabled={locked}
+                      <Button small icon="add" disabled={locked || handback}
                         onClick={() => start("install", null, null, id, undefined, undefined, { ...options, additionalInstall: true })}>同机另装</Button>
                     )}
-                    <Button small icon="upgrade" disabled={locked}
+                    <Button small icon="upgrade" disabled={locked || handback}
                       onClick={() => start("upgrade", item, undefined, undefined, undefined, undefined, options)}>离线升级</Button>
                     {!item.archivedByMigrationTo && (
-                      <Button small icon="add" disabled={locked}
+                      <Button small icon="add" disabled={locked || handback}
                         onClick={() => start("plugin", item, undefined, undefined, undefined, undefined, options)}>安装插件</Button>
                     )}
                     {item.archivedByMigrationTo ? (
                       state.instances.some((instance) => instance.id === item.archivedByMigrationTo) &&
                       <Button small icon="arrow" onClick={() => showInstance(item.archivedByMigrationTo)}>查看迁入的 V3</Button>
                     ) : /^v?2\./.test(item.version) && (
-                      <Button small icon="migrate" disabled={locked}
+                      <Button small icon="migrate" disabled={locked || handback}
                         onClick={() => start("migrate", item, undefined, undefined, undefined, undefined, options)}>迁移到 V3</Button>
                     )}
                     {serviceAction && (
-                      <Button small icon="power" disabled={locked} onClick={() => edit("service", { action: serviceAction })}>
+                      <Button small icon="power" disabled={locked || handback} onClick={() => edit("service", { action: serviceAction })}>
                         {serviceAction === "start" ? "启动实例" : "停止实例"}
                       </Button>
                     )}
                     {[VENDOR_ENTERPRISE_ADAPTER, "dataease-compose-v1"].includes(item.deploymentAdapter) && !item.nativeInstallation && (
                       <Button className="button small instance-uninstall-action" icon="trash"
-                        disabled={state.tasks.some((task) => task.kind === "uninstall"
+                        disabled={handback || needsRollback(item) || state.tasks.some((task) => task.kind === "uninstall"
                           && openTaskStates.has(task.state) && taskForInstance(task, id))
                           || (locked && deploymentByTarget.get(id)?.status !== "待验收")}
                         onClick={() => edit("uninstall")}
@@ -1801,7 +1832,7 @@ export default function App() {
                   onChange={(event) => setDialog({ ...dialog, backupId: event.target.value })}>
                   <option value="">请选择已校验整体备份</option>
                   {eligible.map((item) => <option key={item.id} value={item.id}>
-                    {item.name} · {item.version} · {date(item.recoveryPoint || item.createdAt)}
+                    {item.name} · {item.version} · {backupTime(item)}
                   </option>)}
                 </Select>
               </Field>
@@ -1882,7 +1913,7 @@ export default function App() {
               ] : []),
               [
                 selectedBackup.restoreMode === "manual" ? "归档时间" : "恢复点",
-                date(selectedBackup.recoveryPoint || selectedBackup.createdAt),
+                backupTime(selectedBackup),
               ],
               ["SHA-256", selectedBackup.sha256],
               ["副本位置", backupLocation(selectedBackup)],
@@ -1895,7 +1926,7 @@ export default function App() {
                     : "主机身份信息不足，请核对备份库与来源实例的位置",
               ],
               ["实际还原", selectedBackup.lastRestoredAt
-                ? `${selectedBackup.lastRestoreKind === "rollback" ? "自动回退" : "已还原"} · ${date(selectedBackup.lastRestoredAt)}`
+                ? `${selectedBackup.lastRestoreKind === "rollback" ? "升级回退" : "已还原"} · ${date(selectedBackup.lastRestoredAt)}`
                 : "无成功记录"],
               ["恢复演练", selectedBackup.lastDrillAt ? `已通过 · ${date(selectedBackup.lastDrillAt)}` : "无通过记录"],
             ]}
@@ -1976,6 +2007,7 @@ export default function App() {
           }
         >
           <CheckResults
+            statusLabels={{ warning: "关注" }}
             checks={
               dialog.item.healthReport?.checks || dialog.item.healthReport || []
             }
@@ -2089,9 +2121,9 @@ export default function App() {
       )}
       {dialog?.type === "reconcile" && (
         <ConfirmDialog
-          title="确认现场核查结果"
+          title={dialog.item.recheckBackupId ? "重新核查端口" : "确认现场核查结果"}
           confirmLabel={dialog.item.canResumeArchive ? "核查并按需归档" : "确认"}
-          confirmName={dialog.item.targetName}
+          confirmName={confirmationTarget}
           confirmCheckLabel={dialog.item.kind === "automation"
             ? "已确认原自动任务控制请求结束"
             : dialog.item.kind === "uninstall"
@@ -2100,8 +2132,9 @@ export default function App() {
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/reconcile`, {
-              confirmTargetName: dialog.item.targetName,
+              confirmTargetName: confirmationTarget,
               remoteProcessesStopped: true,
+              recheckBackupId: dialog.item.recheckBackupId,
               resumeArchive: !!dialog.item.canResumeArchive,
             });
             await refresh();
@@ -2109,13 +2142,15 @@ export default function App() {
           }}
         >
           <Notice tone="amber">
-            「{dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。
+            {dialog.item.recheckBackupId ? dialog.item.portReturnBlocked : `「${dialog.item.interruptedStage || dialog.item.failureStage || dialog.item.currentStage || "任务"}」已中断。`}
             {dialog.item.kind === "automation"
               ? "将读取实际调度状态，不会重新授权或停止应用。"
               : dialog.item.registrationOnly
               ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
-              : dialog.item.checkReturnedPort
-              ? "请先停止 V3 应用和配套服务。将核对两端的端口、服务状态和 dectl 指向。V3 已退回临时端口时，无需再次停止已恢复的 V2。"
+              : dialog.item.checkMigrationServices
+              ? "将核对 V2、V3 的原部署、端口和服务清单。已恢复原状的服务无需停服。"
+              : dialog.item.checkReturnedPort || dialog.item.recheckBackupId
+              ? "请先停止 V3 应用和配套服务。将核对两端的端口、服务状态和 dectl 指向。无需停止已恢复的 V2。"
               : dialog.item.beforeTargetClaim
               ? dialog.item.sameHostMigration
                 ? "请确认 V2 应用已停止、MySQL 仍在运行，且部署进程已结束。将核对 V3 目录和容器。"
@@ -2130,10 +2165,12 @@ export default function App() {
               ? dialog.item.canResumeArchive
                 ? "确认项目容器已移除、目录归属无误后，将继续归档。不会再次卸载或删除归档。"
                 : "请检查原主机上的项目容器、安装目录和卸载归档。核查不会继续删除数据。"
-              : <>请检查{[...new Set([dialog.item.instanceName, dialog.item.targetName].filter(Boolean))].join("、") || "相关服务器"}
+              : <>请检查{[...new Set([dialog.item.instanceName, confirmationTarget].filter(Boolean))].join("、") || "相关服务器"}
                 的后台进程和数据库会话，确认应用已停止。</>}
-            {dialog.item.kind === "upgrade" && "保留 MySQL 运行。"}
-            {dialog.item.canResumeArchive || dialog.item.checkReturnedPort ? "核查通过后解除任务锁。" :
+            {dialog.item.kind === "upgrade" && !dialog.item.v2ComponentUpgrade && "保留 MySQL 运行。"}
+            {dialog.item.v2ComponentUpgrade && dialog.item.dataChanged
+              ? "保持 MySQL 和数据目录现状。核查通过后，请在原任务继续回退升级。"
+              : dialog.item.canResumeArchive || dialog.item.checkReturnedPort || dialog.item.recheckBackupId ? "核查通过后解除任务锁。" :
               dialog.item.targetBackupId && dialog.item.dataChanged
                 ? "核查通过后解除任务锁，仍需从任务详情还原保护备份。" : "核查通过后解除任务锁，不会自动续跑。"}
           </Notice>
@@ -2141,15 +2178,17 @@ export default function App() {
       )}
       {dialog?.type === "abort" && (
         <ConfirmDialog
-          title={dialog.returnPort ? (dialog.item.restartSource ? "交还端口并恢复 V2" : "交还 V2 端口")
+          title={dialog.returnPort ? portReturnLabel(dialog.item)
+            : dialog.item.canResumeV2Rollback ? "继续回退升级"
             : dialog.item.v2ComponentUpgrade || dialog.item.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
           confirmCheckLabel={dialog.returnPort ? "已停止向 V3 写入，并已处理需要保留的新增数据" : undefined}
-          confirmName={dialog.item.targetName}
+          confirmName={confirmationTarget}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/abort`, {
               ...(dialog.returnPort ? { returnPort: true, writesStopped: true } : {}),
-              confirmTargetName: dialog.item.targetName,
+              ...(dialog.item.canResumeV2Rollback ? { resumeV2Rollback: true } : {}),
+              confirmTargetName: confirmationTarget,
             });
             await refresh();
             setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId });
@@ -2157,14 +2196,16 @@ export default function App() {
         >
           <Notice tone="amber">
             {dialog.returnPort
-              ? <>将停止 V3，恢复临时端口 {dialog.item.temporaryPort}。{dialog.item.restartSource ? "按迁移前清单启动 V2。" : "V2 保持停止，可稍后手动启动。"}V3 新增数据不会写回 V2。</>
+              ? dialog.item.sourceAlreadyRestored
+                ? <>保留 V2 当前服务。复核两端后，{dialog.item.temporaryPortSaved ? "恢复原 dectl 指向" : `将 V3 改回临时端口 ${dialog.item.temporaryPort}，并核对 dectl 指向`}。V3 新增数据不会写回 V2。</>
+                : <>{dialog.item.temporaryPortSaved ? `将复核 V3 已停止且使用临时端口 ${dialog.item.temporaryPort}。` : `将停止 V3，恢复临时端口 ${dialog.item.temporaryPort}。`}{dialog.item.restartSource ? "按迁移前清单启动 V2。" : "V2 保持停止，可稍后手动启动。"}V3 新增数据不会写回 V2。</>
               : dialog.item.canReturnPort
                 ? "仅停止 V3，V2 保持停止，业务端口仍配置在 V3。如需恢复原入口，请选择交还端口。"
               : dialog.item.apisixUpgrade
               ? "恢复升级前的 DataEase、APISIX 和整体备份，自动任务保持暂停。"
               : dialog.item.v2ComponentUpgrade
                 ? "恢复旧版 DataEase、内置 MySQL 和升级前的整体备份，自动任务保持暂停。"
-              : `停止目标 ${dialog.item.targetName}，结束任务并保留保护备份。随后可使用目标保护备份还原。`}
+              : `停止目标 ${confirmationTarget} 并结束任务，不会自动回滚。${stopTargetHint(dialog.item, state.backups)}`}
           </Notice>
         </ConfirmDialog>
       )}

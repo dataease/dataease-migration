@@ -305,9 +305,7 @@ public class SshCommandExecutor {
         Path known = Path.of(System.getProperty("user.home"), ".ssh", "known_hosts");
         if (Files.isRegularFile(known)) jsch.setKnownHosts(known.toString());
         HostKeyRepository knownHosts = jsch.getHostKeyRepository();
-        Path pinFile = pinnedHosts.resolve(
-                HexFormat.of().formatHex(sha256((server.host().toLowerCase(Locale.ROOT)
-                        + ":" + server.port()).getBytes(StandardCharsets.UTF_8))));
+        Path pinFile = pinFile(pinnedHosts, server.host(), server.port());
         String savedPin = storedPin(pinFile);
         String pin = explicitPin ? server.hostKey().trim() : savedPin;
         if (!pin.isEmpty() || keyAuth) {
@@ -377,6 +375,15 @@ public class SshCommandExecutor {
 
     private static String fingerprint(byte[] key) {
         return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(sha256(key));
+    }
+
+    private static Path pinFile(Path directory, String host, int port) {
+        String endpoint = host.toLowerCase(Locale.ROOT) + ":" + port;
+        return directory.resolve(HexFormat.of().formatHex(sha256(endpoint.getBytes(StandardCharsets.UTF_8))));
+    }
+
+    public static String pinnedFingerprint(OperationsProperties properties, String host, int port) throws IOException {
+        return storedPin(pinFile(properties.dataDirectory().resolve("ssh-hosts"), host, port));
     }
 
     private static String storedPin(Path file) throws IOException {
