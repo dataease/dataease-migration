@@ -301,10 +301,15 @@ public class DatabaseArchive {
         return manifest;
     }
 
-    @SuppressWarnings("unchecked")
     public void restoreDatabase(
             Map<String, Object> i, Map<String, String> c, Path root, Consumer<String> log)
             throws Exception {
+        restoreDatabase(i, c, root, log, () -> {});
+    }
+
+    @SuppressWarnings("unchecked")
+    void restoreDatabase(Map<String, Object> i, Map<String, String> c, Path root, Consumer<String> log,
+            Runnable beforeWrite) throws Exception {
         Map<String, Object> manifest = readManifest(root);
         String original = String.valueOf(manifest.get("database")), target = text(i, "dbName", "");
         var modes = (Map<String, List<String>>) manifest.getOrDefault("sqlModes", Map.of());
@@ -323,6 +328,8 @@ public class DatabaseArchive {
                     else existingTables.add(rs.getString(1));
                 }
             }
+            // Persist write intent after the last read-only check, before any destructive SQL.
+            beforeWrite.run();
             for (String view : existingViews) statement.execute("DROP VIEW " + identifier(view));
             for (String table : existingTables)
                 statement.execute("DROP TABLE " + identifier(table));

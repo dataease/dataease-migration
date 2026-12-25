@@ -137,7 +137,7 @@ public final class OperationsController {
     public ResponseEntity<Map<String, String>> initialAdmin(@PathVariable String id,
             @RequestBody Map<String, Object> input, HttpServletRequest request) throws Exception {
         authentication.requirePassword(adminPassword(input), request);
-        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(operations.initialAdmin(id));
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(operations.initialAdmin(id, input));
     }
 
     @PostMapping("/instances/{id}/save-admin")
@@ -228,11 +228,12 @@ public final class OperationsController {
     @PostMapping(value = "/packages", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<Map<String, Object>> upload(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "kind", defaultValue = "package") String kind)
+            @RequestParam(value = "kind", defaultValue = "package") String kind,
+            @RequestParam(value = "repairPackageId", defaultValue = "") String repairPackageId)
             throws Exception {
         try (var input = file.getInputStream()) {
             return ResponseEntity.status(201)
-                    .body(operations.addPackage(input, kind, file.getOriginalFilename()));
+                    .body(operations.addPackage(input, kind, file.getOriginalFilename(), new char[0], repairPackageId));
         }
     }
 

@@ -1,6 +1,8 @@
 export const INSTANCE_ENVIRONMENTS = ["生产", "预发布", "测试", "开发"];
 export const VENDOR_ENTERPRISE_ADAPTER = "dataease-enterprise-vendor-compose-v1";
 
+export const rehearsalTarget = (item) => item?.environmentPurpose === "rehearsal" || item?.tag === "演练";
+
 export function instanceEnvironment(instance) {
   if (INSTANCE_ENVIRONMENTS.includes(instance?.environment))
     return instance.environment;

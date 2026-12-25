@@ -376,26 +376,7 @@ public class ExecutionService {
             add.accept(check("database", "元数据库连接", false, safe(e)));
         }
         progress.start("磁盘与资源目录");
-        try {
-            String result =
-                    host.capture(
-                            i,
-                            c,
-                            "test -d "
-                                    + quote(path(text(i, "path", "")) + "/data")
-                                    + " && test -r "
-                                    + quote(text(i, "path", "") + "/data")
-                                    + " && df -Pk "
-                                    + quote(text(i, "path", ""))
-                                    + " | tail -1");
-            String[] columns = result.trim().split("\\s+");
-            long availableKiB = columns.length >= 4 ? Long.parseLong(columns[3]) : -1;
-            add.accept(check("resources", "磁盘与资源目录", availableKiB >= 0,
-                    availableKiB < 0 ? "无法核对资源目录和磁盘余量。"
-                            : String.format(Locale.ROOT, "资源目录可读，磁盘可用 %.1f GiB。", availableKiB / 1048576.0)));
-        } catch (Exception e) {
-            add.accept(check("resources", "磁盘与资源目录", false, safe(e)));
-        }
+        add.accept(resourceHealth(i, c));
         progress.start("DataEase 公共接口");
         if (stopped) {
             add.accept(check("entry", "DataEase公共接口", false, "应用已停止，未请求登录接口。"));
@@ -417,6 +398,36 @@ public class ExecutionService {
                         supportedDeployment(i) ? "已识别单机 Compose 与内置 MySQL。"
                                 : ComposeManager.deploymentIssue(i)));
         return checks;
+    }
+
+    private Map<String, Object> resourceHealth(Map<String, Object> instance, Map<String, String> credentials)
+            throws InterruptedException {
+        String title = "磁盘与资源目录";
+        long total, available;
+        try {
+            String data = quote(path(text(instance, "path", "")) + "/data");
+            String result = host.capture(instance, credentials,
+                    "test -d " + data + " && test -r " + data + " && df -Pk " + data);
+            String[] columns = result.strip().lines().reduce((a, b) -> b).orElse("").split("\\s+", 6);
+            total = columns.length == 6 ? Long.parseLong(columns[1]) : -1;
+            available = columns.length == 6 ? Long.parseLong(columns[3]) : -1;
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (Exception unavailable) {
+            return check("resources", title, false, "无法读取资源目录或采集磁盘余量，请检查目录权限和服务器连接。");
+        }
+        if (total <= 0 || available < 0 || available > total)
+            return check("resources", title, false, "无法核对资源目录的磁盘容量和可用空间。");
+        if (available == 0)
+            return check("resources", title, false, "资源目录所在磁盘已满，可用空间为 0，请清理或扩容。");
+        // Use the same warning thresholds as the center data volume. A warning does not block acceptance.
+        String capacity = available < 1024 ? available + " KiB" : available < 1048576
+                ? String.format(Locale.ROOT, "%.1f MiB", available / 1024.0)
+                : String.format(Locale.ROOT, "%.1f GiB", available / 1048576.0);
+        if (available < 2L * 1048576 || available < total / 10)
+            return Map.of("code", "resources", "title", title, "status", "warning", "detail",
+                    "资源目录所在磁盘可用空间偏低，剩余 " + capacity + "，请及时清理或扩容。");
+        return check("resources", title, true, "资源目录可读，磁盘可用 " + capacity + "。");
     }
 
     private Map<String, Object> businessEntry(Map<String, Object> instance, Map<String, String> credentials,
@@ -1185,10 +1196,40 @@ public class ExecutionService {
         return String.join("、", labels.subList(0, displayed)) + (labels.size() > displayed ? "等" : "");
     }
 
-    @SuppressWarnings("unchecked")
-    public Map<String, Object> recoverComponentUpgrade(Map<String, Object> oldMedia, Map<String, Object> newMedia,
+    // A cold-copy rollback can be interrupted with MySQL stopped. Confirm
+    // the original server UUID without starting either version of the database.
+    public Inspection inspectV2RollbackTarget(Map<String, Object> original, Map<String, String> credentials,
+            String upgradedVersion) throws Exception {
+        var observed = inspectDeployment(original, credentials);
+        var runtime = observed.instance();
+        verifyDeploymentIdentity(original, runtime);
+        String version = text(runtime, "version", "");
+        boolean switched = !version.equals(original.get("version"));
+        if (version.isBlank() || switched && !version.equals(upgradedVersion)
+                || !ComposeManager.isVendorEnterprise(runtime)
+                || !Objects.equals(original.get("dbName"), runtime.get("dbName")))
+            throw new IllegalStateException("部署版本或数据库与原 V2 升级任务不一致，未执行回退。");
+        var container = compose.databaseContainer(runtime, observed.credentials());
+        runtime.put("databaseIdentity", text(original, "databaseIdentity", ""));
+        // A stopped MySQL can be between the two directory renames. Only in
+        // that window the verified original is the sole available data tree.
+        var recovery = new V2PatchUpgrade(host, compose, database)
+                .verifyRecovery(runtime, observed.credentials(), switched, container);
+        if (recovery != V2PatchUpgrade.Recovery.BETWEEN)
+            verifyManagedDatabaseIdentity(runtime, observed.credentials(), container);
+        return observed;
+    }
+
+    // Saved on the original task. Directory layout alone cannot tell whether the
+    // logical restore finished before the application was reopened for writes.
+    public enum RollbackPhase { SWITCHING, WRITING, RESTORED, VERIFIED }
+
+    public record UpgradeRecovery(Map<String, Object> instance, boolean backupRestored) {}
+
+    public UpgradeRecovery recoverComponentUpgrade(Map<String, Object> oldMedia, Map<String, Object> newMedia,
             Map<String, Object> backup, Map<String, Object> original, Map<String, String> credentials,
-            boolean gatewayRollbackStarted, Runnable markGatewayRollback, Consumer<String> log) throws Exception {
+            boolean gatewayRollbackStarted, Runnable markGatewayRollback, RollbackPhase phase,
+            Consumer<RollbackPhase> checkpoint, Consumer<String> log) throws Exception {
         var before = media.verifiedPackage(oldMedia);
         var after = media.verifiedPackage(newMedia);
         requireRollbackPackage(before, backup, original);
@@ -1197,20 +1238,21 @@ public class ExecutionService {
             throw new IllegalArgumentException("升级与回退介质与原任务不一致。");
         var manifest = backups.verify(backup);
         var installer = new OfflineComposeInstaller(host, compose, json, database);
+        boolean originalInPlace = false;
         if (gateway) {
             var live = inspectRecoveryTarget(original, credentials);
             var runtime = live.instance();
             // The Compose override switches atomically, the database and resources do not.
             // Only an error before the first switch can skip restoring the backup.
             boolean oldRelease = Objects.equals(before.get("version"), runtime.get("version"));
-            if (oldRelease && !gatewayRollbackStarted) {
+            if (oldRelease && !gatewayRollbackStarted && phase == null) {
                 installer.verifyVendorUpgrade(before, before, runtime, credentials, false);
                 log.accept("尚未切换版本，直接启动升级前的服务。");
                 service(runtime, credentials, true, true, log);
                 installer.verifyRunningRelease(before, runtime, credentials, log);
                 var result = inspect(runtime, credentials);
                 validateRestoreTarget(original, result);
-                return result.instance();
+                return new UpgradeRecovery(result.instance(), false);
             }
             if (!oldRelease && !Objects.equals(after.get("version"), runtime.get("version")))
                 throw new IllegalStateException("当前部署与本次升级的两个版本均不匹配，已停止回退。");
@@ -1220,6 +1262,11 @@ public class ExecutionService {
                     || (!DataEaseOfflinePackage.v2GatewayRelease(after) && !roots.contains("data/driver"))
                     || !compose.gatewayBackupBinding(runtime, credentials, false).matches(manifest.get("gatewayBinding")))
                 throw new IllegalStateException("网关配置与升级前不符，或整体备份缺少必要的恢复文件，已停止回退。");
+            if (phase == RollbackPhase.RESTORED || phase == RollbackPhase.VERIFIED) {
+                validateRestoreTarget(original, live);
+                installer.verifyGatewayResume(before, after, runtime, credentials);
+                return finishRestore(before, original, live, installer, true, true, checkpoint, log);
+            }
             if (oldRelease) {
                 installer.verifyGatewayResume(before, after, runtime, credentials);
                 compose.stop(runtime, credentials, log);
@@ -1233,15 +1280,55 @@ public class ExecutionService {
                 installer.restoreGatewayRelease(original, runtime, credentials, before, after, log);
             }
         } else {
-            var runtime = compose.inspect(original, new LinkedHashMap<>(credentials));
-            verifyDeploymentIdentity(original, runtime);
+            if (!"整体备份".equals(manifest.get("scope")) || !"pause".equals(manifest.get("consistent"))
+                    || !BackupService.belongsToDeployment(manifest, original))
+                throw new IllegalStateException("升级前整体备份与原 V2 部署不一致，未执行回退。");
+            var runtime = inspectV2RollbackTarget(original, credentials, text(after, "version", "")).instance();
+            var oldImage = installer.prepareV2RollbackMysql(before, runtime, credentials, log);
+            var container = compose.databaseContainer(runtime, credentials);
+            boolean upgradedContainer = installer.upgradedMysql(after, runtime, container, oldImage);
+            log.accept("已核对两版离线包、原 MySQL 身份和镜像、主机架构及升级前整体备份。");
+            var patch = new V2PatchUpgrade(host, compose, database);
+            var layout = patch.verifyRecovery(runtime, credentials,
+                    !Objects.equals(original.get("version"), runtime.get("version")), container);
+            if (phase == RollbackPhase.RESTORED || phase == RollbackPhase.VERIFIED) {
+                if (upgradedContainer || layout.hasOriginal() || container.restartDisabled() && !container.running())
+                    throw new IllegalStateException("还原后的 MySQL 容器或目录已变化，请核对原库和自启策略。未重复还原。");
+                installer.verifyV2MysqlImage(runtime, credentials, oldImage);
+                var live = inspectRecoveryTarget(original, credentials);
+                validateRestoreTarget(original, live);
+                return finishRestore(before, original, live, installer, false, true, checkpoint, log);
+            }
+            if (layout == V2PatchUpgrade.Recovery.RESTORED && phase == null
+                    || phase != null && layout == V2PatchUpgrade.Recovery.CURRENT
+                    || phase == RollbackPhase.WRITING && (layout != V2PatchUpgrade.Recovery.RESTORED
+                        || !"已停止".equals(runtime.get("status"))))
+                throw new IllegalStateException("无法确认上次回退的写入进度。请核对原库、应用状态和回退记录，未覆盖数据。");
+            if (layout.hasOriginal() && phase == null) checkpoint.accept(RollbackPhase.SWITCHING);
             compose.stop(runtime, credentials, log);
-            new V2PatchUpgrade(host, compose, database).restore(runtime, credentials, log);
+            compose.managedBoot(runtime, credentials, true, log);
+            var recovery = patch.restoreConfiguration(runtime, credentials, container,
+                    !Objects.equals(original.get("version"), runtime.get("version")), upgradedContainer);
             var restored = compose.inspect(original, new LinkedHashMap<>(credentials));
-            if (!Objects.equals(original.get("version"), restored.get("version")))
+            verifyDeploymentIdentity(original, restored);
+            if (!Objects.equals(original.get("version"), restored.get("version"))
+                    || !Objects.equals(original.get("arch"), restored.get("arch"))
+                    || !Objects.equals(original.get("dbName"), restored.get("dbName"))
+                    || !ComposeManager.isVendorEnterprise(restored))
                 throw new IllegalStateException("旧版部署配置未成功恢复。");
-            var oldImage = (Map<String, Object>) ((Map<?, ?>) before.get("images")).get("database");
+            installer.verifyV2MysqlImage(restored, credentials, oldImage);
+            originalInPlace = recovery == V2PatchUpgrade.Recovery.CURRENT;
+            if (originalInPlace) {
+                var current = compose.databaseContainer(restored, credentials);
+                if (!Objects.equals(before.get("version"), restored.get("version")) || !container.id().equals(current.id()))
+                    throw new IllegalStateException("旧版部署或 MySQL 容器已变化，已保留原库。请核对原版本和部署配置。");
+                verifyManagedDatabaseIdentity(runtime, credentials, current);
+            }
+            patch.restoreDatabase(restored, credentials, recovery, container.id(), upgradedContainer, log);
             installer.recreateV2Mysql(restored, credentials, oldImage, log);
+            if (originalInPlace && container.restartDisabled()
+                    && container.id().equals(compose.databaseContainer(restored, credentials).id()))
+                throw new IllegalStateException("原 MySQL 在回退时被重新启动，未确认自启策略已恢复。请停止人工操作后重试。");
         }
         var observed = inspectRecoveryTarget(original, credentials);
         validateRestoreTarget(original, observed);
@@ -1249,14 +1336,41 @@ public class ExecutionService {
             observed.instance().put("protectionRecovery", true);
             createMissingProtectionDatabase(observed.instance(), observed.credentials(), backup);
         }
-        backups.restore(backup, observed.instance(), observed.credentials(), log);
-        service(observed.instance(), observed.credentials(), true, true, log);
+        if (originalInPlace) {
+            if (!Boolean.TRUE.equals(observed.instance().get("metadataDatabasePresent")))
+                throw new IllegalStateException("原 MySQL 中未找到元数据库，未覆盖原库。请核对数据库和保护备份后再恢复。");
+            log.accept("原库和旧版配置尚未切换，保留现有数据和资源，跳过整体备份还原。");
+        } else {
+            checkpoint.accept(RollbackPhase.WRITING);
+            backups.restore(backup, observed.instance(), observed.credentials(), log);
+            // Never start the application unless a retry can prove the write completed.
+            checkpoint.accept(RollbackPhase.RESTORED);
+        }
+        return finishRestore(before, original, observed, installer, gateway, !originalInPlace, checkpoint, log);
+    }
+
+    private UpgradeRecovery finishRestore(Map<String, Object> before, Map<String, Object> original,
+            Inspection observed, OfflineComposeInstaller installer, boolean gateway, boolean restored,
+            Consumer<RollbackPhase> checkpoint, Consumer<String> log) throws Exception {
+        if (Boolean.FALSE.equals(observed.instance().get("metadataDatabasePresent")))
+            throw new IllegalStateException("原元数据库缺失，请核查回退现场。未重复还原。");
+        if ("运行中".equals(observed.instance().get("status"))) {
+            log.accept("应用已运行，复核部署和自动任务保护，不重复还原。");
+            validateDatabaseAutomation(observed.instance(), observed.credentials());
+            compose.verifyGuard(observed.instance(), observed.credentials());
+            compose.verifyEnterprise(observed.instance(), observed.credentials(), false);
+            compose.businessAddress(observed.instance(), observed.credentials());
+            compose.verifyProxy(observed.instance(), observed.credentials());
+        } else {
+            service(observed.instance(), observed.credentials(), true, true, log);
+        }
         var result = inspect(observed.instance(), observed.credentials());
         validateRestoreTarget(original, result);
         if (gateway) installer.verifyRunningRelease(before, result.instance(), result.credentials(), log);
-        else new V2PatchUpgrade(host, compose, database).removeRecoveredJournal(result.instance(), result.credentials());
-        log.accept("已核验旧版 DataEase、内置 MySQL、整体备份内容及自动任务暂停状态。");
-        return result.instance();
+        if (restored) checkpoint.accept(RollbackPhase.VERIFIED);
+        if (!gateway) new V2PatchUpgrade(host, compose, database).removeRecoveredJournal(result.instance(), result.credentials());
+        log.accept("已核验旧版 DataEase、内置 MySQL 及自动任务暂停状态。");
+        return new UpgradeRecovery(result.instance(), restored);
     }
 
     public void verifyGatewayRelease(Map<String, Object> pkg, Map<String, Object> instance,
@@ -1629,9 +1743,9 @@ public class ExecutionService {
             Map<String, Object> backup,
             Map<String, Object> target,
             Map<String, String> c,
-            Consumer<String> log)
+            Consumer<String> log, Runnable beforeWrite)
             throws Exception {
-        backups.restore(backup, target, c, redact(c, log));
+        backups.restore(backup, target, c, redact(c, log), beforeWrite);
     }
 
     public void migrate(
@@ -1912,7 +2026,8 @@ public class ExecutionService {
                     redact(creds, log));
             Map<String, Object> expected = new LinkedHashMap<>(config);
             expected.remove("version");
-            Map<String, Object> installed = compose.inspect(expected, new LinkedHashMap<>(creds));
+            var detectedCredentials = new LinkedHashMap<>(creds);
+            Map<String, Object> installed = compose.inspect(expected, detectedCredentials);
             if (!Objects.equals(installed.get("version"), pkg.get("version")))
                 throw new IllegalStateException("实际安装版本与离线包不一致");
             if ("运行中".equals(installed.get("status"))) {
@@ -1921,6 +2036,7 @@ public class ExecutionService {
             }
             if (!supportedDeployment(installed))
                 throw new IllegalStateException("安装后的服务组成不受支持，应用保持停止");
+            if (!upgrade) bindAdapterDatabase(installed, detectedCredentials, progress);
             config.putAll(installed);
             log.accept("已验证实际安装版本，应用保持停止，等待启动");
             progress.complete("实际安装版本已核对，应用保持停止，等待启动。");
@@ -1932,6 +2048,22 @@ public class ExecutionService {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    // Protocol adapters return a stopped application. Confirm the actual MySQL
+    // server and its Compose ownership before handing the deployment to restore.
+    void bindAdapterDatabase(Map<String, Object> installed, Map<String, String> credentials,
+            InstallProgress progress) throws Exception {
+        var container = compose.databaseContainer(installed, credentials);
+        if (!container.running() || !"running".equals(container.status()))
+            throw new IllegalStateException("安装适配入口未正常启动内置 MySQL。请核对数据库容器状态后重试。");
+        progress.databaseCreated(installed, credentials);
+        try (var connection = database.connect(installed, credentials)) {
+            installed.put("databaseIdentity", databaseIdentity(connection));
+            verifyManagedDatabaseIdentity(installed, credentials, container);
+        }
+        if (!container.id().equals(compose.containerId(installed, credentials, text(installed, "databaseService", ""))))
+            throw new IllegalStateException("安装期间 MySQL 容器已更换，未启动应用或写入备份。");
     }
 
     public void rollbackFreshInstall(Map<String, Object> target, Map<String, String> credentials,
@@ -1960,6 +2092,32 @@ public class ExecutionService {
         compose.verifyStopped(i, c);
     }
 
+    public void holdMigrationServices(Map<String, Object> instance, Map<String, String> credentials,
+            Consumer<String> log) throws Exception {
+        compose.migrationBoot(instance, credentials, "", log);
+    }
+
+    public void transferMigrationBoot(Map<String, Object> source, Map<String, Object> target,
+            Map<String, String> credentials) throws Exception {
+        if (migrationDectlPair(source, target))
+            compose.migrationBoot(source, credentials, text(target, "path", ""), line -> {});
+    }
+
+    public boolean migrationBootPending(Map<String, Object> endpoint, Map<String, String> credentials,
+            boolean source, boolean databaseOnly) throws Exception {
+        return compose.migrationBootPending(endpoint, credentials, source, databaseOnly);
+    }
+
+    public void retireStoppedMigrationTarget(Map<String, Object> target, Map<String, String> credentials,
+            Consumer<String> log) throws Exception {
+        compose.retireMigrationTarget(target, credentials, log);
+    }
+
+    public void resumeMigrationBoot(Map<String, Object> source, Map<String, String> credentials,
+            boolean databaseOnly, Consumer<String> log) throws Exception {
+        compose.resumeMigrationBoot(source, credentials, databaseOnly, log);
+    }
+
     public void holdStoppedServices(Map<String, Object> instance, Map<String, String> credentials,
             Consumer<String> log) throws Exception {
         compose.managedBoot(instance, credentials, true, log);
@@ -1975,25 +2133,64 @@ public class ExecutionService {
         var actual = inspect(target, credentials);
         validateRestoreTarget(target, actual);
         compose.restoreMigrationServices(target, actual.credentials(), previouslyRunning, log);
+        if (previouslyRunning.contains(target.get("applicationService")))
+            verifyRecoveredEntry(target, actual.credentials(), log);
     }
 
     public void restoreMigrationSource(Map<String, Object> source, Map<String, String> credentials,
             List<String> previouslyRunning, Consumer<String> log) throws Exception {
         if (!hostIdentity(source, credentials).equals(source.get("hostIdentity")))
             throw new IllegalStateException("V2 主机身份已变化，无法恢复源服务。");
-        if (!compose.migrationDatabaseRunning(source, credentials)) {
+        boolean mysqlRunning = compose.migrationDatabaseRunning(source, credentials);
+        if (!mysqlRunning) {
             verifyStoppedMigrationSource(source, credentials);
             compose.setMigrationDatabaseRunning(source, credentials, true);
-            awaitMigrationDatabase(source, credentials);
         }
+        // A running container may already point to a different database. Never
+        // compensate a failed identity check by starting the application on it.
+        awaitMigrationDatabase(source, credentials);
         compose.restoreMigrationServices(source, credentials, previouslyRunning, log);
+        if (previouslyRunning.contains(source.get("applicationService")))
+            verifyRecoveredEntry(source, credentials, log);
+    }
+
+    public static final class BusinessEntryUnconfirmed extends IllegalStateException {
+        BusinessEntryUnconfirmed(String message) { super(message); }
+    }
+
+    // Reconciliation must observe the current state once. Only a service we
+    // just started may need a short warm-up before its login endpoint responds.
+    public void verifyRecoveredEntry(Map<String, Object> instance, Map<String, String> credentials,
+            Consumer<String> startupLog) throws InterruptedException {
+        long until = System.nanoTime() + java.time.Duration.ofSeconds(30).toNanos();
+        boolean waiting = false;
+        while (true) {
+            var result = businessEntry(instance, credentials, instance, "核对恢复后的业务入口", false);
+            if ("passed".equals(result.get("status"))) {
+                if (startupLog != null) startupLog.accept(text(result, "detail", ""));
+                return;
+            }
+            if (startupLog == null || System.nanoTime() >= until)
+                throw new BusinessEntryUnconfirmed(text(result, "detail", "无法核对业务入口。"));
+            if (!waiting) startupLog.accept("等待原业务端口 " + text(instance, "port", "") + " 的登录接口就绪。");
+            waiting = true;
+            Thread.sleep(2000);
+        }
+    }
+
+    // When only the gateway was running before migration, verify its binding
+    // without issuing a login request to the intentionally stopped application.
+    public void verifyRecoveredGateway(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
+        compose.businessAddress(instance, credentials);
     }
 
     public void stopFailedMigrationTarget(Map<String, Object> target, Map<String, String> credentials,
             Consumer<String> log) throws Exception {
         var observed = compose.inspect(target, new LinkedHashMap<>(credentials));
         validateMigrationIdentity(target, new Inspection(observed, credentials));
-        compose.stop(target, credentials, log);
+        if (compose.hasRunningApplicationServices(observed, credentials)) compose.stop(target, credentials, log);
+        else log.accept("已核对 V3 应用及配套服务均已停止。");
+        compose.retireMigrationTarget(target, credentials, log);
     }
 
     public Inspection verifyStoppedMigrationSource(Map<String, Object> source, Map<String, String> credentials)
@@ -2124,6 +2321,8 @@ public class ExecutionService {
         if (!Boolean.TRUE.equals(actual.instance().get("migrationDatabaseStopped")))
             validateMigrationIdentity(source, inspect(source, credentials));
         compose.setMigrationDatabaseRunning(source, credentials, false);
+        // The final stop now includes MySQL. Persist its policy before the CLI changes hands.
+        holdMigrationServices(source, credentials, line -> {});
     }
 
     public enum DectlChange { CREATED, REPLACED, CURRENT }
@@ -2133,27 +2332,39 @@ public class ExecutionService {
         if (!migrationDectlPair(source, target) || !port.equals(text(source, "port", "")))
             throw new IllegalStateException("未确认原机端口归属，已停止切换。");
         var before = verifyStoppedMigrationSource(source, sourceCredentials);
+        ComposeManager.requireMigrationPort(before.instance());
         if (!port.equals(text(before.instance(), "port", "")))
             throw new IllegalStateException("V2 业务端口已变化，已停止切换。");
         var current = inspect(target, credentials);
         validateMigrationIdentity(target, current);
+        ComposeManager.requireMigrationPort(current.instance());
         compose.verifyStopped(current.instance(), current.credentials());
         checkFreeMigrationPort(target, credentials, port);
         changeMigrationPort(target, credentials, text(target, "port", ""), port);
+    }
+
+    public void checkStoppedSourcePort(Map<String,Object> source, Map<String,String> credentials) throws Exception {
+        var before = verifyStoppedMigrationSource(source, credentials);
+        ComposeManager.requireMigrationPort(before.instance());
+        if (!text(source, "port", "").equals(text(before.instance(), "port", "")))
+            throw new IllegalStateException("V2 业务端口已变化，请核对原部署。");
     }
 
     public void checkPortReturn(Map<String,Object> source, Map<String,String> sourceCredentials,
             Map<String,Object> target, Map<String,String> credentials, String temporary) throws Exception {
         if (!migrationDectlPair(source, target) || temporary.equals(text(source, "port", "")))
             throw new IllegalStateException("同机迁移的部署或端口已变化。");
-        var before = verifyStoppedMigrationSource(source, sourceCredentials);
-        if (!text(source, "port", "").equals(text(before.instance(), "port", "")))
-            throw new IllegalStateException("V2 业务端口已变化，请核对原部署。");
+        checkStoppedSourcePort(source, sourceCredentials);
         var current = inspect(target, credentials);
         validateMigrationIdentity(target, current);
+        ComposeManager.requireMigrationPort(current.instance());
         String actual = text(current.instance(), "port", "");
         if (!actual.equals(text(source, "port", "")) && !actual.equals(temporary))
             throw new IllegalStateException("V3 业务端口与迁移记录不一致，未停止 V3。");
+        if (temporary.equals(text(target, "port", ""))) {
+            if (!temporary.equals(actual)) throw new IllegalStateException("V3 未使用已核对的临时端口，请重新核查。");
+            compose.verifyStopped(current.instance(), current.credentials());
+        }
         checkFreeMigrationPort(target, credentials, temporary);
     }
 
@@ -2172,6 +2383,8 @@ public class ExecutionService {
             Map<String,String> credentials, String temporary) throws Exception {
         if (!migrationDectlPair(source, target)) throw new IllegalStateException("同机部署归属已变化。");
         var current = compose.inspect(target, new LinkedHashMap<>(credentials));
+        validateMigrationIdentity(target, new Inspection(current, credentials));
+        ComposeManager.requireMigrationPort(current);
         compose.verifyStopped(current, credentials);
         String actual = text(current, "port", "");
         if (actual.equals(temporary)) return;
@@ -2185,6 +2398,8 @@ public class ExecutionService {
         host.run(target, credentials, "cd " + quote(root) + " && test \"$(pwd -P)\" = " + quote(root)
                 + " && " + switchPortCommand(ComposeManager.isVendorEnterprise(target), from, to), line -> {});
         var checked = compose.inspect(target, new LinkedHashMap<>(credentials));
+        validateMigrationIdentity(target, new Inspection(checked, credentials));
+        ComposeManager.requireMigrationPort(checked);
         if (!to.equals(text(checked, "port", ""))) throw new IllegalStateException("V3 端口配置未生效。");
     }
 
@@ -2298,6 +2513,8 @@ public class ExecutionService {
         }
         if ("restore".equals(action) && "occupied".equals(result)) return result;
         return switch (result) {
+            case "incompatible" -> throw new IllegalStateException(
+                    "目标 V3 的 dectl 不支持当前开机服务。请先更新目标启动脚本。");
             case "occupied" -> throw new IllegalStateException(
                     "已有 dectl 无法确认属于源 V2，未覆盖。请核对主机上的 dectl 文件和软链接。");
             case "denied" -> throw new IllegalStateException(
@@ -2392,7 +2609,7 @@ public class ExecutionService {
                 || !root.equals(labels.get("com.docker.compose.project.working_dir"))
                 || !project.equals(labels.get("com.docker.compose.project"))
                 || !service.equals(labels.get("com.docker.compose.service")))
-            throw new IllegalStateException("容器归属无法核对，禁止卸载。");
+            throw new IllegalStateException("容器归属无法核对，请检查安装目录、Compose 项目和服务名。");
         return app;
     }
 

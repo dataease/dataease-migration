@@ -5,6 +5,7 @@ import static com.dataease.migration.operations.exec.HostCommands.*;
 import com.dataease.migration.operations.core.OperationsFiles;
 import com.dataease.migration.operations.core.OperationDiagnostic;
 import com.dataease.migration.operations.media.*;
+import com.dataease.migration.service.MySqlJdbc;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -438,26 +439,9 @@ final class OfflineComposeInstaller {
             int imported = 0;
             for (String archive : archives.keySet()) {
                 long started = System.nanoTime();
-                Path source = MediaService.safeChild(content, archive);
-                String staged = remote + "/" + UUID.randomUUID() + ".image";
                 String position = String.join("、", archives.get(archive)) + " 镜像 "
                         + (imported + 1) + " / " + archives.size();
-                long size = Files.size(source);
-                log.accept("开始传输 " + position + "（" + (size / 1048576) + " MiB）。");
-                progress.detail("正在复制 " + position + "。");
-                host.upload(config, credentials, source, staged, transferred -> progress.detail(
-                        "正在传输 " + position + "，已传 " + (transferred / 1048576)
-                                + " / " + (size / 1048576) + " MiB。"));
-                progress.detail("正在校验 " + position + " 的文件摘要。");
-                verifyCopy(config, credentials, MediaService.packageFileDigest(pkg, archive), staged);
-                log.accept(position + " 摘要校验通过，正在导入 Docker。");
-                progress.detail("正在将 " + position + " 导入目标 Docker。");
-                host.run(
-                        config,
-                        credentials,
-                        "docker image load --input " + quote(staged),
-                        line -> {});
-                host.run(config, credentials, "rm -- " + quote(staged), line -> {});
+                importImageArchive(config, credentials, pkg, archive, remote, position, log, progress);
                 imported++;
                 log.accept(position + " 导入完成，传输和导入耗时 "
                         + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。");
@@ -478,6 +462,9 @@ final class OfflineComposeInstaller {
             if (vendorRelease) {
                 compose.verifyStopped(config, credentials);
                 if (patch) {
+                    // systemd explicitly runs dectl start --boot, independently of Docker's restart policy.
+                    // The guarded application start restores this hold on either success or rollback.
+                    compose.managedBoot(config, credentials, true, log);
                     progress.beforeVendorSwitch();
                     progress.detail("保存旧版配置和 MySQL 数据目录，准备原厂补丁配置。");
                     applyV2Patch(config, credentials, pkg, dbImage, log);
@@ -583,6 +570,7 @@ final class OfflineComposeInstaller {
                     installVendorDectl(config, credentials, target);
                 }
             }
+            boolean bindDeployment = !upgrade && Set.of("restore", "install").contains(text(config, "operationPurpose", ""));
             if (!upgrade && !external) {
                 String dbService = text(config, "databaseService", "");
                 host.run(
@@ -592,7 +580,7 @@ final class OfflineComposeInstaller {
                         line -> {});
                 // A failed first boot must remain removable without trusting a recycled container name.
                 progress.databaseCreated(config, credentials);
-                if (!enterprise.isEmpty()) awaitDatabase(config, credentials, log);
+                if (!enterprise.isEmpty()) awaitDatabase(config, credentials, bindDeployment, log);
             }
             Map<String, Object> expected = new LinkedHashMap<>(config);
             expected.remove("version");
@@ -602,7 +590,7 @@ final class OfflineComposeInstaller {
                 // Resolve the private route from the generated Compose and the actual JDBC settings.
                 if (!ComposeManager.usesPrivateMysql(installed))
                     throw new IllegalStateException("无法确认内置 MySQL 的容器连接，已停止安装。请核对应用数据源与 MySQL 服务。");
-                awaitDatabase(installed, credentials, log);
+                awaitDatabase(installed, credentials, bindDeployment, log);
             }
             if (!version.equals(installed.get("version"))
                     || !(external ? ComposeManager.managedExternal(installed) : compose.supportedDeployment(installed))
@@ -1424,6 +1412,26 @@ final class OfflineComposeInstaller {
         }
     }
 
+    private void importImageArchive(Map<String, Object> config, Map<String, String> credentials, Map<String, Object> pkg,
+            String archive, String remote, String position, Consumer<String> log, ExecutionService.InstallProgress progress)
+            throws Exception {
+        Path source = MediaService.safeChild(Path.of(text(pkg, "contentRoot", "")), archive);
+        String digest = MediaService.packageFileDigest(pkg, archive);
+        String staged = remote + "/" + UUID.randomUUID() + ".image";
+        long size = Files.size(source);
+        log.accept("开始传输 " + position + "（" + (size / 1048576) + " MiB）。");
+        progress.detail("正在复制 " + position + "。");
+        host.upload(config, credentials, source, staged, transferred -> progress.detail(
+                "正在传输 " + position + "，已传 " + (transferred / 1048576)
+                        + " / " + (size / 1048576) + " MiB。"));
+        progress.detail("正在校验 " + position + " 的文件摘要。");
+        verifyCopy(config, credentials, digest, staged);
+        log.accept(position + " 摘要校验通过，正在导入 Docker。");
+        progress.detail("正在将 " + position + " 导入目标 Docker。");
+        host.run(config, credentials, "docker image load --input " + quote(staged), line -> {});
+        host.run(config, credentials, "rm -- " + quote(staged), line -> {});
+    }
+
     /** One remote command per phase. Docker errors must not be mistaken for missing images. */
     private Map<String, String> inspectImages(Map<String, Object> instance, Map<String, String> credentials,
             Collection<Map<String, Object>> images) throws Exception {
@@ -1508,21 +1516,94 @@ final class OfflineComposeInstaller {
         patch.activate(i, c, log);
         var actual = compose.inspect(i, new LinkedHashMap<>(c));
         log.accept("正在启动新版内置 MySQL，并核对实际数据库版本和身份。");
-        recreateV2Mysql(actual, c, mysql, log);
+        recreateV2Mysql(actual, c, requireV2MysqlImage(actual, c, mysql), log);
         i.putAll(actual);
     }
 
-    void recreateV2Mysql(Map<String, Object> i, Map<String, String> c, Map<String, Object> image,
+    record MysqlImage(String reference, String id) {}
+
+    MysqlImage prepareV2RollbackMysql(Map<String, Object> pkg, Map<String, Object> i, Map<String, String> c,
             Consumer<String> log) throws Exception {
-        String name = text(i, "databaseService", "");
-        host.run(i, c, compose.command(i) + " up -d --pull never --no-deps --force-recreate " + quote(name), line -> {});
-        awaitDatabase(i, c, log);
-        var details = compose.container(i, c, compose.containerId(i, c, name));
-        if (!imageIdentityMatches(image, details.get("Image")))
-            throw new IllegalStateException("内置 MySQL 运行镜像与离线包不一致。");
+        if (!Objects.equals(pkg.get("arch"), i.get("arch")))
+            throw new IllegalStateException("回退包与当前主机架构不一致，未切换原库。");
+        var images = vendorImages(pkg, i);
+        var mysql = images.get(i.get("databaseService"));
+        String archive = text(mysql, "archive", "");
+        // An archive may carry several service tags. Do not overwrite a conflicting local tag.
+        var bundled = images.values().stream().filter(image -> archive.equals(image.get("archive"))).toList();
+        var local = inspectImages(i, c, bundled);
+        if (!local.containsKey(mysql.get("reference"))) {
+            for (var image : bundled)
+                if (local.containsKey(image.get("reference")) && !imageMatches(local, image, text(i, "arch", "")))
+                    throw new IllegalStateException("原 MySQL 归档中的同名镜像与本机不一致，未覆盖镜像或切换原库。");
+            log.accept("旧版 MySQL 镜像缺失，正在从已核验的原版离线包补齐。");
+            String remote = "/tmp/deops-offline-" + UUID.randomUUID();
+            host.run(i, c, "umask 077; mkdir " + quote(remote), line -> {});
+            try {
+                importImageArchive(i, c, pkg, archive, remote, "旧版 MySQL 镜像", log, ExecutionService.InstallProgress.NONE);
+            } finally {
+                host.run(i, c, "rm -rf -- " + quote(remote), line -> {});
+            }
+        }
+        return requireV2MysqlImage(i, c, mysql);
     }
 
-    private void awaitDatabase(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+    private MysqlImage requireV2MysqlImage(Map<String, Object> i, Map<String, String> c, Map<String, Object> image)
+            throws Exception {
+        var local = inspectImages(i, c, List.of(image));
+        if (!imageMatches(local, image, text(i, "arch", "")))
+            throw new IllegalStateException("内置 MySQL 镜像 ID 或架构与离线包不一致，请核对同名镜像后重试。");
+        String reference = text(image, "reference", "");
+        return new MysqlImage(reference, local.get(reference).split(" ")[0]);
+    }
+
+    boolean upgradedMysql(Map<String, Object> after, Map<String, Object> i, ComposeManager.DatabaseContainer container,
+            MysqlImage original) {
+        if (original.id().equals(container.image()) && original.reference().equals(container.reference())) return false;
+        var upgraded = vendorImages(after, i).get(i.get("databaseService"));
+        if (Objects.equals(upgraded.get("reference"), container.reference()) && imageIdentityMatches(upgraded, container.image()))
+            return true;
+        throw new IllegalStateException("当前 MySQL 容器镜像与升级前后两个版本均不一致，未执行回退。");
+    }
+
+    void verifyV2MysqlImage(Map<String, Object> i, Map<String, String> c, MysqlImage image) throws Exception {
+        if (!image.reference().equals(i.get("databaseImage")))
+            throw new IllegalStateException("当前 Compose 中的 MySQL 镜像名称与离线包不一致。");
+        requireV2MysqlImage(i, c, Map.of("reference", image.reference(), "id", image.id()));
+    }
+
+    void recreateV2Mysql(Map<String, Object> i, Map<String, String> c, MysqlImage image,
+            Consumer<String> log) throws Exception {
+        verifyV2MysqlImage(i, c, image);
+        var current = compose.databaseContainer(i, c);
+        V2PatchUpgrade.requireMysql(i, current);
+        if (!current.running()) {
+            // A mutable tag may change after inspection. Create without executing any image code,
+            // verify the immutable image and mount, then start only that exact container ID.
+            host.run(i, c, compose.command(i) + " up --no-start --pull never --no-build --no-deps --force-recreate "
+                    + quote(text(i, "databaseService", "")), line -> {});
+            current = compose.databaseContainer(i, c);
+            requireMysqlContainer(i, current, image);
+            if (!"created".equals(current.status()))
+                throw new IllegalStateException("内置 MySQL 并非新建的停止容器，未执行启动。");
+            host.run(i, c, "docker start " + quote(current.id()), line -> {});
+        } else requireMysqlContainer(i, current, image);
+        awaitDatabase(i, c, false, log);
+        var running = compose.databaseContainer(i, c);
+        requireMysqlContainer(i, running, image);
+        if (!current.id().equals(running.id()) || !running.running())
+            throw new IllegalStateException("内置 MySQL 容器已被替换或未正常运行。");
+    }
+
+    private static void requireMysqlContainer(Map<String, Object> i, ComposeManager.DatabaseContainer container,
+            MysqlImage image) {
+        V2PatchUpgrade.requireMysql(i, container);
+        if (!image.id().equals(container.image()) || !image.reference().equals(container.reference()))
+            throw new IllegalStateException("内置 MySQL 容器镜像与已核验的离线包不一致。");
+    }
+
+    private void awaitDatabase(Map<String, Object> i, Map<String, String> c, boolean bindDeployment, Consumer<String> log)
+            throws Exception {
         long started = System.nanoTime();
         long until = started + Duration.ofMinutes(3).toNanos();
         long nextProbe = started + Duration.ofSeconds(10).toNanos();
@@ -1530,7 +1611,8 @@ final class OfflineComposeInstaller {
         String waitingForUserSwitch = "";
         while (true) {
             attempts++;
-            try (Connection ignored = database.connect(i, c)) {
+            try (Connection connection = database.connect(i, c)) {
+                if (bindDeployment) i.put("databaseIdentity", MySqlJdbc.databaseIdentity(connection));
                 log.accept("内置 MySQL 连接成功，耗时 " + Duration.ofNanos(System.nanoTime() - started).toSeconds() + " 秒。");
                 return;
             } catch (java.sql.SQLException unavailable) {
