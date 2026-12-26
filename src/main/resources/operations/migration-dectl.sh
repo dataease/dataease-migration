@@ -11,7 +11,7 @@ exists() { [[ -e "$1" || -L "$1" ]]; }
 points_to() { [[ -L "$1" && "$(readlink -- "$1")" == "$2" ]]; }
 
 # Existing deployments may still use the launcher from before two-phase archiving.
-known_launcher() { [[ "$1" == "$expected" || "$1" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]]; }
+known_launcher() { [[ "$1" == "$expected" || "$1" == 708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7 || "$1" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]]; }
 
 # Never run or source an existing script. The vendor installer writes a regular
 # file and a second symlink in /usr/bin. Managed installs use a direct symlink.

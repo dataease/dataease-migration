@@ -161,6 +161,21 @@ public class HostCommands {
         return capture(instance, credentials, command).strip();
     }
 
+    static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7",
+            "f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09",
+            "af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585",
+            "f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737",
+            "60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca",
+            "bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b",
+            "9c2ed6c886ba537d33b5b66f3d16d2bfc31d327ae57cdb1af7fd93fb1f449a66",
+            "497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb",
+            "51160d230ba4201a52eff4ea6a6a9be7f878c032c108c842ad93a389c9922100",
+            "8df914404ee559430e394fd4085b885aea79afe49bc54f3b717a50efaa850cc6",
+            "2546e123d8307c65c7055c3231c8081bc89d53d89053d9a6be3b9c6e070eaa94",
+            "7f4fe3a3df3047deb629775eb8c3917041c51e80e93bb8c0b285291ec6153ebe",
+            "9ee7407bb3dcdd81e66c546d2e1a52a8e198553c0b4ac12b634731034d0ee11f");
+
     static byte[] vendorDectlProgram() throws java.io.IOException {
         try (var resource = HostCommands.class.getResourceAsStream("/operations/vendor-dectl.sh")) {
             if (resource == null) throw new IllegalStateException("缺少受管 dectl 程序。");

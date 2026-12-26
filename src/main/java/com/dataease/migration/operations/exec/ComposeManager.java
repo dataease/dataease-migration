@@ -1278,12 +1278,15 @@ public class ComposeManager {
         if (!project.matches("[a-z0-9][a-z0-9_-]*")) throw new IllegalArgumentException("无法核对实例的 Compose 项目。");
         try (var script = ComposeManager.class.getResourceAsStream("/operations/managed-boot.sh")) {
             if (script == null) throw new IllegalStateException("缺少实例开机启动管理程序。");
+            byte[] launcher = vendorDectlProgram();
             String command = "bash -c " + quote(new String(script.readAllBytes(), StandardCharsets.UTF_8))
                     + " managed-boot " + action + " " + quote(path(text(i, "path", "")))
-                    + " " + quote(project) + " " + quote(sha256(vendorDectlProgram()))
+                    + " " + quote(project) + " " + quote(sha256(launcher))
                     + " " + quote(text(i, "applicationService", "")) + " " + quote(text(i, "databaseService", ""))
                     + " " + quote(successor.isEmpty() ? "" : path(successor)) + (managedLocal(i) ? " local" : " host")
-                    + (isManagedEnterprise(i) ? " enterprise" : " standard");
+                    + (isManagedEnterprise(i) ? " enterprise" : " standard")
+                    + (hold && managedLocal(i) ? " " + quote(new String(launcher, StandardCharsets.UTF_8))
+                            + " " + quote(String.join(" ", HostCommands.PREVIOUS_DECTL_SHA256)) : "");
             String result = host.capture(i, c, command).strip();
             if ("rearm".equals(action) && result.isEmpty()) return false;
             if (action.startsWith("check-")) {
@@ -1292,6 +1295,10 @@ public class ComposeManager {
                 throw new IllegalStateException("未确认实例的开机启动设置。");
             }
             String name = text(i, "name", "实例");
+            if ("unmanaged-enabled".equals(result))
+                throw OperationDiagnostic.failure("核对开机启动", "检查主机自启服务",
+                        "无法确认 dataease.service 已禁用，主机重启可能拉起已停止的应用。",
+                        "请在主机核对 dataease.service 的启动命令和归属，暂停开机自启后重试。");
             if (hold && "held".equals(result)) log.accept(name + " 已暂停开机自启，重启服务器后仍保持停服。");
             else if (!hold && "restored".equals(result)) log.accept(name + " 已恢复停服前的开机启动设置。");
             else if (hold && "containers".equals(result)) log.accept(name + " 已核对容器重启策略。主机自启不由平台管理，请核对主机配置。");
@@ -1558,6 +1565,30 @@ public class ComposeManager {
         return guarded;
     }
 
+    // A managed guard is a file bind. A stopped container picks up the replacement
+    // on start, without rebuilding the application or changing vendor Compose.
+    void refreshStoppedGuard(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        String id = containerId(i, c, text(i, "applicationService", ""));
+        if (id.isBlank()) return;
+        var current = container(i, c, id);
+        if (!hasGuard(current)) return;
+        String root = path(text(i, "path", ""));
+        var mounts = (List<?>) current.get("Mounts");
+        if (!(current.get("State") instanceof Map<?, ?> state) || !Boolean.FALSE.equals(state.get("Running"))
+                || mounts.stream().noneMatch(item -> item instanceof Map<?, ?> mount
+                        && "/opt/apps/deops-isolation-guard.jar".equals(mount.get("Destination"))
+                        && "bind".equals(mount.get("Type")) && Boolean.FALSE.equals(mount.get("RW"))
+                        && (root + "/.ops-runtime/guard.jar").equals(mount.get("Source"))))
+            throw new IllegalStateException("无法确认已停止应用的保护组件挂载，请重新验证连接。");
+        var volumes = mounts.stream().filter(Map.class::isInstance).map(Map.class::cast)
+                .filter(m -> (root + "/data").equals(m.get("Source")) && "bind".equals(m.get("Type")))
+                .map(m -> Map.of("source", root + "/data", "type", "bind", "target", String.valueOf(m.get("Destination")))).toList();
+        String jar = quote(root + "/.ops-runtime/guard.jar");
+        host.run(i, c, "test ! -L " + jar + " && { test ! -e " + jar + " || test -f " + jar + "; }", line -> {});
+        log.accept("更新已安装的自动任务保护组件。");
+        installGuard(i, c, new LinkedHashMap<>(), Map.of("volumes", volumes));
+    }
+
     private static boolean hasGuard(Map<String, Object> current) {
         return current.get("Mounts") instanceof List<?> mounts && mounts.stream()
                 .anyMatch(value -> value instanceof Map<?, ?> mount
@@ -1809,7 +1840,7 @@ public class ComposeManager {
     private void installGuard(Map<String, Object> i, Map<String, String> c,
             Map<String, Object> guard, Map<?, ?> application) throws Exception {
         String directory = path(text(i, "path", "")) + "/.ops-runtime";
-        host.run(i, c, "umask 077; mkdir -p " + quote(directory), line -> {});
+        host.run(i, c, "umask 077; test ! -L " + quote(directory) + " && mkdir -p " + quote(directory), line -> {});
         Path temporary = Files.createTempFile("deops-guard-", ".jar");
         try {
             try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(temporary))) {
@@ -1831,7 +1862,7 @@ public class ComposeManager {
             }
             String staged = directory + "/guard-" + UUID.randomUUID() + ".tmp";
             host.upload(i, c, temporary, staged);
-            host.run(i, c, "chmod 644 " + quote(staged) + " && mv -f "
+            host.run(i, c, "chmod 644 " + quote(staged) + " && mv -fT "
                     + quote(staged) + " " + quote(directory + "/guard.jar"), line -> {});
         } finally { Files.deleteIfExists(temporary); }
         List<Object> volumes = new ArrayList<>();
@@ -1846,9 +1877,11 @@ public class ComposeManager {
                 && (path(text(i, "path", "")) + "/data").equals(mount.get("source")));
         if (driverBound) {
             String driver = path(text(i, "path", "")) + "/data/driver";
-            host.run(i, c, "mkdir -p " + quote(driver) + " && cp " + quote(directory + "/guard.jar")
-                    + " " + quote(driver + "/deops-isolation-guard.tmp") + " && mv -f "
-                    + quote(driver + "/deops-isolation-guard.tmp") + " "
+            String copy = driver + "/deops-isolation-guard-" + UUID.randomUUID() + ".tmp";
+            host.run(i, c, "test ! -L " + quote(path(text(i, "path", "")) + "/data")
+                    + " && test ! -L " + quote(driver) + " && mkdir -p " + quote(driver)
+                    + " && cp " + quote(directory + "/guard.jar") + " " + quote(copy) + " && mv -fT "
+                    + quote(copy) + " "
                     + quote(driver + "/deops-isolation-guard.jar"), line -> {});
         }
         guard.put("volumes", List.of(Map.of("type", "bind", "source", directory + "/guard.jar",

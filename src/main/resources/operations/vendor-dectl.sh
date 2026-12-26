@@ -265,6 +265,13 @@ case "$action" in
     --enable-boot) enable_boot_service ;;
     --remove-boot) remove_boot_service ;;
     start|stop|restart|reload)
+        # systemd can start stopped containers even when restart=no. A held
+        # deployment must stay stopped until the center releases this receipt.
+        if [[ "$action" != stop && ( "${2:-}" == --boot || -n "${INVOCATION_ID:-}" ) &&
+              ( -e .ops-runtime/boot-hold || -L .ops-runtime/boot-hold ) ]]; then
+            echo "运维中心已暂停该部署的开机自启。请先核对迁移或恢复任务。" >&2
+            exit 1
+        fi
         verify_project
         if [[ "$action" != stop ]]; then
             for file in .ops-compose-guard.yml .ops-runtime/guard.jar; do

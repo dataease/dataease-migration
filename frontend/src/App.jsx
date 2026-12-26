@@ -707,6 +707,7 @@ export default function App() {
     return <>
       {destination ? copied ? <small>已复制到 V3</small>
         : action("复制到 V3", () => setDialog({ type: "plan", item: plan, destination }))
+        : !owner ? <small>{plan.ownerUninstalled ? "原部署已卸载" : "原实例已移除"}</small>
         : uninstalled(owner) ? <small>安装后可启用</small>
         : ["待安装", "恢复准备中"].includes(owner?.status) ? <small>部署完成后可设置</small>
         : <>
@@ -2074,7 +2075,7 @@ export default function App() {
         <ConfirmDialog
           title={dialog.action === "start" ? "启动实例" : "停止实例"}
           onClose={() => dialog.fromTask ? setDialog(dialog.fromTask) : showInstance(dialog.item.id)}
-          command={{ kind: "service", sourceId: dialog.item.id, action: dialog.action }}
+          command={{ kind: "service", sourceId: dialog.item.id, instanceRevision: dialog.item.revision ?? 0, action: dialog.action }}
           action={(task) => complete(task, undefined, dialog)}
         >
           <Facts
@@ -2128,6 +2129,8 @@ export default function App() {
               ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
               : dialog.item.checkMigrationServices
               ? "将核对 V2、V3 的原部署、端口和服务清单。已恢复原状的服务无需停服。"
+              : dialog.item.requiresHostBootConfirmation && !dialog.item.checkMigrationLauncher
+              ? "请停止目标应用和配套服务，并在宿主机确认 dataease.service 和启动脚本不会自动启动目标应用。"
               : dialog.item.requiresHostBootConfirmation
               ? "请停止两端应用和配套服务，保持 MySQL 现状。运维中心只能核对容器自启，请在宿主机检查 dataease.service。"
               : dialog.item.checkMigrationLauncher
@@ -2542,7 +2545,7 @@ function PlanDialog({ plan, owner, destination, enable, onClose, onSaved }) {
       }
     >
       {destination && <Notice>将为 {destination.name}（{destination.version} · {destination.host}）新建{plan.kind === "check" ? "巡检" : plan.scope}计划。原 V2 计划保持暂停，历史记录和保留份数分开计算。</Notice>}
-      {!destination && plan.requiresRebind && owner && <Notice>原部署已卸载。启用后将在 {owner.name}（{owner.version} · {owner.host}）上执行。</Notice>}
+      {!destination && plan.requiresRebind && owner && <Notice>请确认计划将用于{rehearsalTarget(owner) ? "演练" : "当前"}实例 {owner.name}（{owner.version} · {owner.host}）上执行。</Notice>}
       <Field label={`${planFrequency(plan)}执行时间（北京时间）`}>
         <TimeSelect
           label="计划执行时间"

@@ -487,8 +487,17 @@ public final class OperationsService {
                 case "instances" -> instances;
                 default -> store.list(collection);
             };
-            if (HostCommands.REMOTE_ONLY && (collection.equals("plans") || collection.equals("healthPlans")))
-                records.removeIf(plan -> !instancesById.containsKey(text(plan, "instanceId")));
+            if (collection.equals("plans") || collection.equals("healthPlans")) {
+                // A server may display one deployment while still owning a vacant
+                // registration. Keep its plans tied to the original ID for deletion.
+                var owners = new HashMap<String, Map<String, Object>>();
+                inventory.byServer().values().forEach(slots -> slots.forEach(slot -> owners.put(text(slot, "id"), slot)));
+                if (HostCommands.REMOTE_ONLY) records.removeIf(plan -> !owners.containsKey(text(plan, "instanceId")));
+                for (var plan : records) {
+                    var owner = owners.get(text(plan, "instanceId"));
+                    if (owner != null && vacant(owner)) plan.put("ownerUninstalled", true);
+                }
+            }
             if (collection.equals("instances")) {
                 archivedSources(tasks, instancesById).forEach((source, target) ->
                         instancesById.get(source).put("archivedByMigrationTo", target));
@@ -1402,10 +1411,24 @@ public final class OperationsService {
 
     private void requireTargetConfirmation(Map<String, Object> command, Map<String, Object> request) {
         String kind = text(command, "kind");
+        if ("service".equals(kind) || "backup".equals(kind)) {
+            // Scheduled jobs are bound to a checked plan and deployment under the same lock.
+            if (text(command, "planId").isBlank()) {
+                var owner = source(command);
+                if (command.containsKey("instanceRevision")
+                        || (("service".equals(kind) || !"online".equals(text(command, "consistent")))
+                            && reusedRegistration(owner, newestTasks())))
+                    requireRevision(owner, command);
+            }
+        }
         if (ACCEPTANCE_KINDS.contains(kind) || "automation".equals(kind)) {
             var confirmedTarget = target(command);
             if ("migrate".equals(kind) && number(command, "sourceRevision") != number(source(command), "revision"))
                 throw conflict("V2 源实例已变化，请重新确认迁移源。");
+            if ("migrate".equals(kind)
+                    && (HostCommands.managedLocal(source(command)) || HostCommands.managedLocal(confirmedTarget))
+                    && !Boolean.TRUE.equals(request.get("hostBootChecked")))
+                throw bad("请先核对宿主机的 dataease.service 和启动脚本，确认不会自行启动已停服的实例。");
             if (command.containsKey("instanceRevision") && number(command, "instanceRevision")
                     != number(command.containsKey("installHostId") ? installHost(command)
                             : command.containsKey("vacantTargetId") ? vacantTarget(command) : confirmedTarget, "revision"))
@@ -1889,7 +1912,7 @@ public final class OperationsService {
                         target.putAll(actual.instance());
                         target.put("protectionRecovery", true);
                         targetCredentials.putAll(actual.credentials());
-                        validateVendorProtectionRollback(command, backup, target, targetCredentials);
+                        validateProtectionRollback(command, backup, target, targetCredentials);
                     } else if (!text(command, "targetId").isBlank()) {
                         var actual = execution.inspect(target, targetCredentials);
                         execution.validateRestoreTarget(target, actual);
@@ -3352,7 +3375,7 @@ public final class OperationsService {
                     execution.checkEnterpriseProtection(target, targetCredentials(command, target));
                     checks.add(check("还原到已有实例", "将先保护目标，保留目标网关和连接，按备份还原账号与业务数据。", true));
                 }
-                validateVendorProtectionRollback(command, backup, target, targetCredentials(command, target));
+                validateProtectionRollback(command, backup, target, targetCredentials(command, target));
                 var verified = execution.validateRestore(backup, target, targetCredentials(command, target));
                 verifyBusinessBeforeImage(command, backup, verified, target);
                 if (!text(command, "targetId").isBlank()
@@ -3377,9 +3400,6 @@ public final class OperationsService {
                     requireProtectionRestore(command, backup, target, "");
                     if (!text(backup, "version").equals(text(target, "version"))) {
                         checks.start("保护恢复版本回退");
-                        if (!bool(target, "vendorProtectionRollback"))
-                            execution.validateRollbackPackage(
-                                    store.get("packages", required(command, "packageId")), backup, target);
                         valid =
                                 "已校验".equals(text(backup, "status"))
                                         && text(verified, "dbType").equals(text(target, "dbType"))
@@ -3548,6 +3568,9 @@ public final class OperationsService {
                 throw bad("dev-v3 是开发版本，不支持普通离线升级。");
             if (!major(text(pkg, "version")).equals(major(text(source, "version"))))
                 throw bad("普通升级必须在相同主版本内，V2 → V3 请使用迁移。");
+            if (DataEaseOfflinePackage.ADAPTER.equals(verified.get("adapter"))
+                    && !Set.of("enterprise", "community").contains(text(verified, "edition")))
+                throw bad("无法识别升级包是社区版还是企业版，请核对离线包中的 DE_INSTALL_MODE。");
             if (ComposeManager.isManagedEnterprise(target) != "enterprise".equals(verified.get("edition"))
                     || ComposeManager.isManagedEnterprise(target) && !ComposeManager.isVendorEnterprise(target))
                 throw bad("升级包须与当前部署的版本类型一致，且企业版须能核实原厂部署与回退介质。");
@@ -3675,9 +3698,28 @@ public final class OperationsService {
             Map<String, Object> target, Map<String, Object> actual) {
         String version = text(actual, "version");
         if (version.isBlank()) return false;
-        if (!"upgrade".equals(text(previous, "kind")) || text(map(previous, "command"), "vendorRollbackPackageId").isBlank())
-            return version.equals(text(target, "version"));
+        if (!"upgrade".equals(text(previous, "kind"))) return version.equals(text(target, "version"));
         String original = text(backup, "version");
+        if (text(map(previous, "command"), "vendorRollbackPackageId").isBlank()) {
+            if (version.equals(text(target, "version")) && version.equals(original)) return true;
+            // Compose may already point at the new image, or back at the old one
+            // after an interrupted rollback. Never accept an unrelated release.
+            var before = map(previous, "instanceSnapshot");
+            var next = map(previous, "packageSnapshot");
+            // Before edition detection, built-in package snapshots omitted the field.
+            // For that history and "unknown", never infer a switch from the snapshot alone.
+            boolean legacyMatch = (!next.containsKey("edition") || "unknown".equals(next.get("edition")))
+                    && version.equals(target.get("version"));
+            return !ComposeManager.isManagedEnterprise(before) && !ComposeManager.isManagedEnterprise(actual)
+                    && !ComposeManager.isManagedEnterprise(target) && ("community".equals(next.get("edition")) || legacyMatch)
+                    && DataEaseOfflinePackage.ADAPTER.equals(next.get("adapter"))
+                    && original.equals(before.get("version")) && !original.isBlank()
+                    && (version.equals(original) || version.equals(next.get("version")))
+                    && (original.equals(target.get("version")) || text(target, "version").equals(next.get("version")))
+                    && text(backup, "arch").equals(actual.get("arch"))
+                    && BackupService.sameRecoveryIdentity(before, actual)
+                    && BackupService.belongsToDeployment(backup, actual);
+        }
         return ComposeManager.isVendorEnterprise(actual) && !original.isBlank() && original.equals(text(map(previous, "instanceSnapshot"), "version"))
                 && (version.equals(original) || version.equals(text(map(previous, "packageSnapshot"), "version")));
     }
@@ -3704,11 +3746,20 @@ public final class OperationsService {
         return previous;
     }
 
-    private void validateVendorProtectionRollback(Map<String, Object> command, Map<String, Object> backup,
+    private void validateProtectionRollback(Map<String, Object> command, Map<String, Object> backup,
             Map<String, Object> target, Map<String, String> credentials) throws Exception {
-        if (!ComposeManager.isVendorEnterprise(target) || text(command, "protectionTaskId").isBlank()) return;
-        var previous = store.get("tasks", text(command, "protectionTaskId"));
+        if (text(command, "protectionTaskId").isBlank()) return;
         boolean switchVersion = !text(backup, "version").equals(text(target, "version"));
+        if (!ComposeManager.isVendorEnterprise(target)) {
+            if (switchVersion) {
+                if (text(command, "packageId").isBlank())
+                    throw bad("应用已切换到 " + text(target, "version") + "。请补齐并选择 " + text(backup, "version")
+                            + " 社区版完整离线包，再从原任务还原。");
+                execution.validateRollbackPackage(store.get("packages", text(command, "packageId")), backup, target);
+            }
+            return;
+        }
+        var previous = store.get("tasks", text(command, "protectionTaskId"));
         if (!switchVersion && !bool(previous, "apisixUpgrade")) return;
         var previousCommand = map(previous, "command");
         if (!"upgrade".equals(text(previous, "kind")) || !required(command, "packageId").equals(text(previousCommand, "vendorRollbackPackageId")))
@@ -4187,8 +4238,8 @@ public final class OperationsService {
             result.put("additionalInstall", true);
         if ("reconciliation_required".equals(text(task, "state")) && checkMigrationServices(task))
             result.put("checkMigrationServices", true);
-        if ("reconciliation_required".equals(text(task, "state")) && interruptedLauncherSwitch(task)) {
-            result.put("checkMigrationLauncher", true);
+        if ("reconciliation_required".equals(text(task, "state"))) {
+            if (interruptedLauncherSwitch(task)) result.put("checkMigrationLauncher", true);
             if (requiresHostBootConfirmation(task)) result.put("requiresHostBootConfirmation", true);
         }
         if ("reconciliation_required".equals(text(task, "state")) && interruptedPortTransfer(task)) {
@@ -4693,6 +4744,9 @@ public final class OperationsService {
         if (!text(command, "automationSnapshot").equals(text(actual, "snapshot")))
             throw conflict("自动任务清单或运行状态已变化，请刷新并重新预检查。");
         List<String> selected = strings(command.get("selectedJobs"));
+        if (!selected.isEmpty() && actual.get("runningJobs") instanceof Number count && count.intValue() > 0
+                && !Boolean.TRUE.equals(actual.getOrDefault("schedulingSuspended", actual.get("schedulersPaused"))))
+            throw conflict("自动任务正在执行，未更改调度。请等任务结束后刷新重试。");
         long available = maps(actual.get("jobs")).stream()
                 .filter(row -> selected.contains(text(row, "id")) && bool(row, "available")).count();
         if (available != selected.size()) throw conflict("所选任务已停用、不存在或不支持恢复，请刷新清单。");
@@ -4703,6 +4757,7 @@ public final class OperationsService {
             throw bad("服务操作只能为 start 或 stop。");
         Map<String, Object> command =
                 obj("kind", "service", "sourceId", id, "action", request.get("action"));
+        if (request.containsKey("instanceRevision")) command.put("instanceRevision", request.get("instanceRevision"));
         return submitAfterCheck(command);
     }
 
@@ -4859,8 +4914,11 @@ public final class OperationsService {
     // The port handback has its own recovery action. This path is read-only.
     // The local container can inspect Docker policies but cannot see host systemd.
     private static boolean requiresHostBootConfirmation(Map<String, Object> task) {
-        return HostCommands.managedLocal(map(task, "instanceSnapshot"))
-                || HostCommands.managedLocal(map(task, "targetInstanceSnapshot"));
+        boolean localTarget = HostCommands.managedLocal(map(task, "targetInstanceSnapshot"));
+        if (interruptedLauncherSwitch(task))
+            return localTarget || HostCommands.managedLocal(map(task, "instanceSnapshot"));
+        return localTarget && bool(task, "dataChanged")
+                && ABORT_ACCEPTANCE_STAGE.equals(text(task, "interruptedStage"));
     }
 
     private static boolean interruptedLauncherSwitch(Map<String, Object> task) {
@@ -5472,7 +5530,7 @@ public final class OperationsService {
             if (targetName.isBlank()) targetName = text(task, "targetName");
             if (targetName.isBlank() || !targetName.equals(text(input, "confirmTargetName")))
                 throw bad("请输入完整目标实例名称以确认本次现场核查。");
-            boolean localLauncher = interruptedLauncherSwitch(task) && requiresHostBootConfirmation(task);
+            boolean localLauncher = requiresHostBootConfirmation(task);
             if (localLauncher && !Boolean.TRUE.equals(input.get("hostBootDisabled")))
                 throw bad("请在宿主机确认 DataEase 系统服务未启用自启，再重新核查。");
             ids = operationIds(map(task, "command"));
@@ -5493,7 +5551,7 @@ public final class OperationsService {
                             "confirmedAt",
                             now(),
                             "statement",
-                            localLauncher ? "管理员已确认原任务结束且宿主机系统服务未启用自启。平台将核对两端容器重启策略。"
+                            localLauncher ? "管理员已确认原任务结束且宿主机系统服务未启用自启。平台将核对容器重启策略。"
                                     : registrationOnly ? "部署前检查中断，已确认原命令结束，将核对服务器登记。"
                                     : automationCheck ? "已确认原控制请求结束，将读取实际调度状态。"
                                     : "uninstall".equals(task.get("kind")) ? "管理员已确认卸载和归档进程均已结束，将核查原主机上的卸载结果。"
@@ -5682,8 +5740,9 @@ public final class OperationsService {
                         .anyMatch(row -> map(row, "automation").containsValue(true))
                         ? "仍有自动任务获准运行，请在实例详情的「管理自动任务」中核对或暂停。"
                         : "当前没有获准运行的自动任务。请核对中断期间的执行记录。";
-                updateCurrentStage(id, launcherCheck && requiresHostBootConfirmation(task)
-                        ? "已核对两端停服、端口、容器重启策略及 dectl 归属。宿主机自启由管理员确认。"
+                updateCurrentStage(id, requiresHostBootConfirmation(task)
+                        ? (launcherCheck ? "已核对两端停服、端口、容器重启策略及 dectl 归属。" : "已核对目标停服和容器重启策略。")
+                                + "宿主机自启由管理员确认。"
                         : launcherCheck ? "已确认两端停服、端口、自启保护和 dectl 归属。"
                         : portTransfer ? "已核对 V2、V3 端口及实际运行状态。"
                         : checkMigrationServices(task) ? "已核对两端原部署、端口和服务清单。"
@@ -6266,8 +6325,10 @@ public final class OperationsService {
                             && pausePlan(plan)).toList();
                     if (!paused.isEmpty())
                         appendLog(task, "原 V2 的 " + paused.size() + " 个计划已暂停。需要继续时，请在备份计划或定时巡检中确认复制到 V3。");
-                    store.saveAcceptedMigration(instance, task, paused);
-                } else store.saveInstanceAndTask(instance, task);
+                    store.saveInstanceTaskAndPlans(instance, task, paused);
+                } else if (bool(map(task, "command"), "restoreBusinessPurpose"))
+                    savePurposeChange(instance, task);
+                else store.saveInstanceAndTask(instance, task);
                 return;
             }
         } catch (Exception error) {
@@ -6917,8 +6978,7 @@ public final class OperationsService {
         // A registration survives uninstall. Older clients may omit the revision only
         // while there is no risk of scheduling a job on a replacement deployment.
         boolean rebind = bool(previous, "requiresRebind") || planDeploymentChanged(previous, instance);
-        if (input.containsKey("instanceRevision") || enabled && (rebind || history.stream()
-                .anyMatch(task -> committedUninstall(task) && instance.get("id").equals(task.get("targetId")))))
+        if (input.containsKey("instanceRevision") || enabled && (rebind || reusedRegistration(instance, history)))
             requireRevision(instance, input);
         String copyId = text(input, "copyFromPlanId");
         if (!copyId.isBlank()) {
@@ -6997,7 +7057,10 @@ public final class OperationsService {
                         "timezone",
                         PLAN_ZONE.toString());
         if (rebind && !enabled) plan.put("requiresRebind", true);
-        else plan.put("deploymentId", text(instance, "deploymentId"));
+        else {
+            plan.put("deploymentId", text(instance, "deploymentId"));
+            plan.put("rehearsal", rehearsalTarget(instance));
+        }
         if (bool(plan, "enabled")) {
             boolean unchanged = !rebind && bool(previous, "enabled") && !text(previous, "nextRunAt").isBlank()
                     && time.equals(previous.get("time")) && frequency.equals(previous.get("frequency"))
@@ -7029,24 +7092,30 @@ public final class OperationsService {
                 .isPresent() && archivedSources().containsKey(owner);
     }
 
+    private static boolean reusedRegistration(Map<String, Object> instance, List<Map<String, Object>> history) {
+        // Detaching and re-adopting the built-in host also reuses its ID, without an uninstall task.
+        return bool(instance, "localBuiltin") || history.stream().anyMatch(task -> committedUninstall(task)
+                && text(instance, "id").equals(text(task, "targetId")));
+    }
+
     private static boolean committedUninstall(Map<String,Object> task) {
         return "uninstall".equals(task.get("kind"))
                 && (bool(task, "uninstallCommitted") || "succeeded".equals(task.get("state")));
     }
 
     private static boolean planDeploymentChanged(Map<String,Object> plan, Map<String,Object> instance) {
-        return plan.containsKey("deploymentId") && !text(plan, "deploymentId").equals(text(instance, "deploymentId"));
+        return (plan.containsKey("deploymentId") && !text(plan, "deploymentId").equals(text(instance, "deploymentId")))
+                || (!plan.isEmpty() && bool(plan, "rehearsal") != rehearsalTarget(instance));
     }
 
     private boolean needsPlanRebind(Map<String,Object> plan) {
-        return bool(plan, "requiresRebind") || plan.containsKey("deploymentId") &&
-                store.find("instances", text(plan, "instanceId")).map(owner -> vacant(owner)
-                        || planDeploymentChanged(plan, owner)).orElse(true);
+        return bool(plan, "requiresRebind") || store.find("instances", text(plan, "instanceId"))
+                .map(owner -> vacant(owner) || planDeploymentChanged(plan, owner)).orElse(true);
     }
 
     private void requireCurrentPlan(Map<String, Object> plan) {
         if (plan != null && needsPlanRebind(plan))
-            throw conflict("实例已重新部署，请核对当前实例后重新启用计划。");
+            throw conflict("实例部署或用途已变化，请核对实例后重新启用计划。");
         if (plan != null && archivedPlan(plan))
             throw conflict("原 V2 已迁移，不能再执行原计划。");
         if (plan != null && store.find(planCollection(plan), text(plan, "id")).filter(plan::equals).isEmpty())
@@ -7296,6 +7365,7 @@ public final class OperationsService {
         for (var backup : store.list("backups")) {
             if (!planId.equals(backup.get("planId")) || !current.get("id").equals(backup.get("instanceId"))
                     || !plan.get("scope").equals(backup.get("scope"))
+                    || BackupService.rehearsalBackup(fresh) != BackupService.rehearsalBackup(backup)
                     || !fresh.get("consistent").equals(backup.get("consistent"))
                     || !text(fresh, "restoreMode").equals(text(backup, "restoreMode"))
                     || bool(fresh, "metadataOnly") != bool(backup, "metadataOnly")
@@ -7580,8 +7650,6 @@ public final class OperationsService {
         target.put("status", "核验中");
         target.put("recoveryRequired", false);
         target.put("automation", pausedAutomation());
-        target.put("revision", number(original, "revision") + 1);
-        target.put("connectionProfile", profile(target, number(target, "revision")));
         target.put(
                 "environmentPurpose",
                 text(task, "restorePurpose").equals("rehearsal")
@@ -7590,6 +7658,10 @@ public final class OperationsService {
         target.put("environmentConfig", environmentConfig(target));
         synchronized (this) {
             var current = store.get("tasks", taskId);
+            var registered = store.get("instances", required(target, "id"));
+            long revision = Math.max(number(original, "revision"), number(registered, "revision")) + 1;
+            target.put("revision", revision);
+            target.put("connectionProfile", profile(target, revision));
             current.putAll(obj("targetInstanceSnapshot", target, "version", target.get("version"),
                     "state", "checking_acceptance"));
             finishStage(current, "passed", "已复核安装版本和目标身份。");
@@ -7629,9 +7701,26 @@ public final class OperationsService {
         task.putAll(changes);
         if (beginDrill) {
             var target = store.get("instances", required(task, "targetId"));
+            boolean changed = !rehearsalTarget(target);
             target.put("environmentPurpose", "rehearsal");
-            store.saveInstanceAndTask(target, task);
+            if (changed) savePurposeChange(target, task);
+            else store.saveInstanceAndTask(target, task);
         } else store.put("tasks", id, task);
+    }
+
+    // The first write can leave a drill in place even if acceptance never runs.
+    private void savePurposeChange(Map<String, Object> target, Map<String, Object> task) {
+        long revision = number(target, "revision") + 1;
+        target.put("revision", revision);
+        if (target.containsKey("connectionProfile")) target.put("connectionProfile", profile(target, revision));
+        var paused = allPlans().stream().filter(plan -> target.get("id").equals(plan.get("instanceId"))).toList();
+        for (var plan : paused) {
+            pausePlan(plan);
+            plan.remove("nextRunAt");
+            plan.put("requiresRebind", true);
+        }
+        if (!paused.isEmpty()) appendLog(task, "实例用途已变化，原计划已暂停。请核对用途后重新启用。");
+        store.saveInstanceTaskAndPlans(target, task, paused);
     }
 
     private synchronized void saveMigrationPort(String taskId, Map<String, Object> target, String port) {
@@ -8011,6 +8100,10 @@ public final class OperationsService {
             command.put("config", inputConfig(map(request, "config")));
         for (String optionalId : List.of("packageId", "backupId", "sourceId", "targetId", "vacantTargetId", "installHostId"))
             if (text(command, optionalId).isBlank()) command.remove(optionalId);
+        if (Set.of("service", "backup").contains(kind) && request.containsKey("instanceRevision")) {
+            requireRevision(source(command), request);
+            command.put("instanceRevision", number(request, "instanceRevision"));
+        }
         if (kind.equals("backup")) {
             command.remove("backupId");
             if (!SCOPES.contains(text(command, "scope"))) command.put("scope", "整体备份");
@@ -8734,7 +8827,7 @@ public final class OperationsService {
         var related = activeInstanceTasks(id, history);
         var command = obj("kind", "uninstall", "sourceId", id, "targetId", id);
         boolean purge = Boolean.TRUE.equals(input.get("purgeArchive"));
-        if (purge || input.containsKey("instanceRevision")) requireRevision(instance, input);
+        if (purge || input.containsKey("instanceRevision") || reusedRegistration(instance, history)) requireRevision(instance, input);
         if (purge) {
             if (!text(instance, "name").equals(required(input, "confirmTargetName")))
                 throw bad("请输入将要卸载的实例名称。");
@@ -9241,6 +9334,7 @@ public final class OperationsService {
     private Map<String, Object> instanceView(Map<String, Object> instance) {
         var view = publicRecord(instance);
         if (!vacant(instance)) view.put("operationLimits", operationLimits(instance));
+        if (HostCommands.managedLocal(instance)) view.put("requiresHostBootConfirmation", true);
         return view;
     }
 

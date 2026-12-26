@@ -54,7 +54,7 @@ owns_unit() {
         [[ ( "$dir" == "$owner/bin" || "$dir" == "$owner/.ops-runtime" ) &&
            "$file" == "$dir/dectl" && ! -L "$dir" && -f "$file" && ! -L "$file" ]] || return 1
         digest=$(sha256sum -- "$file" | cut -d' ' -f1) || exit 1
-        [[ "$digest" == "$launcher" || "$digest" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]] || return 1
+        [[ "$digest" == "$launcher" || "$digest" == 708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7 || "$digest" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]] || return 1
         if [[ "$owner" == "$root" ]]; then
             local marker=.ops-runtime/compose-project
             if [[ "$dir" == "$root/.ops-runtime" ]]; then marker=.ops-runtime/native-project; fi
@@ -115,6 +115,39 @@ elif [[ "$previous" == transferred* ]]; then
 elif [[ "$action" == hold && -z "$previous" ]]; then
     echo unmanaged
     exit 0
+fi
+# A verified sibling deployment can own the global service after port handoff.
+# Only a distinct, canonical managed directory and Compose project qualify.
+other_owner() {
+    local link dir peer marker name
+    [[ -L /usr/local/bin/dectl ]] || return 1
+    link=$(readlink -- /usr/local/bin/dectl) || return 1
+    dir=${link%/*}
+    peer=${dir%/*}
+    [[ "$peer" == /* && "$peer" != "$root" && "$(readlink -f -- "$peer")" == "$peer" &&
+       ! -L "$peer/.ops-runtime" ]] || return 1
+    marker="$peer/.ops-runtime/compose-project"
+    if [[ "$dir" == "$peer/.ops-runtime" ]]; then marker="$peer/.ops-runtime/native-project"; fi
+    [[ -f "$marker" && ! -L "$marker" ]] || return 1
+    name=$(cat -- "$marker") || return 1
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ && "$name" != "$project" ]] && owns_unit "$peer"
+}
+# A custom enabled service may run "compose start" independently of Docker.
+# Do not take over the service or claim a safe write in that case.
+unmanaged=false
+if [[ "$location" == host && "$enabled" == containers && "$action" != resume* &&
+      "$action" != check-db && ( -e "$unit" || -L "$unit" || -d /run/systemd/system ) ]]; then
+    boot=$(systemctl is-enabled dataease.service 2>/dev/null || true)
+    case "$boot" in
+        disabled|masked) ;;
+        enabled) other_owner || unmanaged=true ;;
+        not-found) [[ ! -e "$unit" && ! -L "$unit" ]] || unmanaged=true ;;
+        *) unmanaged=true ;;
+    esac
+    if [[ "$unmanaged" == true ]]; then
+        if [[ "$action" == check-* ]]; then echo pending; exit 0; fi
+        if [[ "$allow_running" != true ]]; then echo unmanaged-enabled; exit 0; fi
+    fi
 fi
 # Restrict the lookup itself. An unrelated one-off or a community deployment's
 # auxiliary service may share both project and directory.
@@ -183,11 +216,32 @@ if [[ "$action" == resume* ]]; then
     echo restored
 else
     save "${previous:-$enabled}"
+    # The local supervisor cannot control the host systemd. Update only a
+    # platform-owned launcher at this project's exact path and known digest.
+    if [[ "$location" == local && -n "${10:-}" ]]; then
+        for file in bin/dectl .ops-runtime/dectl; do
+            marker=.ops-runtime/compose-project
+            if [[ "$file" == .ops-runtime/* ]]; then marker=.ops-runtime/native-project; fi
+            [[ ! -L "${file%/*}" && -f "$file" && ! -L "$file" && -f "$marker" && ! -L "$marker" &&
+               "$(cat "$marker")" == "$project" ]] || continue
+            digest=$(sha256sum -- "$file" | cut -d' ' -f1)
+            [[ " ${11:-} " == *" $digest "* ]] || continue
+            if [[ "$file" == bin/* ]]; then
+                [[ -d .ops-install-claim && ! -L .ops-install-claim ]] || continue
+            fi
+            tmp=$(mktemp "${file%/*}/.dectl.XXXXXX")
+            printf '%s' "${10}" >"$tmp"
+            [[ "$(sha256sum -- "$tmp" | cut -d' ' -f1)" == "$launcher" ]]
+            chmod --reference="$file" "$tmp"
+            mv -T -- "$tmp" "$file"
+        done
+    fi
     if [[ "$enabled" == enabled ]]; then systemctl disable --quiet dataease.service; fi
     if [[ "$enabled" != containers ]]; then
         [[ "$(systemctl is-enabled dataease.service || true)" == disabled ]] || exit 1
     fi
     update_policy no
+    if [[ "$unmanaged" == true ]]; then echo unmanaged-enabled; exit 0; fi
     # On handback the V2 receipt owns systemd. V3 must not try to re-enable
     # a unit that will point to a different deployment on its next start.
     if [[ "$action" == retire && "$enabled" != containers ]]; then

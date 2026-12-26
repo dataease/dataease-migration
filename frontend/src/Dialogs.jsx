@@ -1497,6 +1497,7 @@ export function AutomationDialog({ instance, onClose, onQueued }) {
       <ErrorNotice error={error} />
       {catalog && <>
         <Notice>
+          {!alreadyPaused && catalog.runningJobs > 0 && <>有 {catalog.runningJobs} 个任务正在执行。可立即暂停后续调度，调整恢复范围请等执行结束后刷新。<br /></>}
           {alreadyPaused && catalog.runningJobs > 0 && <>后续调度已暂停，仍有 {catalog.runningJobs} 个任务在执行。确认恢复后会等待它们结束，最多等 2 分钟。<br /></>}
           仅勾选的任务会按计划执行，错过的任务不会补跑。同步会写入目标数据源，报告和告警可能发给原接收人。
         </Notice>
