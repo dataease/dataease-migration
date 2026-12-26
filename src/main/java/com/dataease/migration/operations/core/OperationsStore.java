@@ -292,12 +292,24 @@ public final class OperationsStore {
         saveInstancesAndTasks(List.of(instance), tasks, null);
     }
 
+    public synchronized void saveAcceptedMigration(Map<String, Object> instance, Map<String, Object> task,
+            List<Map<String,Object>> pausedPlans) {
+        saveInstancesAndTasks(List.of(instance), List.of(task), null, pausedPlans);
+    }
+
     private void saveInstancesAndTasks(List<Map<String, Object>> instances, List<Map<String, Object>> tasks,
             String consumedPrecheckId) {
+        saveInstancesAndTasks(instances, tasks, consumedPrecheckId, List.of());
+    }
+
+    private void saveInstancesAndTasks(List<Map<String, Object>> instances, List<Map<String, Object>> tasks,
+            String consumedPrecheckId, List<Map<String,Object>> pausedPlans) {
         try {
             database.setAutoCommit(false);
             try {
                 if (consumedPrecheckId != null) remove("prechecks", consumedPrecheckId);
+                for (var plan : pausedPlans)
+                    put("check".equals(plan.get("kind")) ? "healthPlans" : "plans", String.valueOf(plan.get("id")), plan);
                 for (var instance : instances) put("instances", String.valueOf(instance.get("id")), instance);
                 for (var task : tasks) put("tasks", String.valueOf(task.get("id")), task);
                 database.commit();

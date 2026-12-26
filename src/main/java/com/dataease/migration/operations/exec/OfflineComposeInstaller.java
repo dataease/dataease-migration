@@ -462,9 +462,6 @@ final class OfflineComposeInstaller {
             if (vendorRelease) {
                 compose.verifyStopped(config, credentials);
                 if (patch) {
-                    // systemd explicitly runs dectl start --boot, independently of Docker's restart policy.
-                    // The guarded application start restores this hold on either success or rollback.
-                    compose.managedBoot(config, credentials, true, log);
                     progress.beforeVendorSwitch();
                     progress.detail("保存旧版配置和 MySQL 数据目录，准备原厂补丁配置。");
                     applyV2Patch(config, credentials, pkg, dbImage, log);
@@ -1276,25 +1273,54 @@ final class OfflineComposeInstaller {
         verifyCopy(instance, credentials, MediaService.packageFileDigest(pkg, driver), file);
     }
 
+    // The old application containers may have been removed or still be from the upgrade.
+    // Validate the images Compose would start, without relying on those containers.
+    void verifyV2RollbackImages(Map<String, Object> pkg, Map<String, Object> instance,
+            Map<String, String> credentials, boolean restoredConfig) throws Exception {
+        var images = vendorImages(pkg, instance);
+        Map<?, ?> services = null;
+        if (restoredConfig) {
+            var config = compose.config(instance, credentials);
+            if (!Boolean.TRUE.equals(config.get("_vendorEnterprise"))
+                    || !Objects.equals(config.get("name"), instance.get("composeProject"))
+                    || !(config.get("services") instanceof Map<?, ?> definitions)
+                    || !images.keySet().equals(definitions.keySet()))
+                throw new IllegalStateException("原 V2 的 Compose 项目或服务已变化，已停止回退。");
+            services = definitions;
+        } else {
+            // prepareV2RollbackMysql separately supports reloading a missing MySQL archive.
+            images.remove(instance.get("databaseService"));
+        }
+        var local = inspectImages(instance, credentials, images.values());
+        for (var entry : images.entrySet()) {
+            String service = entry.getKey();
+            var image = entry.getValue();
+            if (services != null && (!(services.get(service) instanceof Map<?, ?> definition)
+                    || !Objects.equals(definition.get("image"), image.get("reference"))))
+                throw new IllegalStateException("原 V2 的 " + service + " 镜像配置与离线包不符，请核对 Compose 后继续回退。");
+            if (!imageMatches(local, image, text(instance, "arch", "")))
+                throw new IllegalStateException("原 V2 的 " + service + " 镜像缺失或与离线包不符。请从升级前离线包恢复该镜像后继续回退。");
+        }
+    }
+
     void verifyRunningRelease(Map<String, Object> pkg, Map<String, Object> instance,
             Map<String, String> credentials, Consumer<String> log) throws Exception {
         var images = vendorImages(pkg, instance);
         boolean v2 = text(pkg, "version", "").startsWith("v2.");
-        for (String service : List.of("apisix", "dataease", "task-actuator", "api")) {
+        for (String service : images.keySet()) {
             String id = compose.containerId(instance, credentials, service);
             if (id.isBlank()) throw new IllegalStateException("未找到 " + service + " 容器。");
             var details = compose.container(instance, credentials, id);
             if (!(details.get("State") instanceof Map<?, ?> state) || !Boolean.TRUE.equals(state.get("Running"))
                     || !imageIdentityMatches(images.get(service), details.get("Image")))
                 throw new IllegalStateException(service + " 未运行或实际镜像与离线包不符。");
-            if ("dataease".equals(service) && DataEaseOfflinePackage.v2GatewayRelease(pkg)
+            if (service.equals(instance.get("applicationService")) && DataEaseOfflinePackage.v2GatewayRelease(pkg)
                     && details.get("NetworkSettings") instanceof Map<?, ?> network
                     && network.get("Ports") instanceof Map<?, ?> ports && ports.get("8100/tcp") != null)
                 throw new IllegalStateException("应用端口 8100 仍在直接映射，请核对 Compose 版本和端口覆盖配置。");
         }
         if (!v2) verifyGatewayDriver(pkg, instance, credentials);
-        log.accept("APISIX " + DataEaseOfflinePackage.gatewayVersion(pkg)
-                + "、应用、截图服务和同步执行器的运行镜像均与离线包一致。");
+        log.accept("已核对应用、MySQL、APISIX、etcd、截图服务和同步执行器的运行镜像。");
     }
 
     private void copyDrivers(
@@ -1472,6 +1498,7 @@ final class OfflineComposeInstaller {
     }
 
     private boolean imageIdentityMatches(Map<String, Object> image, Object identity) {
+        if (image == null || !(identity instanceof String id) || id.isBlank()) return false;
         return image.get("identities") instanceof List<?> list ? list.contains(identity)
                 : Objects.equals(image.get("id"), identity);
     }

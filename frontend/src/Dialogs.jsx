@@ -1355,6 +1355,9 @@ function TaskDialogContent({
           <TaskExecution task={task} active={running} initialStage={initialStage} />
           <div className="task-context" tabIndex={0} role="region" aria-label="补充任务信息">
             {loadError && <Notice tone="amber">详情更新失败，当前显示上次结果。<Button onClick={retryLoad}>重试</Button></Notice>}
+            {task.checkLegacyV2Rollback && !task.upgradeRecovered && !task.upgradeRollbackError && <Notice tone="amber">
+              旧版 V2 升级任务。回退前会检查原 MySQL 目录标识和停库记录。缺少记录时请保留原机，校验升级前整体备份后在空服务器重建 V2。
+            </Notice>}
             {task.rollbackBlockReason && <Notice tone="amber">
               {task.rollbackBlockReason}
               {task.rollbackRepairPackageId && <Button small disabled={busy || !!loadError}

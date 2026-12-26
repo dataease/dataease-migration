@@ -7,16 +7,20 @@ app=${5:-dataease} db=${6:-} successor=${7:-} location=${8:-host}
 unit=/etc/systemd/system/dataease.service
 state=.ops-runtime/boot-hold
 cd -- "$root"
-case "$action" in hold|park|retire|resume|resume-db|handoff|check-source|check-db|check-retired) ;; *) exit 1 ;; esac
+case "$action" in hold|write|guard-stop|rearm|park|retire|resume|resume-db|handoff|check-source|check-db|check-retired|check-write) ;; *) exit 1 ;; esac
 [[ "$(pwd -P)" == "$root" && ! -L .ops-runtime && ! -L "$state" ]] || exit 1
 [[ ! -e "$state" || -f "$state" ]] || exit 1
 previous=
 if [[ -f "$state" ]]; then
     read -r previous <"$state"
     case "$previous" in containers|enabled|disabled|transferred|transferred-disabled) ;; *) exit 1 ;; esac
-elif [[ "$action" == resume* || "$action" == handoff || "$action" == check-source || "$action" == check-db ]]; then
+elif [[ "$action" == resume* || "$action" == handoff || "$action" == check-source || "$action" == check-db || "$action" == rearm ]]; then
     exit 0
 fi
+# Compose may have recreated the application before a failed startup.
+allow_running=false
+if [[ "$action" == guard-stop ]]; then allow_running=true; action=write; fi
+if [[ "$action" == rearm ]]; then action=write; fi
 # A restart can succeed before the caller finishes restoring the boot receipt.
 if [[ "$action" == check-source ]]; then echo pending; exit 0; fi
 
@@ -103,7 +107,9 @@ fi
 # auxiliary service may share both project and directory.
 services=("$app")
 if [[ "${9:-standard}" == enterprise ]]; then services+=(etcd apisix api task-actuator); fi
-if [[ -n "$db" && "$action" != hold ]]; then services+=("$db"); fi
+# A component upgrade owns the MySQL stop receipt, even if we resume a
+# rollback while the database is already stopped.
+if [[ -n "$db" && "$action" != hold && "$action" != write && "$action" != check-write ]]; then services+=("$db"); fi
 if [[ "$action" == check-db ]]; then services=("$db"); fi
 ids=()
 for name in "${services[@]}"; do
@@ -113,9 +119,16 @@ for name in "${services[@]}"; do
     [[ "$id" != *$'\n'* ]] || exit 1
     if [[ -n "$id" ]]; then ids+=("$id"); fi
 done
-(( ${#ids[@]} )) || exit 1
 format='{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}}'
-containers=$(docker inspect --type container --format "$format" "${ids[@]}")
+if (( ${#ids[@]} )); then
+    containers=$(docker inspect --type container --format "$format" "${ids[@]}")
+    [[ -n "$containers" ]] || exit 1
+elif [[ "$action" == write || "$action" == check-write ]]; then
+    # On a fresh rebuild only MySQL may exist. All lookups succeeded.
+    containers=
+else
+    exit 1
+fi
 while read -r id service running restart; do
     matched=false
     for name in "${services[@]}"; do
@@ -128,12 +141,13 @@ while read -r id service running restart; do
     if [[ "$action" == resume* || "$action" == check-db ]]; then
         if [[ "$restart" == no ]] && grep -Fxq -- "$id" "$state"; then changed+=("$id"); fi
     else
-        [[ "$running" == false ]] || exit 1
+        [[ "$running" == false || "$allow_running" == true ]] || exit 1
         if [[ "$restart" == always ]]; then changed+=("$id"); fi
     fi
 done <<<"$containers"
 if [[ "$action" == check-* ]]; then
-    if (( ${#changed[@]} )) || [[ "$action" == check-retired && ( "$enabled" == enabled || "$previous" == enabled || "$previous" == disabled ) ]]; then
+    if (( ${#changed[@]} )) || [[ "$action" == check-write && "$enabled" == enabled ]] ||
+            [[ "$action" == check-retired && ( "$enabled" == enabled || "$previous" == enabled || "$previous" == disabled ) ]]; then
         echo pending
     fi
     exit 0

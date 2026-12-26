@@ -965,6 +965,11 @@ body .table-wrap .instance-name-link {
   flex: 1;
   min-width: 0;
 }
+.plan-deployment {
+  display: block;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
 .live-plan-row strong {
   font-size: var(--text-body-size);
   font-weight: 500;

@@ -211,6 +211,13 @@ final class V2PatchUpgrade {
                         .ops-v2-patch/mysql-upgraded data data/mysql; do
                     test ! -L "$entry" || exit 1
                 done
+                if test -f .ops-v2-patch/config-saved &&
+                        { test -d .ops-v2-patch/mysql-original || test -d .ops-v2-patch/mysql-upgraded; } &&
+                        test ! -e .ops-v2-patch/mysql-source && test ! -L .ops-v2-patch/mysql-source &&
+                        test ! -e .ops-v2-patch/mysql-clean-stop && test ! -L .ops-v2-patch/mysql-clean-stop; then
+                    printf missing-evidence
+                    exit 0
+                fi
                 if test -d .ops-v2-patch/mysql-original; then
                     test -f .ops-v2-patch/config-saved || exit 1
                     original_directory .ops-v2-patch/mysql-original || { printf changed; exit 0; }
@@ -228,8 +235,13 @@ final class V2PatchUpgrade {
                     printf current
                 fi
                 """);
+        if ("missing-evidence".equals(state))
+            throw OperationDiagnostic.failure("核对原 MySQL 目录", "核对停库记录",
+                    "缺少原 MySQL 目录标识和正常停库记录，旧版任务可能未保存。未切换目录。",
+                    "请保留原机和两版离线包，校验升级前整体备份后，在另一台空服务器重建原版 V2。不要手工补写记录。");
         if ("changed".equals(state))
-            throw new IllegalStateException("原 MySQL 数据目录已变化或缺少停库记录，未切换目录。请核对升级前保留的原目录。");
+            throw OperationDiagnostic.failure("核对原 MySQL 目录", "核对停库记录",
+                    "原 MySQL 数据目录已变化或缺少停库记录，未切换目录。", "请核对原目录和停库记录，勿手工补写。");
         if ("restored".equals(state) || "saved".equals(state) || "between".equals(state) && !container.running()) {
             compose.requireExclusiveMysqlMount(i, c, container.id());
             String uuid = host.capture(i, c, HostCommands.managedLocal(i)

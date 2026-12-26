@@ -130,7 +130,7 @@ export default function Workflow({
         || !source || source.operationLimits?.sameHost || !isV2(source.version) || !versionParts(source.version)
         || compareVersions(source.version, "v2.10.26") < 0 || source.dbType !== "MySQL"
         || source.dbMode === "external"
-        || state.instances.some((item) => !emptyHost(item) && isV3Target(item.version) && !rehearsalTarget(item))) return [];
+        || (!rehearsalTarget(source) && state.instances.some((item) => !emptyHost(item) && isV3Target(item.version) && !rehearsalTarget(item)))) return [];
     return state.packages.filter((item) => isV3Target(item.version) && item.edition === migrationEdition(source)
       && item.adapter === builtinAdapter && item.status === "已校验" && item.installSupported !== false
       && item.arch === source.arch && (!item.purposes || item.purposes.includes("install")));
@@ -158,7 +158,7 @@ export default function Workflow({
     [sourceId, setSourceId] = useState(instance?.id || ""),
     [targetId, setTargetId] = useState(flow.targetId || (flow.purpose === "rehearsal" ? "" : originalTarget?.id || "")),
     [targetMode, setTargetMode] = useState(
-      initialMigrationPackages.length ? "same-host" : flow.protectionTaskId ? "managed" : flow.targetMode || (emptyHost(fixedTarget) ? "vacant" :
+      initialMigrationPackages.length || (kind === "migrate" && rehearsalTarget(instance)) ? "same-host" : flow.protectionTaskId ? "managed" : flow.targetMode || (emptyHost(fixedTarget) ? "vacant" :
         kind === "restore" && !flow.targetId && (!hasRestoreTarget || flow.purpose === "rehearsal") && allowsEmptyRestore
           ? hasVacantRestoreTarget ? "vacant" : "manual"
           : "managed"),
@@ -231,6 +231,7 @@ export default function Workflow({
   };
   const source = state.instances.find((item) => item.id === sourceId);
   const target = state.instances.find((item) => item.id === targetId);
+  const drillSource = kind === "migrate" && rehearsalTarget(source);
   const sameHostMigration = kind === "migrate" && targetMode === "same-host";
   const limits = source?.operationLimits || {};
   const metadataOnly = kind === "backup" && scope === "数据备份" && source?.dbType === "MySQL" && !!limits.backup;
@@ -259,7 +260,7 @@ export default function Workflow({
     && currentProtection(state, flow.protectionTaskId, target, backup);
   const lockedDrill = kind === "restore" && targetMode === "managed" && rehearsalTarget(target) && !undoDrill;
   const restorePurpose = undoDrill ? "recovery" : lockedDrill ? "rehearsal" : purpose;
-  const rehearsal = !undoDrill && (restorePurpose === "rehearsal" || rehearsalTarget(operationTarget));
+  const rehearsal = !undoDrill && (drillSource || restorePurpose === "rehearsal" || rehearsalTarget(operationTarget));
   const vacantIntent = kind === "install" || kind === "restore" && targetMode === "vacant";
   const reuseHost = vacantIntent && (additionalInstall ? target?.canInstallAlongside && !target.archivedByMigrationTo : emptyHost(target));
   const freshRestore = kind === "restore" && targetMode !== "managed";
@@ -290,7 +291,9 @@ export default function Workflow({
         ? "当前恢复点或目标状态已变化，请从最新任务重新核对。"
       : undoDrill ? "" : flow.protectionTaskId ? rehearsalMismatch(backup, target, restorePurpose) : restoreMismatch(target);
   }
-  if (existingMigration && rehearsalTarget(target)) {
+  if (drillSource && !sameHostMigration) {
+    targetError = "演练 V2 只能在同机新建演练 V3。";
+  } else if (existingMigration && rehearsalTarget(target)) {
     targetError = "该 V3 仅用于恢复演练。请选择其他业务实例作为迁移目标。";
   } else if (kind === "migrate" && step > 0) {
     if (!source || !isV2(source.version) || source.archivedByMigrationTo)
@@ -1043,13 +1046,15 @@ export default function Workflow({
                   setSourceId(id);
                   setTakeOverPort(false);
                   setRollbackId("");
-                  if (kind === "migrate" && !sourceId && existingMigration && !targetId) {
+                  if (kind === "migrate") {
                     const selected = state.instances.find((item) => item.id === id);
                     const packages = migrationPackages(selected);
-                    if (packages.length) {
+                    if (rehearsalTarget(selected) || (!sourceId && existingMigration && !targetId && packages.length)) {
                       setTargetMode("same-host");
+                      setTargetId("");
                       setPackageId(packages.length === 1 ? packages[0].id : "");
                       setConfig((current) => ({ ...current, ...migrationDefaults(selected, "same-host") }));
+                      return;
                     }
                   }
                   if (kind === "migrate" && !existingMigration)
@@ -1065,6 +1070,7 @@ export default function Workflow({
               )}
             {kind === "migrate" && (
               <>
+                {drillSource ? <Notice>演练 V2 只能在同机新建演练 V3，不能覆盖已有实例。迁移后自动任务保持暂停。</Notice> : (
                 <Field label="目标选择方式">
                   <Select
                     aria-label="目标选择方式"
@@ -1087,7 +1093,7 @@ export default function Workflow({
                     <option value="manual">已安装但未接入的 V3</option>
                     <option value="same-host">在 V2 服务器上新建 V3</option>
                   </Select>
-                </Field>
+                </Field>)}
                 {targetMode === "managed" ? (
                   v3Targets.length ? instanceSelect(targetId, setTargetId, "V3 目标实例", v3Targets,
                     item => rehearsalTarget(item) ? "仅限恢复演练" : "")
@@ -1148,7 +1154,7 @@ export default function Workflow({
               <Notice tone="amber">
                 {limitation}
                 {kind === "backup" && scope !== "数据备份" && <Button small onClick={() => change(setScope, "资源备份")}>改为资源备份</Button>}
-                {sameHostMigration && !limits.migration && limits.sameHost && v3Targets.length > 0 && (
+                {sameHostMigration && !drillSource && !limits.migration && limits.sameHost && v3Targets.length > 0 && (
                   <Button small onClick={() => { change(setTargetMode, "managed"); setTargetId(""); setPackageId(""); }}>选择已有 V3</Button>
                 )}
               </Notice>
