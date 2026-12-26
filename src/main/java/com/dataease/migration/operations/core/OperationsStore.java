@@ -292,7 +292,7 @@ public final class OperationsStore {
         saveInstancesAndTasks(List.of(instance), tasks, null);
     }
 
-    public synchronized void saveAcceptedMigration(Map<String, Object> instance, Map<String, Object> task,
+    public synchronized void saveInstanceTaskAndPlans(Map<String, Object> instance, Map<String, Object> task,
             List<Map<String,Object>> pausedPlans) {
         saveInstancesAndTasks(List.of(instance), List.of(task), null, pausedPlans);
     }

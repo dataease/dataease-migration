@@ -21,23 +21,10 @@ import java.util.function.Consumer;
 @Service
 public class ExecutionService {
     public static final String NO_PLUGIN_REGISTRY_DETAIL = "按本次操作的插件覆盖范围，此环境未启用插件登记模块";
-    private static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
-            "f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09",
-            "af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585",
-            "f2d24e99df328b6a33573b50fbb5e59d34ba6873222daf1d369bbe2854d1f737",
-            "60bb77aaddd69959248a1001a7f3a720bd67877edab1cf41b0809fca6e5ad9ca",
-            "bd023afb975e592bbcfc58b601ddc7ed8b702260a678f42db7915af9b00dba2b",
-            "9c2ed6c886ba537d33b5b66f3d16d2bfc31d327ae57cdb1af7fd93fb1f449a66",
-            "497984b0971481b7a75ad0f9006e1a2bc94df98de77109a7ff6d0d2c74312deb",
-            "51160d230ba4201a52eff4ea6a6a9be7f878c032c108c842ad93a389c9922100",
-            "8df914404ee559430e394fd4085b885aea79afe49bc54f3b717a50efaa850cc6",
-            "2546e123d8307c65c7055c3231c8081bc89d53d89053d9a6be3b9c6e070eaa94",
-            "7f4fe3a3df3047deb629775eb8c3917041c51e80e93bb8c0b285291ec6153ebe",
-            "9ee7407bb3dcdd81e66c546d2e1a52a8e198553c0b4ac12b634731034d0ee11f");
     public static final class AutomationUpdateFailure extends IllegalStateException {
         private final boolean paused;
         AutomationUpdateFailure(boolean paused) {
-            super(paused ? "授权核验失败，已撤销授权并确认后续调度暂停。请检查已执行的任务。"
+            super(paused ? "自动任务变更未完成，已确认后续调度暂停。请核对已开始的任务。"
                     : "授权结果待核实，自动任务可能仍在运行。请核查执行状态。");
             this.paused = paused;
         }
@@ -1407,7 +1394,8 @@ public class ExecutionService {
     private void requireRollbackPackage(
             Map<String, Object> pkg, Map<String, Object> backup, Map<String, Object> target) {
         boolean vendor = ComposeManager.isVendorEnterprise(target);
-        if (ComposeManager.isManagedEnterprise(target) && !vendor || vendor != "enterprise".equals(pkg.get("edition")))
+        if (ComposeManager.isManagedEnterprise(target) && !vendor
+                || !(vendor ? "enterprise" : "community").equals(pkg.get("edition")))
             throw new IllegalArgumentException("回退离线包的版本类型与目标部署不一致。");
         DataEaseOfflinePackage.requireManagedDeployment(pkg, "restore");
         if (!DataEaseOfflinePackage.ADAPTER.equals(pkg.get("adapter"))
@@ -1666,6 +1654,7 @@ public class ExecutionService {
                 compose.startGuarded(i, c, log);
                 return true;
             }
+            if (manualStart) compose.refreshStoppedGuard(i, c, log);
             return compose.startExisting(i, c, log);
         } catch (Exception failure) {
             if (databaseStarted && !uncertainCompletion(failure)) {
@@ -2649,7 +2638,7 @@ public class ExecutionService {
                     + " && sha256sum " + quote(script) + " | cut -d' ' -f1");
             boolean legacy = actual.equals("6ab24d9ca447b3f517cd4e268dc6a1d2d2f7834b5c6f70803340a2ca30379d9b")
                     && !(i.get("composeFiles") instanceof List<?> files && files.contains(ComposeManager.INSTANCE_OVERRIDE));
-            if (!expected.equals(actual) && !PREVIOUS_DECTL_SHA256.contains(actual) && !legacy)
+            if (!expected.equals(actual) && !HostCommands.PREVIOUS_DECTL_SHA256.contains(actual) && !legacy)
                 throw new IllegalStateException("目标目录或卸载程序已变化，禁止卸载。");
         }
         var cfg = compose.config(i, c);

@@ -143,7 +143,6 @@ export default function Workflow({
   const restorePackages = kind === "restore" && allowsEmptyRestore
     ? state.packages.filter((item) => matchingRestorePackage(backup, item))
     : [];
-  const usableRestorePackages = restorePackages.filter((item) => readyToRebuild(backup, item));
   const restoreMismatch = (item) => mismatchForBackup(backup, item, purpose);
   const originalDeployment = kind === "restore" && backup?.currentInstanceDeployment !== false
     && state.instances.find((item) => !emptyHost(item) && item.id === backupInstanceId(backup));
@@ -154,6 +153,9 @@ export default function Workflow({
     state.instances.some((item) => !emptyHost(item) && !restoreMismatch(item));
   const protectionTask = flow.protectionTaskId && state.tasks.find(item => item.id === flow.protectionTaskId);
   const protectionPackageId = flow.protectionTaskId ? protectionTask?.rollbackPackageId || flow.packageId : "";
+  const communityRollback = protectionTask?.kind === "upgrade" && !originalEnterprise && !protectionPackageId;
+  const usableRestorePackages = restorePackages.filter((item) =>
+    (!communityRollback || item.edition === "community") && readyToRebuild(backup, item));
   const upgradePackageId = protectionTask?.rollbackUpgradePackageId;
   const upgradeMedia = upgradePackageId && state.packages.find(item => item.id === upgradePackageId);
   const [step, setStep] = useState(0),
@@ -176,6 +178,7 @@ export default function Workflow({
     [time, setTime] = useState("02:00"),
     [retention, setRetention] = useState(7),
     [confirm, setConfirm] = useState(""),
+    [hostBootChecked, setHostBootChecked] = useState(false),
     [busy, setBusy] = useState(false),
     [verifying, setVerifying] = useState(false),
     [error, setError] = useState(""),
@@ -219,6 +222,7 @@ export default function Workflow({
   const invalidate = () => {
     reset();
     setConfirm("");
+    setHostBootChecked(false);
     setError("");
   };
   const change = (setter, value) => {
@@ -319,8 +323,9 @@ export default function Workflow({
     setCredentials((previous) => ({ ...previous, dataeaseAdminPassword: "" }));
     setConfig((previous) => ({ ...previous, apiPrefix: "/de2api" }));
   }, [kind, source?.id, source?.deploymentId, source?.revision]);
-  const needsProtectionPackage = flow.protectionTaskId && target && !sameVersion(backup?.version, target.version);
-  const usesPackage = kind !== "restore" || freshRestore || Boolean(protectionPackageId || needsProtectionPackage);
+  // A failed rollback may already have restored the image before updating the registration.
+  const needsProtectionPackage = flow.protectionTaskId && !communityRollback && target && !sameVersion(backup?.version, target.version);
+  const usesPackage = kind !== "restore" || freshRestore || Boolean(protectionPackageId || needsProtectionPackage || communityRollback);
   const media = usesPackage && (kind === "plugin" ? state.plugins : state.packages).find(
     (item) => item.id === packageId,
   );
@@ -424,6 +429,7 @@ export default function Workflow({
     vacantTargetId: vacantIntent && !additionalInstall ? targetId || undefined : undefined,
     installHostId: additionalInstall ? targetId : undefined,
     ...(kind === "install" && { instanceRevision: target?.revision }),
+    ...(kind === "backup" && { instanceRevision: sourceRevision }),
     ...(kind === "migrate" && {
       sourceRevision: source?.revision ?? 0,
       instanceRevision: existingMigration ? target?.revision ?? 0 : undefined,
@@ -487,6 +493,8 @@ export default function Workflow({
     "upgrade",
     "plugin",
   ].includes(kind);
+  const checkHostBoot = kind === "migrate" &&
+    (source?.requiresHostBootConfirmation || (existingMigration && target?.requiresHostBootConfirmation));
   const confirmationField = confirmRequired && (
     <Field
       label={`输入“${targetName || "目标名称"}”确认目标`}
@@ -559,7 +567,7 @@ export default function Workflow({
         (!media || mediaUnavailable(media))
       )
         return setError(media ? mediaUnavailable(media) : "新服务器恢复需要与备份匹配的离线包。");
-      if (needsProtectionPackage && (!media || mediaUnavailable(media)))
+      if ((needsProtectionPackage || (communityRollback && packageId)) && (!media || mediaUnavailable(media)))
         return setError("版本回退需要与原保护备份精确版本匹配的离线包。");
       if (
         kind === "migrate" &&
@@ -600,6 +608,7 @@ export default function Workflow({
       const result = await submit({
         ...command(),
         confirmTargetName: confirmRequired ? confirm : undefined,
+        hostBootChecked: checkHostBoot ? hostBootChecked : undefined,
       });
       if (result?.task) onComplete(result.task);
       else if (usesPackage) await onRefresh();
@@ -662,9 +671,10 @@ export default function Workflow({
     if (kind === "restore" && !sameVersion(item.version, backup?.version))
       return `需要 ${backup.version} 离线包`;
     if (kind === "restore" && item.arch !== backup?.arch) return "架构不匹配";
+    if (communityRollback && item.edition !== "community") return "需要社区版离线包";
     if (freshRestore && originalEnterprise !== (item.edition === "enterprise"))
       return originalEnterprise ? "需要企业版离线包" : "需要社区版离线包";
-    if (freshRestore && !packageSupportsRestore(backup, item))
+    if ((freshRestore || communityRollback) && !packageSupportsRestore(backup, item))
       return "不支持还原部署";
     if (reuseHost && target.arch !== item.arch) return `目标服务器需要 ${target.arch} 架构`;
     if (
@@ -679,6 +689,8 @@ export default function Workflow({
     if (kind === "upgrade" && source && item.arch !== source.arch)
       return `当前实例需要 ${source.arch} 架构`;
     if (kind === "upgrade" && source) {
+      if (item.adapter === builtinAdapter && !["enterprise", "community"].includes(item.edition))
+        return "无法识别社区版或企业版，请核对离线包";
       if ((source.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER) !== (item.edition === "enterprise"))
         return source.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER ? "需要企业版离线包" : "需要社区版离线包";
       if (compareVersions(item.version, source.version) <= 0)
@@ -1021,7 +1033,7 @@ export default function Workflow({
         nextDisabled={progress?.state === "uncertain" || !!(kind === "upgrade" && limits.upgrade) || needsVerification || Boolean(step === 0 && rollbackIssue) || Boolean(flow.protectionTaskId && protectionPackageIssue)
           || (kind === "restore" && !!targetError) || (kind === "plugin" && Boolean(limitation || targetError))
           || (step === 0 && existingMigration && !v3Targets.some(item => !rehearsalTarget(item)))
-          || (step === steps.length - 1 && confirmRequired && (!targetName || confirm !== targetName || !!targetError))}
+          || (step === steps.length - 1 && confirmRequired && (!targetName || confirm !== targetName || !!targetError || (checkHostBoot && !hostBootChecked)))}
         nextLabel={
           step === steps.length - 1
             ? scheduled
@@ -1389,12 +1401,10 @@ export default function Workflow({
                       <Notice>先核对实际版本。若已切换到新版，将自动使用此包回退至 {backup.version}。</Notice>
                     )}
                   </>
-                ) : needsProtectionPackage && (
+                ) : (needsProtectionPackage || communityRollback) && (
                     <>
-                      <Notice>
-                        先将应用回退至保护备份版本 {backup?.version}
-                        ，再恢复数据与资源。请选择对应版本的完整离线包。
-                      </Notice>
+                      <Notice>先核对实际版本。若应用已升级，将使用 {backup?.version} 完整离线包回退，再恢复数据与资源。
+                        {!needsProtectionPackage && "仍为原版时无需选包。"}</Notice>
                       {packageSelect()}
                     </>
                   )}
@@ -1514,6 +1524,9 @@ export default function Workflow({
               </Notice>
             )}
             {kind === "install" && <Notice>服务启动时按安装配置映射端口。请提前限制网络访问，自动任务保持暂停。</Notice>}
+            {checkHostBoot && <Check checked={hostBootChecked} onChange={setHostBootChecked}>
+              已核对宿主机的 dataease.service 和启动脚本，确认重启时不会自行拉起已停服的本机实例
+            </Check>}
             {confirmationField}
           </>
         )}

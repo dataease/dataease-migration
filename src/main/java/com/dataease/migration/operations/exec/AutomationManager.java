@@ -18,7 +18,7 @@ final class AutomationManager {
     private final ObjectMapper json;
     private final DatabaseArchive database;
     // Only retain the identifiers from an actual read. Never cache a connection or its credentials.
-    private record PauseTarget(String snapshot, String guardSnapshot, String epoch, String container, int port) {}
+    private record PauseTarget(String snapshot, String guardSnapshot, String epoch, String grant, String container, int port) {}
     private final Map<String, PauseTarget> pauseTargets = Collections.synchronizedMap(new LinkedHashMap<>() {
         @Override protected boolean removeEldestEntry(Map.Entry<String, PauseTarget> eldest) {
             return size() > 256;
@@ -39,11 +39,11 @@ final class AutomationManager {
             Map<String, Object> instance, Map<String, String> credentials) throws Exception {
         String runtime = Objects.toString(raw.get("snapshot"), "");
         String epoch = Objects.toString(raw.get("epoch"), "");
-        raw.remove("grantId");
+        String grant = Objects.toString(raw.remove("grantId"), "");
         var result = decorate(raw, instance, credentials);
         if (instance.get("id") instanceof String id && runtime.matches("[a-f0-9]{64}") && !epoch.isBlank()
                 && channel.containerId().matches("[a-f0-9]{64}"))
-            pauseTargets.put(id, new PauseTarget((String) result.get("snapshot"), runtime, epoch, channel.containerId(), channel.port()));
+            pauseTargets.put(id, new PauseTarget((String) result.get("snapshot"), runtime, epoch, grant, channel.containerId(), channel.port()));
         return result;
     }
 
@@ -67,17 +67,38 @@ final class AutomationManager {
             // same lock that puts Quartz in standby. This path can never grant a job.
             String command = json.writeValueAsString(Map.of("snapshot", target.guardSnapshot(), "selected", List.of()));
             beforeWrite.run();
-            var receipt = read(channel.control(command));
-            requireSuspended(target, receipt);
-            onSuspended.accept(((Number) receipt.get("runningJobs")).intValue());
-            var actual = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
-            requireSuspended(target, actual);
-            return catalog(channel, actual, instance, credentials);
+            try {
+                var receipt = read(channel.control(command));
+                requireSuspended(target.epoch(), receipt);
+                var actual = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
+                requireSuspended(target.epoch(), actual);
+                var result = catalog(channel, actual, instance, credentials);
+                onSuspended.accept(((Number) actual.get("runningJobs")).intValue());
+                return result;
+            } catch (Exception failure) {
+                pauseTargets.remove(instance.get("id"));
+                throw afterRejection(channel, target.epoch(), target.guardSnapshot(), target.grant(), failure);
+            }
         }
     }
 
-    private void requireSuspended(PauseTarget target, Map<String, Object> state) {
-        if (!target.epoch().equals(state.get("epoch")) || !schedulingSuspended(state)
+    // A guard can reject a change after entering standby. Read its actual state
+    // without revoking a grant another request may already have made.
+    private Exception afterRejection(ContainerApplicationHttp channel, String epoch, String snapshot, String grant, Exception failure) {
+        try {
+            var current = read(channel.request(ApplicationIsolationGuard.ENDPOINT, "", null, null));
+            if (epoch.equals(current.get("epoch")) && snapshot.equals(current.get("snapshot"))
+                    && grant.equals(Objects.toString(current.get("grantId"), ""))
+                    && !schedulingSuspended(current)) return failure;
+            requireSuspended(epoch, current);
+            return new ExecutionService.AutomationUpdateFailure(true);
+        } catch (Exception unknown) {
+            return new ExecutionService.AutomationUpdateFailure(false);
+        }
+    }
+
+    private void requireSuspended(String epoch, Map<String, Object> state) {
+        if (!epoch.equals(state.get("epoch")) || !schedulingSuspended(state)
                 || !(state.get("runningJobs") instanceof Number running) || running.intValue() < 0
                 || jobs(state).stream().anyMatch(job -> !Boolean.FALSE.equals(job.get("enabled"))))
             throw new IllegalStateException("未能确认全部自动任务已暂停。请刷新实际状态，核对正在运行的任务。");
@@ -91,8 +112,11 @@ final class AutomationManager {
             String guardSnapshot = String.valueOf(raw.get("snapshot"));
             // Standby prevents the next trigger but lets an in-flight delivery finish. Only
             // wait on an already suspended scheduler, before granting any permissions.
-            if (schedulingSuspended(raw) && raw.get("runningJobs") instanceof Number count && count.intValue() > 0)
+            if (raw.get("runningJobs") instanceof Number count && count.intValue() > 0) {
+                if (!schedulingSuspended(raw))
+                    throw new IllegalArgumentException("自动任务正在执行，未更改调度。请等任务结束后刷新重试。");
                 raw = awaitIdle(channel, raw, progress);
+            }
             Map<String, Object> before = decorate(raw, instance, credentials);
             if (!snapshot.equals(before.get("snapshot"))) throw new IllegalArgumentException("自动任务已变化，请刷新后重新检查");
             List<Map<String, Object>> jobs = jobs(before);
@@ -122,7 +146,10 @@ final class AutomationManager {
                     throw new IllegalStateException("实际调度状态与选择不一致。");
                 return decorated;
             } catch (Exception failure) {
-                if (response != null && response.status() == 409) throw failure; // Guard refused the change.
+                if (response != null && response.status() == 409) {
+                    pauseTargets.remove(instance.get("id"));
+                    throw afterRejection(channel, epoch, guardSnapshot, Objects.toString(raw.get("grantId"), ""), failure);
+                }
                 boolean paused = revoke(channel, epoch, grantId, receipt);
                 pauseTargets.remove(instance.get("id"));
                 throw new ExecutionService.AutomationUpdateFailure(paused);
@@ -266,6 +293,11 @@ final class AutomationManager {
                         row.put("available", false); row.put("reason", "业务任务配置无法完整核验，请先在DataEase处理");
                         signatures.add(hash(List.of(row.get("id"), "unavailable")));
                     }
+                }
+                if ("SYNC_SIMPLE_TASK".equals(group) && !Boolean.TRUE.equals(row.get("preservesSchedule"))
+                        && Boolean.TRUE.equals(row.get("available"))) {
+                    row.put("available", false);
+                    row.put("reason", "旧组件可能提前触发间隔同步。请在运维中心停止并启动该实例，刷新后再恢复。");
                 }
                 row.remove("definition"); // A digest is useful for guard checks, not for users.
             }

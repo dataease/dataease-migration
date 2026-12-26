@@ -411,6 +411,7 @@ public final class ApplicationIsolationGuard
                     row.put("group", String.valueOf(call(key, "getGroup"))); row.put("category", category);
                     row.put("definition", definition(scheduler, key)); row.put("available", available);
                     row.put("reason", reason); row.put("enabled", available && !Boolean.TRUE.equals(call(scheduler, "isInStandbyMode")) && allowed.contains(grant(entry.getKey(), scheduler, key)));
+                    row.put("preservesSchedule", true);
                     row.put("nextRunAt", next == null ? "" : next.toInstant().toString());
                     jobs.add(row);
                 }
@@ -455,14 +456,39 @@ public final class ApplicationIsolationGuard
             var rows = (List<Map<String, Object>>) before.get("jobs");
             if (rows.stream().filter(row -> ids.contains(row.get("id")) && Boolean.TRUE.equals(row.get("available"))).count() != ids.size())
                 throw new IllegalArgumentException("所选任务不存在、已停用或尚不支持恢复");
+            if (!ids.isEmpty()) {
+                // Inventory can take time. Check again before clearing the current grant.
+                for (Object scheduler : schedulers.values())
+                    if (!((List<?>) call(scheduler, "getCurrentlyExecutingJobs")).isEmpty())
+                        throw new IllegalArgumentException("自动任务正在执行，未更改调度。请等任务结束后刷新重试。");
+            }
+            // A trigger can fire between the last read and standby. Nothing has been
+            // rescheduled yet, so on conflict resume only previously active schedulers.
+            Set<String> previous = allowed;
+            if (!ids.isEmpty()) {
+                var active = new ArrayList<>();
+                try {
+                    for (Object scheduler : schedulers.values()) {
+                        if (!Boolean.TRUE.equals(call(scheduler, "isInStandbyMode"))) {
+                            active.add(scheduler);
+                            call(scheduler, "standby");
+                        }
+                    }
+                    for (Object scheduler : schedulers.values())
+                        if (!((List<?>) call(scheduler, "getCurrentlyExecutingJobs")).isEmpty())
+                            throw new IllegalArgumentException("自动任务刚开始执行，请等任务结束后刷新重试。");
+                } catch (Exception conflict) {
+                    for (Object scheduler : active) call(scheduler, "start");
+                    throw conflict;
+                }
+            }
             grantId = "";
             allowed = Set.of();
             try {
-                for (Object scheduler : schedulers.values()) call(scheduler, "standby");
-                if (ids.isEmpty()) return inventory();
-                for (Object scheduler : schedulers.values())
-                    if (!((List<?>) call(scheduler, "getCurrentlyExecutingJobs")).isEmpty())
-                        throw new IllegalStateException("有任务仍在执行；后续调度已暂停，等待执行结束后重新检查");
+                if (ids.isEmpty()) {
+                    for (Object scheduler : schedulers.values()) call(scheduler, "standby");
+                    return inventory();
+                }
                 Set<String> grants = new HashSet<>();
                 for (var entry : schedulers.entrySet()) {
                     Object scheduler = entry.getValue();
@@ -476,13 +502,20 @@ public final class ApplicationIsolationGuard
                             call(scheduler, "pauseJob", key);
                             continue;
                         }
-                        // Rebase the next firing to the future, never replay accumulated missed runs.
+                        String current = grant(entry.getKey(), scheduler, key);
+                        if (previous.contains(current)) {
+                            grants.add(current);
+                            continue;
+                        }
+                        // A SimpleTrigger fires at its start time. Keep its original phase,
+                        // including distinct offsets for multiple triggers of the same job.
                         for (Object trigger : triggers(scheduler, key)) {
-                            Date old = (Date) call(trigger, "getStartTime");
-                            Date start = new Date(Math.max(old.getTime(), System.currentTimeMillis() + 1000));
+                            Date start = (Date) call(trigger, "getFireTimeAfter", new Date());
+                            if (start == null) throw new IllegalStateException("计划已结束，请刷新任务清单。");
                             Object builder = call(trigger, "getTriggerBuilder");
                             call(builder, "startAt", start);
-                            call(scheduler, "rescheduleJob", call(trigger, "getKey"), call(builder, "build"));
+                            if (call(scheduler, "rescheduleJob", call(trigger, "getKey"), call(builder, "build")) == null)
+                                throw new IllegalStateException("任务计划已变化，请刷新后重新确认。");
                         }
                         call(scheduler, "resumeJob", key);
                         guardPaused.remove(id);
