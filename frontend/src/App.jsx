@@ -707,11 +707,13 @@ export default function App() {
     return <>
       {destination ? copied ? <small>已复制到 V3</small>
         : action("复制到 V3", () => setDialog({ type: "plan", item: plan, destination }))
+        : uninstalled(owner) ? <small>安装后可启用</small>
+        : ["待安装", "恢复准备中"].includes(owner?.status) ? <small>部署完成后可设置</small>
         : <>
-          {action(plan.enabled ? "暂停" : "启用", () => !plan.enabled && needsImageChange(plan)
-            ? setDialog({ type: "plan", item: plan, enable: true })
-            : invoke(() => put(`/plans/${plan.id}`, { enabled: !plan.enabled })))}
-          {action("修改", () => setDialog({ type: "plan", item: plan }))}
+          {action(plan.enabled ? "暂停" : "启用", () => !plan.enabled && (needsImageChange(plan) || plan.requiresRebind)
+            ? setDialog({ type: "plan", item: plan, owner, enable: true })
+            : invoke(() => put(`/plans/${plan.id}`, { enabled: !plan.enabled, instanceRevision: owner?.revision ?? 0 })))}
+          {action("修改", () => setDialog({ type: "plan", item: plan, owner }))}
         </>}
       {action("删除", () => setDialog({ type: "delete-plan", item: plan }))}
     </>;
@@ -1635,6 +1637,7 @@ export default function App() {
         const migratedSource = state.instances.find((source) => source.archivedByMigrationTo === id);
         const locked = active(item);
         const handback = Boolean(item.portReturnTaskId);
+        const checkingResult = item.recoveryRequired && ["reconciliation_required", "reconciling"].includes(instanceTask?.state);
         const acceptingRestore = instanceTask?.kind === "restore" && instanceTask.state === "pending_acceptance"
           && instanceTask.targetId === id && instanceTask.currentTarget !== false;
         const removalReason = removalBlock(item);
@@ -1699,10 +1702,16 @@ export default function App() {
                 <button className="link" onClick={() => setDialog({ type: "task", id: instanceTask.id, originInstanceId: id })}>查看当前任务</button>
               </Notice>
             )}
-            {!acceptingRestore && item.recoveryRequired && !item.ambiguousRecovery && !handback && !item.recoveryTaskId && (
+            {checkingResult && (
+              <Notice tone="amber">
+                {instanceTask.state === "reconciling" ? "正在核查执行状态，请等待核查完成。" : "执行结果待确认。请先在任务详情中核查执行状态。"}
+                <button className="link" onClick={() => setDialog({ type: "task", id: instanceTask.id, originInstanceId: id })}>查看当前任务</button>
+              </Notice>
+            )}
+            {!checkingResult && !acceptingRestore && item.recoveryRequired && !item.ambiguousRecovery && !handback && !item.recoveryTaskId && (
               <Notice tone="amber">实例待恢复。请使用故障前已校验的整体备份还原。</Notice>
             )}
-            {(handback || (!acceptingRestore && item.recoveryTaskId)) && (
+            {!checkingResult && (handback || (!acceptingRestore && item.recoveryTaskId)) && (
               <Notice tone="amber">
                 {handback ? "请先在原迁移任务交还 V2 业务端口，再变更两端实例。"
                   : needsRollback(item) ? "V2 升级回退未完成，暂不能移除或卸载。请查看原任务。"
@@ -2054,6 +2063,7 @@ export default function App() {
       {dialog?.type === "plan" && (
         <PlanDialog
           plan={dialog.item}
+          owner={dialog.owner}
           enable={dialog.enable}
           destination={dialog.destination}
           onClose={() => setDialog(null)}
@@ -2090,7 +2100,9 @@ export default function App() {
           title={dialog.item.recheckBackupId ? "重新核查端口" : "确认现场核查结果"}
           confirmLabel={dialog.item.canResumeArchive ? "核查并按需归档" : "确认"}
           confirmName={confirmationTarget}
-          confirmCheckLabel={dialog.item.kind === "automation"
+          confirmCheckLabel={dialog.item.requiresHostBootConfirmation
+            ? "已确认原任务结束，宿主机的 DataEase 系统服务未启用自启"
+            : dialog.item.kind === "automation"
             ? "已确认原自动任务控制请求结束"
             : dialog.item.kind === "uninstall"
             ? "已确认本次卸载和归档进程均已结束"
@@ -2100,6 +2112,7 @@ export default function App() {
             await post(`/tasks/${dialog.item.id}/reconcile`, {
               confirmTargetName: confirmationTarget,
               remoteProcessesStopped: true,
+              hostBootDisabled: dialog.item.requiresHostBootConfirmation || undefined,
               recheckBackupId: dialog.item.recheckBackupId,
               resumeArchive: !!dialog.item.canResumeArchive,
             });
@@ -2115,6 +2128,10 @@ export default function App() {
               ? "部署前检查中断。只核对原登记和已有实例，无需停服。"
               : dialog.item.checkMigrationServices
               ? "将核对 V2、V3 的原部署、端口和服务清单。已恢复原状的服务无需停服。"
+              : dialog.item.requiresHostBootConfirmation
+              ? "请停止两端应用和配套服务，保持 MySQL 现状。运维中心只能核对容器自启，请在宿主机检查 dataease.service。"
+              : dialog.item.checkMigrationLauncher
+              ? "请停止两端应用及配套服务，暂停自启，保持 MySQL 现状。将核对两端端口、自启和 dectl 原指向，不会切换版本。"
               : dialog.item.checkReturnedPort || dialog.item.recheckBackupId
               ? "请先停止 V3 应用和配套服务。将核对两端的端口、服务状态和 dectl 指向。无需停止已恢复的 V2。"
               : dialog.item.beforeTargetClaim
@@ -2472,7 +2489,7 @@ function PlanOwner({ plan, instance }) {
   </>;
 }
 
-function PlanDialog({ plan, destination, enable, onClose, onSaved }) {
+function PlanDialog({ plan, owner, destination, enable, onClose, onSaved }) {
   const changeImages = needsImageChange(plan);
   const [value, setValue] = useState(destination || enable ? { ...plan, enabled: true } : plan),
     [error, setError] = useState(""),
@@ -2509,7 +2526,7 @@ function PlanDialog({ plan, destination, enable, onClose, onSaved }) {
                     changes.includeImages = false;
                     changes.enabled = true;
                   }
-                  await put(`/plans/${plan.id}`, changes);
+                  await put(`/plans/${plan.id}`, { ...changes, instanceRevision: owner?.revision ?? 0 });
                 }
                 await onSaved();
               } catch (error) {
@@ -2525,6 +2542,7 @@ function PlanDialog({ plan, destination, enable, onClose, onSaved }) {
       }
     >
       {destination && <Notice>将为 {destination.name}（{destination.version} · {destination.host}）新建{plan.kind === "check" ? "巡检" : plan.scope}计划。原 V2 计划保持暂停，历史记录和保留份数分开计算。</Notice>}
+      {!destination && plan.requiresRebind && owner && <Notice>原部署已卸载。启用后将在 {owner.name}（{owner.version} · {owner.host}）上执行。</Notice>}
       <Field label={`${planFrequency(plan)}执行时间（北京时间）`}>
         <TimeSelect
           label="计划执行时间"

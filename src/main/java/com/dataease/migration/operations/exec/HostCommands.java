@@ -114,7 +114,7 @@ public class HostCommands {
         return v2 ? "/opt/dataease2.0" : "/opt/dataease3.0";
     }
 
-    static boolean managedLocal(Map<String, Object> config) {
+    public static boolean managedLocal(Map<String, Object> config) {
         return HOST_AGENT && "local".equals(config.get("connection"));
     }
 

@@ -99,12 +99,19 @@ final class ContainerApplicationHttp implements AutoCloseable {
         return request(path, token, upload, filename, null, null);
     }
 
+    @FunctionalInterface
+    interface BeforeSend { void run() throws Exception; }
+
+    Response upload(String path, String token, Path upload, String filename, BeforeSend beforeSend) throws Exception {
+        return request(path, token, upload, filename, null, null, false, beforeSend);
+    }
+
     int port() { return port; }
     String applicationVersion() { return text(instance, "version", ""); }
     String containerId() { return container; }
 
     Response probeGuard() throws Exception {
-        return request(ApplicationIsolationGuard.ENDPOINT, "", null, null, null, null, true);
+        return request(ApplicationIsolationGuard.ENDPOINT, "", null, null, null, null, true, null);
     }
 
     Response control(String body) throws Exception {
@@ -125,10 +132,10 @@ final class ContainerApplicationHttp implements AutoCloseable {
 
     private Response request(String path, String token, Path upload, String filename, String body, String jsonPost)
             throws Exception {
-        return request(path, token, upload, filename, body, jsonPost, false);
+        return request(path, token, upload, filename, body, jsonPost, false, null);
     }
 
-    private Response request(String path, String token, Path upload, String filename, String body, String jsonPost, boolean probe)
+    private Response request(String path, String token, Path upload, String filename, String body, String jsonPost, boolean probe, BeforeSend beforeSend)
             throws Exception {
         Properties properties = new Properties();
         if (probe) properties.setProperty("probe", "true");
@@ -185,6 +192,7 @@ final class ContainerApplicationHttp implements AutoCloseable {
                             + " "
                             + quote(container + ":" + remote + "/request.sealed"),
                     line -> {});
+            if (beforeSend != null) beforeSend.run();
             String result =
                     host.capture(
                             instance,

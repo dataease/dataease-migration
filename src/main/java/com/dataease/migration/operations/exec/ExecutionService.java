@@ -1335,6 +1335,9 @@ public class ExecutionService {
         }
         var observed = inspectRecoveryTarget(original, credentials);
         validateRestoreTarget(original, observed);
+        // Rolling back a component upgrade stays on the original deployment.
+        if ("rehearsal".equals(original.get("environmentPurpose")) || "演练".equals(original.get("tag")))
+            observed.instance().put("restorePurpose", "rehearsal");
         if (gateway && gatewayRollbackStarted && Boolean.FALSE.equals(observed.instance().get("metadataDatabasePresent"))) {
             observed.instance().put("protectionRecovery", true);
             createMissingProtectionDatabase(observed.instance(), observed.credentials(), backup);
@@ -2170,8 +2173,8 @@ public class ExecutionService {
         compose.holdBeforeAbort(instance, credentials, log);
     }
 
-    public void verifyWriteHold(Map<String, Object> instance, Map<String, String> credentials) throws Exception {
-        compose.verifyWriteHold(instance, credentials);
+    public void verifyWriteHold(Map<String, Object> instance, Map<String, String> credentials, boolean bothStopped) throws Exception {
+        compose.verifyWriteHold(instance, credentials, bothStopped);
     }
 
     public List<String> runningMigrationServices(Map<String, Object> source, Map<String, String> credentials)
@@ -2590,6 +2593,14 @@ public class ExecutionService {
 
     public void validateUninstall(Map<String, Object> i, Map<String, String> c) throws Exception {
         validateUninstall(i, c, sha256(vendorDectlProgram()));
+        // Archiving requires flock. Detect an unavailable lock before marking the uninstall as started.
+        String lock = host.capture(i, c, "if ! command -v flock >/dev/null; then echo missing; "
+                + "elif (exec 9<" + quote(path(text(i, "path", ""))) + " && flock -n 9); then echo ready; "
+                + "else echo busy; fi").strip();
+        if ("missing".equals(lock))
+            throw new IllegalStateException("缺少卸载归档所需的 flock 命令。请安装 util-linux 后重试。尚未移除容器。");
+        if (!"ready".equals(lock))
+            throw new IllegalStateException("无法锁定安装目录。请检查目录权限，等待其他操作结束后重试。尚未移除容器。");
         if (managedLocal(i)) {
             String result = host.capture(i, c, localFiles(i, "archive-space")).strip();
             String[] size = result.split(" ");
@@ -2650,25 +2661,23 @@ public class ExecutionService {
                         || !community && !services.keySet().equals(Set.of("dataease", "etcd", "apisix", "api", "task-actuator"))))
             throw new IllegalStateException("目标 Compose 项目已变化，禁止卸载。");
         String application = text(i, "applicationService", "");
-        String staged = text(i, "stagedMysqlContainer", "");
-        if (i.containsKey("rebuildMysqlContainer")
-                && (Boolean.TRUE.equals(i.get("rebuildMysqlOnly")) || compose.containerId(i, c, application).isBlank())) {
-            staged = text(i, "rebuildMysqlContainer", "");
+        // Reconnected and original registrations must prove the same exclusive
+        // ownership when only the staged database can be removed.
+        boolean rebuild = i.containsKey("rebuildMysqlContainer");
+        String staged = text(i, rebuild ? "rebuildMysqlContainer" : "stagedMysqlContainer", "");
+        if (Boolean.TRUE.equals(i.get("rebuildMysqlOnly"))
+                || (rebuild || !staged.isBlank()) && compose.containerId(i, c, application).isBlank()) {
             if (!staged.matches("[a-f0-9]{64}"))
                 throw new IllegalStateException("重建中断后未保留原 MySQL 容器标识，无法自动卸载。请保留原备份，核对原部署或选择其他空服务器重建。");
             if (!staged.equals(installedDatabaseContainer(i, c))
                     || !staged.equals(host.capture(i, c, projectContainers(project)).strip()))
-                throw new IllegalStateException("重建时的 MySQL 容器已变化，或项目还有其他容器，已停止卸载。请核对原部署。");
-            // The second check must not switch to a full-project uninstall if
-            // another container appears between preflight and directory locking.
+                throw new IllegalStateException("内置 MySQL 已变化，或项目还有其他容器，已停止卸载。请核对原部署。");
+            // Never switch to a full uninstall between preflight and the lock.
             i.put("rebuildMysqlOnly", true);
             return staged;
         }
-        if (!staged.isBlank()) {
-            if (!staged.equals(installedDatabaseContainer(i, c)))
-                throw new IllegalStateException("安装中断后内置 MySQL 容器已变化，无法确认归属，禁止卸载。");
-            if (compose.containerId(i, c, application).isBlank()) return staged;
-        }
+        if (!rebuild && !staged.isBlank() && !staged.equals(installedDatabaseContainer(i, c)))
+            throw new IllegalStateException("安装中断后内置 MySQL 容器已变化，无法确认归属，禁止卸载。");
         requireOwnedContainer(i, c, root, project, application);
         if (community && !ComposeManager.managedExternal(i)) requireOwnedContainer(i, c, root, project, text(i, "databaseService", ""));
         return "";
@@ -2853,11 +2862,15 @@ public class ExecutionService {
             Files.write(local, program);
             host.run(i, c, "umask 077; set -C; : > " + quote(staged), line -> {});
             host.upload(i, c, local, staged);
-            host.run(i, c, "test \"$(sha256sum " + quote(staged) + " | cut -d' ' -f1)\" = " + quote(expected)
-                    + " && chmod 700 " + quote(staged) + (community ? "" : " && mv -fT -- " + quote(staged) + " " + quote(script))
-                    + " && (exec 9<" + quote(root) + "; if command -v flock >/dev/null; then flock -n 9 || exit 1; fi; "
-                    + (mysqlOnly.isBlank() || !i.containsKey("rebuildMysqlContainer") ? ""
-                            : "test \"$(" + projectContainers(project) + ")\" = " + quote(mysqlOnly) + " || exit 1; ")
+            host.run(i, c, "(pending=" + quote(staged) + "; trap 'rm -f -- \"$pending\"' EXIT; "
+                    + "exec 9<" + quote(root) + " || exit 1; flock -n 9 || exit 1; "
+                    + (mysqlOnly.isBlank() ? ""
+                            : "ids=$(" + projectContainers(project) + ") && test \"$ids\" = " + quote(mysqlOnly) + " || exit 1; ")
+                    // A refused uninstall must leave the installed command intact, including legacy versions.
+                    + "test -f \"$pending\" && test ! -L \"$pending\" && test \"$(sha256sum \"$pending\" | cut -d' ' -f1)\" = "
+                    + quote(expected) + " || exit 1; "
+                    + "chmod 700 \"$pending\" || exit 1; "
+                    + (community ? "" : "mv -fT -- \"$pending\" " + quote(script) + " || exit 1; trap - EXIT; ")
                     + "printf '%s\\n' " + quote(project) + " | DEOPS_DEFER_ARCHIVE=true " + quote(community ? staged : script) + " uninstall"
                     + (community ? " --community " + quote(project) + " " + quote(mysqlOnly) : "") + ")",
                     line -> {

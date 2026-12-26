@@ -107,7 +107,9 @@ export default function Workflow({
   const { kind, instance } = flow;
   const currentBackup = flow.backup && state.backups.find(item => item.id === flow.backup.id);
   const backup = currentBackup || flow.backup;
-  const [purpose, setPurpose] = useState(flow.purpose || "disaster");
+  const drillBackup = kind === "restore" && rehearsalTarget(backup?.instanceSnapshot);
+  const [chosenPurpose, setPurpose] = useState(flow.purpose || "disaster");
+  const purpose = drillBackup ? "rehearsal" : chosenPurpose;
   const emptyHost = (item) => item?.status === "未安装";
   const fixedTarget = state.instances.find((item) => item.id === flow.targetId);
   const additionalInstall = kind === "install" && !!flow.additionalInstall;
@@ -156,6 +158,7 @@ export default function Workflow({
   const upgradeMedia = upgradePackageId && state.packages.find(item => item.id === upgradePackageId);
   const [step, setStep] = useState(0),
     [sourceId, setSourceId] = useState(instance?.id || ""),
+    [sourceRevision, setSourceRevision] = useState(instance?.revision ?? 0),
     [targetId, setTargetId] = useState(flow.targetId || (flow.purpose === "rehearsal" ? "" : originalTarget?.id || "")),
     [targetMode, setTargetMode] = useState(
       initialMigrationPackages.length || (kind === "migrate" && rehearsalTarget(instance)) ? "same-host" : flow.protectionTaskId ? "managed" : flow.targetMode || (emptyHost(fixedTarget) ? "vacant" :
@@ -581,6 +584,7 @@ export default function Workflow({
         const savedPlan = await post("/plans", {
           ...command(),
           instanceId: sourceId,
+          instanceRevision: sourceRevision,
           frequency: "daily",
           time,
           retention,
@@ -1044,6 +1048,7 @@ export default function Workflow({
                 sourceId,
                 (id) => {
                   setSourceId(id);
+                  setSourceRevision(state.instances.find((item) => item.id === id)?.revision ?? 0);
                   setTakeOverPort(false);
                   setRollbackId("");
                   if (kind === "migrate") {
@@ -1181,14 +1186,15 @@ export default function Workflow({
                     ["副本位置", backupLocation(backup || {})],
                   ]}
                 />
-                {lockedDrill && <Notice>当前目标仅用于恢复演练。故障恢复请另选业务实例或空服务器。</Notice>}
+                {drillBackup ? <Notice>备份来自演练实例，仅可用于恢复演练。故障恢复请选择业务实例的备份。</Notice>
+                  : lockedDrill && <Notice>当前目标仅用于恢复演练。故障恢复请另选业务实例或空服务器。</Notice>}
                 {undoDrill && <Notice>将还原演练前的业务环境。核验通过后恢复业务用途，自动任务保持暂停。</Notice>}
                 {!fixedRestore && (!originalEnterprise || allowsEmptyRestore) && (
                   <Field label="恢复用途">
                     <Select
                       aria-label="恢复用途"
                       value={restorePurpose}
-                      disabled={lockedDrill}
+                      disabled={drillBackup || lockedDrill}
                       onChange={(event) => {
                         change(setPurpose, event.target.value);
                         if (event.target.value !== "rehearsal" || flow.targetId) return;
@@ -1299,7 +1305,7 @@ export default function Workflow({
             {kind === "backup" && scheduleFields()}
             {kind === "plugin" && (
               <>
-                <Notice tone="amber">需要有效的企业授权。安装时将停服并创建整体备份。</Notice>
+                <Notice tone="amber">仅支持首次安装，需要有效的企业授权。安装前会停服并创建整体备份。已有插件请在目标 DataEase 的插件管理中更新。</Notice>
 
                 <Field
                   label="目标 DataEase 的 admin 密码"
