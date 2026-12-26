@@ -153,6 +153,7 @@ public final class OperationsService {
     @PostConstruct
     public synchronized void recoverInterruptedTasks() {
         recoverBackupPublications();
+        recoverMissingMigrationPorts();
         reconcileRehearsalRegistrations();
         recoverPlanSubmissions();
         var interrupted = Set.of("checking_acceptance", "queued", "running", "aborting", "accepting", "reconciling");
@@ -473,16 +474,8 @@ public final class OperationsService {
             if (HostCommands.REMOTE_ONLY && (collection.equals("plans") || collection.equals("healthPlans")))
                 records.removeIf(plan -> !instancesById.containsKey(text(plan, "instanceId")));
             if (collection.equals("instances")) {
-                for (var task : tasks) {
-                    String targetId = text(task, "targetId");
-                    var destination = instancesById.get(targetId);
-                    if (!isAcceptedSameHostMigration(task) || destination == null
-                            || vacant(destination) || !currentDeployment(destination, task)) continue;
-                    var source = instancesById.get(text(task, "instanceId"));
-                    if (source != null && sameTaskDeployment(source, map(task, "instanceSnapshot"))
-                            && "已停止".equals(text(source, "status")) && bool(source, "migrationDatabaseStopped"))
-                        source.putIfAbsent("archivedByMigrationTo", targetId);
-                }
+                archivedSources(tasks, instancesById).forEach((source, target) ->
+                        instancesById.get(source).put("archivedByMigrationTo", target));
                 for (var instance : records) {
                     if (vacant(instance)) {
                         if (needsHostConnection(instance)) instance.put("needsHostConnection", true);
@@ -1096,7 +1089,7 @@ public final class OperationsService {
             String old = text(current, "credentialRef");
             boolean changedVersion = !Objects.equals(current.get("version"), found.instance().get("version"));
             if (!vacant(previous)) current.keySet().removeAll(Set.of("mysqlContainerIp", "privateMysql", "reportedVersionImage",
-                    "databaseRouteVerified", "mysqlPublication", "businessPorts", "businessProxy", "readOnlyReason"));
+                    "databaseRouteVerified", "mysqlPublication", "businessPorts", "applicationTargetPort", "businessProxy", "readOnlyReason"));
             current.putAll(cleanConfig(found.instance()));
             if (changedVersion) {
                 clearHealthReport(current);
@@ -1187,6 +1180,15 @@ public final class OperationsService {
                     "requiresLocalAdoption", true, "adoptionPath", text(instance, "path"),
                     "hostIdentity", text(instance, "hostIdentity")));
             replacement.put("connectionProfile", profile(replacement, revision));
+        }
+        // A rebuild may have written MySQL before creating the application. Preserve
+        // its original container proof before deleting the only registration holding it.
+        String staged = text(instance, "stagedMysqlContainer");
+        if (staged.matches("[a-f0-9]{64}")) {
+            var rebuild = incompleteRebuild(instance);
+            if (!rebuild.isEmpty() && id.equals(rebuild.get("targetId")) && currentDeployment(instance, rebuild)
+                    && text(rebuild, "stagedMysqlContainer").isBlank())
+                updateTask(text(rebuild, "id"), obj("stagedMysqlContainer", staged));
         }
         store.removeInstances(ids, references, replacement);
         references.forEach(this::removeRetiredConnection);
@@ -1401,7 +1403,14 @@ public final class OperationsService {
         String kind = text(command, "kind");
         var history = newestTasks();
         for (String instanceId : operationIds(command)) requireUnlocked(instanceId, history);
-        if ("migrate".equals(kind) && !text(command, "targetId").isBlank()) requireMigrationPurpose(target, history);
+        if (sameHostMigration(command)) {
+            // A precheck created by an older centre may not have frozen the effective port.
+            map(command, "config").putIfAbsent("port", target.get("port"));
+            requireSameHostPurpose(source(command), target, history);
+        } else if ("migrate".equals(kind)) {
+            requireMigrationSource(source(command), history);
+            if (!text(command, "targetId").isBlank()) requireMigrationPurpose(target, history);
+        }
         if (!blockedByRecovery(command, history).isEmpty()) throw conflict("实例仍待恢复，请查看失败任务中的恢复方式。");
         if (Set.of("install", "restore").contains(kind) && text(command, "targetId").isBlank())
             for (Map<String, Object> existing : instanceInventory().instances())
@@ -1619,7 +1628,8 @@ public final class OperationsService {
                     targetCredentials = targetCredentials(command, target);
             if (kind.equals("migrate")) {
                 boolean sameHost = sameHostMigration(command);
-                if (!sameHost) requireMigrationReady(target);
+                if (sameHost) requireSameHostPurpose(source, target, newestTasks());
+                else requireMigrationReady(source, target);
                 if (sameHost) {
                     stage(taskId, "复核同机部署与源端身份", 3, () -> {
                         var actual = execution.inspect(source, sourceCredentials);
@@ -1714,7 +1724,8 @@ public final class OperationsService {
                     updateCurrentStage(taskId, "已核对两端运行清单和源端同步状态。", true);
                     // Publish both lists and the first mutating phase in one durable update.
                     beginStage(taskId, "暂停自动任务并停止两端应用", 15,
-                            obj("sourceRunningServices", List.copyOf(previouslyRunningSource),
+                            obj("instanceSnapshot", source, "targetInstanceSnapshot", target,
+                                    "sourceRunningServices", List.copyOf(previouslyRunningSource),
                                     "targetRunningServices", List.copyOf(previouslyRunningTarget)));
                     sourceRunningBeforeMigration = previouslyRunningSource;
                     stopIfRunning(source, sourceCredentials, previouslyRunningSource, log);
@@ -1738,13 +1749,13 @@ public final class OperationsService {
                 verifyMigrationProtection(taskId, source, target);
                 updateCurrentStage(taskId, "源端与目标端的整体备份均已通过复核。", true);
                 beginStage(taskId, MIGRATION_WRITE_RECHECK, 53);
-                if (!sameHost) requireMigrationReady(target);
+                if (!sameHost) requireMigrationReady(source, target);
                 execution.holdMigrationServices(target, targetCredentials, log);
                 execution.migrate(source, sourceCredentials, target, targetCredentials,
                         bool(command, "copySyncTaskLogs"), log, phase -> {
                             updateCurrentStage(taskId, "", true);
                             beginStage(taskId, phase.title(), phase.milestone());
-                        }, () -> updateTask(taskId, obj("dataChanged", true)),
+                        }, () -> beginMigrationWrite(taskId, source, target, sameHost),
                         rows -> updateTask(taskId, obj("businessComparison", rows)));
                 updateCurrentStage(taskId, "", true);
                 if (sameHost && bool(command, "takeOverPort")) {
@@ -1887,10 +1898,12 @@ public final class OperationsService {
                     execution.install(store.get("packages", text(command, "packageId")), target,
                             targetCredentials, false, log, installProgress(taskId, 5, 40, false));
                     recordDeploymentIdentity(taskId, target);
+                    execution.holdForWrite(target, targetCredentials, log);
                 } else if (protectionRecovery) {
                     stage(taskId, "保护现有目标并停止应用", 15, () -> {
                         execution.service(target, targetCredentials, false, false, log);
                         setInstance(target, obj("status", "已停止"));
+                        execution.holdForWrite(target, targetCredentials, log);
                         // A damaged target must remain stopped. Keep its original verified backup.
                         requireProtectionRestore(command, backup, target, taskId);
                         execution.verifyBackup(backup);
@@ -1905,6 +1918,7 @@ public final class OperationsService {
                 } else {
                     targetRunningBeforeChange = protectBeforeChange(taskId, target, targetCredentials,
                             "保护现有目标并停止应用", 15, "还原前保护备份", log);
+                    execution.holdForWrite(target, targetCredentials, log);
                     if (bool(target, "restoreToExisting")) {
                         String saved = required(store.get("tasks", taskId), "targetBackupId");
                         var proof = execution.verifyBackup(store.get("backups", saved));
@@ -1977,7 +1991,7 @@ public final class OperationsService {
                         updateTask(taskId, obj("apisixUpgrade", true));
                         log.accept(gatewayUpgradeDetail(rollbackMedia, installationMedia));
                     } else if (!rollbackMedia.isEmpty() && DataEaseOfflinePackage.supportsV2ComponentUpgrade(rollbackMedia, installationMedia))
-                        updateTask(taskId, obj("v2ComponentUpgrade", true));
+                        updateTask(taskId, obj("v2ComponentUpgrade", true, "v2DirectoryProofRequired", true));
                     beginStage(taskId, UPGRADE_TARGET_RECHECK, 2);
                     var actual = execution.inspect(source, sourceCredentials);
                     execution.validateRestoreTarget(source, actual);
@@ -2003,8 +2017,6 @@ public final class OperationsService {
                 // actual release switch requires database / resource recovery.
                 boolean freshInstall = kind.equals("install") && (ExecutionService.usesVendorInstaller(target)
                         || bool(target, "independentInstall"));
-                if (!freshInstall && (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target)))
-                    updateTask(taskId, obj("dataChanged", true));
                 if (kind.equals("install")) {
                     target.put("operationPurpose", "install");
                     if (freshInstall) {
@@ -2016,6 +2028,9 @@ public final class OperationsService {
                     execution.adoptNativeForUpgrade(store.get("packages", required(command, "vendorRollbackPackageId")),
                             target, targetCredentials, log);
                 }
+                if ("upgrade".equals(kind)) execution.holdForWrite(target, targetCredentials, log);
+                if (!freshInstall && (!kind.equals("upgrade") || !ComposeManager.isVendorEnterprise(target)))
+                    updateTask(taskId, obj("dataChanged", true));
                 if ("install".equals(kind)) beginTargetPreparation(taskId, target, targetCredentials);
                 execution.install(installationMedia,
                         target, targetCredentials, kind.equals("upgrade"), log, installProgress(taskId, 0, 100, freshInstall));
@@ -2127,6 +2142,14 @@ public final class OperationsService {
             } else if (kind.equals("uninstall")) {
                 var ssh = sshCredentials(targetCredentials);
                 var retained = new LinkedHashMap<String, Object>();
+                if (text(target, "stagedMysqlContainer").isBlank()) {
+                    var rebuild = incompleteRebuild(target);
+                    if (!rebuild.isEmpty()) {
+                        // Only this uninstall may use the evidence. Never transfer a
+                        // previous registration's credentials or its recovery rights.
+                        target.put("rebuildMysqlContainer", text(rebuild, "stagedMysqlContainer"));
+                    }
+                }
                 stage(taskId, UNINSTALL_RECHECK, 10, "服务器、安装目录及 Compose 项目归属已核对。",
                         () -> {
                             execution.validateUninstall(target, targetCredentials);
@@ -2260,8 +2283,23 @@ public final class OperationsService {
                         appendLog(taskId, "自动回退未完成：" + detail);
                     }
                 }
+                // Compensation can restart services. Use the same identity and port
+                // checks as the write, even when both applications started out stopped.
+                boolean endpointsUnconfirmed = false;
+                if (!uncertain && checkMigrationServices(failedTask)) {
+                    var original = map(failedTask, "instanceSnapshot");
+                    var peer = map(failedTask, "targetInstanceSnapshot");
+                    try {
+                        execution.validateMigrationEndpoints(original, secrets(original), peer, targetCredentials(command, peer));
+                    } catch (Exception recheck) {
+                        failure.addSuppressed(recheck);
+                        interrupted |= hasInterruptCause(recheck);
+                        endpointsUnconfirmed = true;
+                        log.accept("未自动恢复服务。迁移两端复核未通过：" + safeError(recheck, command));
+                    }
+                }
                 boolean targetRestored = false;
-                if (sourceRunningBeforeMigration != null && !uncertainCompletion(failure)) {
+                if (sourceRunningBeforeMigration != null && !endpointsUnconfirmed && !uncertainCompletion(failure)) {
                     Map<String, Object> originalSource = source(command);
                     try {
                         // Keep the original failureStage for diagnosis while recovery is in progress.
@@ -2303,7 +2341,7 @@ public final class OperationsService {
                         markStageFailed(taskId, "未能确认 V2 服务恢复：" + detail);
                     }
                 }
-                if (targetRunningBeforeChange != null && !changed && !uncertainCompletion(failure)
+                if (targetRunningBeforeChange != null && !changed && !endpointsUnconfirmed && !uncertainCompletion(failure)
                         && !bool(failedTask, "faultCopyBeforeRestore")) {
                     Map<String, Object> originalTarget = map(task, "targetInstanceSnapshot");
                     try {
@@ -2328,7 +2366,7 @@ public final class OperationsService {
                 boolean uncertainGrant = failure instanceof ExecutionService.AutomationUpdateFailure update && !update.paused();
                 var outcome = store.get("tasks", taskId);
                 boolean sourceUnconfirmed = !text(outcome, "sourceServiceRecoveryError").isBlank();
-                boolean recoveryUnconfirmed = sourceUnconfirmed || !changed && !text(outcome, "serviceRecoveryError").isBlank();
+                boolean recoveryUnconfirmed = endpointsUnconfirmed || sourceUnconfirmed || !changed && !text(outcome, "serviceRecoveryError").isBlank();
                 boolean needsReconciliation = MUTATIONS.contains(kind) && (recoveryUnconfirmed
                         || (uncertainGrant || uncertainCompletion(failure) || rollbackInterrupted
                             || kind.equals("uninstall") && changed && !bool(failedTask, "uninstallCommitted"))
@@ -2345,6 +2383,7 @@ public final class OperationsService {
                             failure,
                             recoveryUnconfirmed ? "service_recovery_unconfirmed" : "execution_interrupted",
                             sourceUnconfirmed ? "恢复 V2 服务未完成。" + text(outcome, "sourceServiceRecoveryError")
+                                    : endpointsUnconfirmed ? "未写入目标数据。请核对两端部署和原端口，确认后再恢复服务。"
                                     : recoveryUnconfirmed ? "未写入目标数据，但无法确认原服务已恢复。请核对应用和配套服务状态。"
                                     : "执行超时、网络断开或中断，平台不能确认远端子进程或SQL已经结束。");
                     appendLog(taskId, "执行结束状态待确认，实例锁已保留；必须先完成管理员现场核查。");
@@ -2786,6 +2825,14 @@ public final class OperationsService {
         boolean sameHost = sameHostMigration(command);
         Map<String, Object> source = source(command), target = target(command);
         var taskHistory = newestTasks();
+        if ("migrate".equals(kind) && !sameHost) {
+            try {
+                requireMigrationSource(source, taskHistory);
+            } catch (OperationsApiException blocked) {
+                checks.add(check("V2 源用途", blocked.getMessage(), false));
+                return checks;
+            }
+        }
         if ("migrate".equals(kind) && !text(command, "targetId").isBlank()) {
             try {
                 requireMigrationPurpose(target, taskHistory);
@@ -2895,7 +2942,7 @@ public final class OperationsService {
                 ExecutionService.Inspection found = switch (kind) {
                     case "service" -> "stop".equals(text(command, "action"))
                             ? execution.inspectForStop(source, secrets(source))
-                            : execution.inspectForService(source, secrets(source));
+                            : execution.inspectForStart(source, secrets(source));
                     case "backup" -> execution.inspectBackupSource(source, secrets(source), text(command, "scope"));
                     default -> execution.inspect(source, secrets(source));
                 };
@@ -3142,7 +3189,7 @@ public final class OperationsService {
             }
         }
         if (kind.equals("backup") && bool(command, "includeImages"))
-            checks.add(check("镜像保护范围", "首版备份尚不包含容器镜像，请取消镜像打包，恢复时使用匹配离线介质。", false));
+            checks.add(check("镜像保护范围", "备份不支持打包容器镜像。请取消镜像打包，另行保留对应版本的离线包。", false));
         if (kind.equals("service") && "start".equals(text(command, "action"))) {
             var history = newestTasks();
             if (recoveryRequired(source, history))
@@ -3695,6 +3742,31 @@ public final class OperationsService {
         return instances.stream().filter(item -> !vacant(item) && recoveryTarget(item, task)).limit(2).count() > 1;
     }
 
+    private synchronized Map<String, Object> incompleteRebuild(Map<String, Object> instance) {
+        var history = newestTasks();
+        var pending = pendingRecovery(history);
+        var matches = history.stream().filter(t -> pending.contains(text(t, "id"))
+                && recoveryTarget(instance, t)).limit(2).toList();
+        if (matches.size() != 1) return Map.of();
+        var task = matches.get(0);
+        var snapshot = map(task, "targetInstanceSnapshot");
+        var command = map(task, "command");
+        String taskId = text(task, "id"), deployment = text(snapshot, "deploymentId");
+        // A server supplied in the restore wizard has no previous registration.
+        // Its provisional row is tied to this task until it is removed.
+        boolean manual = deployment.isBlank() && text(command, "vacantTargetId").isBlank()
+                && (taskId.equals(instance.get("provisionalInstallTask"))
+                    || text(task, "stagedMysqlContainer").matches("[a-f0-9]{64}"));
+        if (!"restore".equals(task.get("kind")) || !bool(task, "deploymentStarted")
+                || !bool(snapshot, "freshRestoreTarget") || taskId.isBlank() || !text(command, "targetId").isBlank()
+                || !text(task, "targetId").equals(command.get("newTargetId"))
+                || !manual && !taskId.equals(deployment)
+                || !text(task, "protectionReleasedAt").isBlank() || text(instance, "databaseService").isBlank()
+                || !samePhysicalDeployment(task, instance) || ambiguousRecovery(task, store.list("instances")))
+            return Map.of();
+        return task;
+    }
+
     // A failed retry still belongs to the original operation and its rollback media.
     // A later resource-only restore cannot vouch for the database.
     private static String recoveryTaskId(Map<String,Object> instance, List<Map<String,Object>> tasks, Set<String> pending) {
@@ -3855,9 +3927,32 @@ public final class OperationsService {
         }
     }
 
-    private void requireMigrationReady(Map<String,Object> target) {
+    private static boolean migrationFromRehearsal(Map<String,Object> source, List<Map<String,Object>> history) {
+        return rehearsalTarget(source) || historicalRehearsal(source, history, true);
+    }
+
+    private static void requireMigrationSource(Map<String,Object> source, List<Map<String,Object>> history) {
+        if (migrationFromRehearsal(source, history))
+            throw conflict("演练 V2 不能覆盖已有 V3。请在 V2 服务器上新建演练 V3，或改用业务源实例。");
+    }
+
+    private static void requireSameHostPurpose(Map<String,Object> source, Map<String,Object> target,
+            List<Map<String,Object>> history) {
+        if (migrationFromRehearsal(source, history) != rehearsalTarget(target))
+            throw conflict("V2 的演练用途已变化。请重新确认迁移目标。");
+    }
+
+    private synchronized void beginMigrationWrite(String taskId, Map<String,Object> source,
+            Map<String,Object> target, boolean sameHost) {
+        if (sameHost) requireSameHostPurpose(store.get("instances", required(source, "id")), target, newestTasks());
+        else requireMigrationReady(source, target);
+        updateTask(taskId, obj("dataChanged", true));
+    }
+
+    private void requireMigrationReady(Map<String,Object> source, Map<String,Object> target) {
         var current = store.get("instances", required(target, "id"));
         var history = newestTasks();
+        requireMigrationSource(store.get("instances", required(source, "id")), history);
         requireMigrationPurpose(current, history);
         if (recoveryRequired(current, history))
             throw conflict("目标 V3 上次变更未完成。请恢复目标后再迁移。");
@@ -4263,6 +4358,28 @@ public final class OperationsService {
         }
     }
 
+    private static Map<String,String> archivedSources(List<Map<String,Object>> tasks,
+            Map<String,Map<String,Object>> registrations) {
+        var archived = new HashMap<String,String>();
+        for (var task : tasks) {
+            if (!isAcceptedSameHostMigration(task)) continue;
+            String sourceId = text(task, "instanceId"), targetId = text(task, "targetId");
+            var source = registrations.get(sourceId);
+            var target = registrations.get(targetId);
+            if (source != null && target != null && !vacant(target) && currentDeployment(target, task)
+                    && sameTaskDeployment(source, map(task, "instanceSnapshot"))
+                    && bool(source, "migrationDatabaseStopped") && !"运行中".equals(text(source, "status")))
+                archived.putIfAbsent(sourceId, targetId);
+        }
+        return archived;
+    }
+
+    private Map<String,String> archivedSources() {
+        var registrations = new HashMap<String,Map<String,Object>>();
+        for (var item : store.list("instances")) registrations.put(text(item, "id"), item);
+        return archivedSources(newestTasks(), registrations);
+    }
+
     private static boolean isAcceptedSameHostMigration(Map<String, Object> task) {
         return completesSameHostMigration(task)
                 && verifiedCompletion(task);
@@ -4464,6 +4581,8 @@ public final class OperationsService {
             if (!ACCEPTANCE_KINDS.contains(text(task, "kind"))
                     || !matchesTargetHistory(task, instance, checkMissingMachine)) continue;
             if (rehearsalTarget(map(task, "targetInstanceSnapshot"))
+                    || bool(task, "sameHostMigration") && rehearsalTarget(map(task, "instanceSnapshot"))
+                    && (bool(task, "dataChanged") || verifiedCompletion(task))
                     || "rehearsal".equals(text(task, "restorePurpose"))
                     && (bool(task, "dataChanged") || verifiedCompletion(task))) return true;
             if (verifiedCompletion(task) && ("install".equals(task.get("kind"))
@@ -4602,6 +4721,52 @@ public final class OperationsService {
                 || "failed".equals(task.get("state")) && interruptedPortTransfer(task) && !portRestored(task));
     }
 
+    private static boolean validMigrationPort(String port) {
+        return port.matches("[1-9][0-9]{0,4}") && Integer.parseInt(port) <= 65535;
+    }
+
+    // Earlier versions supplied a default only when deploying V3. Do not guess the
+    // port of an existing installation or trust the current (possibly taken over) port.
+    private void recoverMissingMigrationPorts() {
+        for (var entry : store.taskIndex()) {
+            var command = map(entry, "command");
+            if (!interruptedPortTransfer(entry) || !text(map(command, "config"), "port").isBlank()
+                    || verifiedCompletion(entry) || !text(entry, "protectionReleasedAt").isBlank()
+                    || !text(entry, "instanceId").equals(text(command, "sourceId"))
+                    || !text(entry, "targetId").equals(text(command, "newTargetId"))) continue;
+            var target = map(entry, "targetInstanceSnapshot");
+            String business = text(map(entry, "instanceSnapshot"), "port");
+            if (!validMigrationPort(business) || !text(entry, "targetId").equals(text(target, "id"))) continue;
+            String temporary = text(target, "port");
+            var backup = store.find("backups", text(entry, "targetBackupId")).orElse(null);
+            if (backup != null) {
+                var snapshot = map(backup, "instanceSnapshot");
+                if (backup.containsKey("importedAt") || !text(entry, "id").equals(text(backup, "taskId"))
+                        || !text(entry, "targetBackupId").equals(text(backup, "id"))
+                        || !BackupService.belongsToDeployment(backup, target)
+                        || !List.of("id", "version", "databaseIdentity", "hostIdentity", "path", "composeProject")
+                                .stream().allMatch(field -> !text(target, field).isBlank()
+                                        && text(target, field).equals(text(snapshot, field)))) continue;
+                try {
+                    requireMigrationProtection(target, backup, false);
+                } catch (OperationsApiException invalid) {
+                    continue;
+                }
+                String saved = text(snapshot, "port");
+                if (!temporary.equals(business) && !temporary.equals(saved)) continue;
+                temporary = saved;
+            } else if (!"taking_over".equals(text(entry, "portPhase"))) continue;
+            if (!validMigrationPort(temporary) || business.equals(temporary)) continue;
+            // Read the full record. The task index deliberately excludes execution logs.
+            var task = store.get("tasks", required(entry, "id"));
+            var savedCommand = map(task, "command");
+            var config = new LinkedHashMap<>(map(savedCommand, "config"));
+            config.put("port", temporary);
+            savedCommand.put("config", config);
+            store.put("tasks", text(task, "id"), task);
+        }
+    }
+
     private static boolean portRestored(Map<String, Object> task) {
         var command = map(task, "command");
         String port = text(map(command, "config"), "port");
@@ -4663,10 +4828,7 @@ public final class OperationsService {
         var actual = observed.instance();
         var running = execution.runningMigrationServices(actual, observed.credentials());
         boolean started = running.contains(text(actual, "applicationService"));
-        boolean proxy = ComposeManager.isManagedEnterprise(actual) && bool(actual, "businessProxy")
-                && bool(snapshot, "businessProxy");
-        if (!text(snapshot, "port").equals(text(actual, "port"))
-                || !proxy && !strings(actual.get("businessPorts")).contains(text(snapshot, "port"))
+        if (!ComposeManager.matchesRegisteredPort(snapshot, actual)
                 || !running.isEmpty() && !expected.equals(running)
                 || !(started ? "运行中" : "已停止").equals(text(actual, "status")))
             throw OperationDiagnostic.failure("现场核查", "核对迁移前的服务", (source ? "V2" : "V3") + " 服务或端口未恢复。",
@@ -4692,7 +4854,10 @@ public final class OperationsService {
         String temporary = text(map(map(task, "command"), "config"), "port");
         String port = text(actual, "port");
         ComposeManager.requireMigrationPort(actual);
-        if (business.isBlank() || temporary.isBlank() || business.equals(temporary)
+        if (temporary.isBlank())
+            throw OperationDiagnostic.failure("现场核查", "核对端口交还结果", "旧任务缺少可信的 V3 临时端口记录。",
+                    "请核对本次迁移的目标保护备份和原 Compose 配置。未自动切换端口，两端仍受保护。");
+        if (business.isBlank() || business.equals(temporary)
                 || !(source ? port.equals(business) : port.equals(temporary) || !portRestored(task) && port.equals(business)))
             throw OperationDiagnostic.failure("现场核查", "核对端口交还结果", "实际端口与交还记录不符。",
                     "请核对 V2 业务端口和 V3 临时端口，再重新核查。");
@@ -4963,6 +5128,11 @@ public final class OperationsService {
                     || !text(task, "backupId").equals(upgrade.get("targetBackupId"))) return;
         }
         if (!componentUpgrade(upgrade) || bool(upgrade, "upgradeRecovered") || !currentDeployment(target, upgrade)) return;
+        // Older tasks may still have valid receipts. Only the host check can decide.
+        if (bool(upgrade, "v2ComponentUpgrade") && !bool(upgrade, "v2DirectoryProofRequired")
+                && bool(upgrade, "dataChanged")
+                && Set.of("reconciliation_required", "pending_acceptance", "failed").contains(text(upgrade, "state")))
+            result.put("checkLegacyV2Rollback", true);
         if (!"pending_acceptance".equals(upgrade.get("state"))
                 && !("failed".equals(upgrade.get("state")) && currentRecoveryTask(target, upgrade, ""))) return;
         var issue = rollbackMediaIssue(upgrade);
@@ -5042,6 +5212,9 @@ public final class OperationsService {
         }
         try {
             var credentials = secrets(target);
+            // Guard before stop. A migration also parks the stopped services below.
+            if (bool(task, "dataChanged"))
+                execution.holdBeforeAbort(target, credentials, line -> appendLog(id, line));
             execution.service(target, credentials, false, true, line -> appendLog(id, line));
             if ("migrate".equals(text(task, "kind")))
                 execution.holdMigrationServices(target, credentials, line -> appendLog(id, line));
@@ -5328,6 +5501,11 @@ public final class OperationsService {
                 if (stopped && !checkDatabaseState && ComposeManager.isManagedEnterprise(actual)) {
                     check = "核对应用和配套服务停止状态";
                     execution.verifyServicesStopped(actual, inspected.credentials());
+                }
+                if (stopped && bool(task, "dataChanged") && text(task, "targetId").equals(text(endpoint, "id"))
+                        && ABORT_ACCEPTANCE_STAGE.equals(text(task, "interruptedStage"))) {
+                    check = "核对目标自启保护";
+                    execution.verifyWriteHold(actual, inspected.credentials());
                 }
                 var observation = obj(
                                 "instanceId",
@@ -5943,7 +6121,14 @@ public final class OperationsService {
                     task.put("targetInstanceSnapshot", instance);
                 }
                 clearHealthReport(instance);
-                store.saveInstanceAndTask(instance, task);
+                if (completesSameHostMigration(task)) {
+                    String sourceId = required(task, "instanceId");
+                    var paused = allPlans().stream().filter(plan -> sourceId.equals(plan.get("instanceId"))
+                            && pausePlan(plan)).toList();
+                    if (!paused.isEmpty())
+                        appendLog(task, "原 V2 的 " + paused.size() + " 个计划已暂停。需要继续时，请在备份计划或定时巡检中确认复制到 V3。");
+                    store.saveAcceptedMigration(instance, task, paused);
+                } else store.saveInstanceAndTask(instance, task);
                 return;
             }
         } catch (Exception error) {
@@ -6573,8 +6758,39 @@ public final class OperationsService {
         var instance = store.get("instances", instanceId);
         requireManagementMode(instance);
         if (vacant(instance)) throw bad("该服务器尚未安装 DataEase，不能创建计划。");
+        if (id != null && !instanceId.equals(text(previous, "instanceId")))
+            throw conflict("不能更换已有计划的实例。请为目标实例新建计划。");
+        var archived = archivedSources();
+        if (archived.containsKey(instanceId) && (!values.containsKey("enabled") || bool(values, "enabled")))
+            throw conflict("原 V2 已迁移。请确认将计划复制到 V3，或为其他实例新建计划。");
+        String copyId = text(input, "copyFromPlanId");
+        if (!copyId.isBlank()) {
+            if (id != null) throw bad("复制计划时请新建计划。");
+            var from = store.get(planCollection(values), copyId);
+            if (!instanceId.equals(archived.get(text(from, "instanceId"))) || bool(from, "enabled")
+                    || !input.containsKey("instanceRevision") || number(input, "instanceRevision") != number(instance, "revision"))
+                throw conflict("迁移目标或原计划已变化，请刷新后重新确认。");
+            if (store.list(planCollection(values)).stream().anyMatch(existing ->
+                    copyId.equals(existing.get("copyFromPlanId")) && instance.get("id").equals(existing.get("instanceId"))))
+                throw conflict("已复制到 V3，请直接修改 V3 计划。");
+            // Copy the paused plan, not client defaults. Only the fields shown as
+            // editable in the confirmation dialog may change on the new deployment.
+            for (String field : List.of("scope", "frequency", "dayOfWeek", "weekDay", "consistent", "includeImages")) {
+                if (from.containsKey(field)) values.put(field, from.get(field));
+                else values.remove(field);
+            }
+            // Ignore the client's default includeImages=false. Only an explicit
+            // confirmation may exclude images from a legacy backup plan.
+            if (kind.equals("backup") && Boolean.TRUE.equals(input.get("copyWithoutImages")))
+                values.put("includeImages", false);
+            for (String field : List.of("time", "retention"))
+                if (!values.containsKey(field)) values.put(field, from.get(field));
+        }
         String scope = kind.equals("backup") ? text(values, "scope") : "健康检查";
         if (kind.equals("backup") && !SCOPES.contains(scope)) throw bad("备份范围无效。");
+        boolean enabled = !values.containsKey("enabled") || bool(values, "enabled");
+        if (enabled && kind.equals("backup") && bool(values, "includeImages"))
+            throw bad("无法启用计划。请取消打包容器镜像，或保持暂停并保留原设置。");
         String time = required(values, "time");
         try {
             if (!time.matches("\\d{2}:\\d{2}")) throw new IllegalArgumentException();
@@ -6617,7 +6833,7 @@ public final class OperationsService {
                         "retention",
                         retention,
                         "enabled",
-                        !values.containsKey("enabled") || bool(values, "enabled"),
+                        enabled,
                         "consistent",
                         text(values, "consistent").equals("online") ? "online" : "pause",
                         "includeImages",
@@ -6631,7 +6847,8 @@ public final class OperationsService {
             plan.put("nextRunAt", unchanged ? previous.get("nextRunAt") :
                     nextPlanRun(plan, LocalDateTime.now(PLAN_ZONE)).toString());
         }
-        for (String key : List.of("lastScheduledFor", "lastRunAt", "lastTaskId", "lastError", "lastMissedFor", "submitting"))
+        if (!copyId.isBlank()) plan.put("copyFromPlanId", copyId);
+        for (String key : List.of("lastScheduledFor", "lastRunAt", "lastTaskId", "lastError", "lastMissedFor", "submitting", "copyFromPlanId"))
             if (previous.containsKey(key)) plan.put(key, previous.get(key));
         return publicRecord(store.put(planCollection(plan), text(plan, "id"), plan));
     }
@@ -6648,7 +6865,15 @@ public final class OperationsService {
         return "check".equals(text(plan, "kind")) ? "healthPlans" : "plans";
     }
 
+    private boolean archivedPlan(Map<String,Object> plan) {
+        String owner = text(plan, "instanceId");
+        return store.find("instances", owner).filter(instance -> bool(instance, "migrationDatabaseStopped"))
+                .isPresent() && archivedSources().containsKey(owner);
+    }
+
     private void requireCurrentPlan(Map<String, Object> plan) {
+        if (plan != null && archivedPlan(plan))
+            throw conflict("原 V2 已迁移，不能再执行原计划。");
         if (plan != null && store.find(planCollection(plan), text(plan, "id")).filter(plan::equals).isEmpty())
             throw conflict("计划在提交前已修改、暂停或删除，本次没有创建任务。");
         if (plan != null && "plans".equals(planCollection(plan)))
@@ -6676,11 +6901,21 @@ public final class OperationsService {
         return plans;
     }
 
+    private static boolean pausePlan(Map<String,Object> plan) {
+        if (!bool(plan, "enabled")) return false;
+        plan.put("enabled", false);
+        plan.remove("nextRunAt");
+        return true;
+    }
+
     private void recoverPlanSubmissions() {
+        var plans = allPlans();
+        if (plans.isEmpty()) return;
+        var archived = archivedSources();
         var current = LocalDateTime.now(PLAN_ZONE).withSecond(0).withNano(0);
         List<Map<String, Object>> submissions = null;
-        for (var plan : allPlans()) {
-            boolean changed = false;
+        for (var plan : plans) {
+            boolean changed = archived.containsKey(text(plan, "instanceId")) && pausePlan(plan);
             if (bool(plan, "submitting")) {
                 if (submissions == null) submissions = store.taskIndex();
                 var submitted = submissions.stream().filter(task -> {
@@ -6729,6 +6964,21 @@ public final class OperationsService {
             synchronized (this) {
                 var latest = store.find(planCollection(plan), text(plan, "id")).orElse(null);
                 if (!plan.equals(latest)) continue;
+                if (archivedPlan(latest)) {
+                    pausePlan(latest);
+                    store.put(planCollection(latest), text(latest, "id"), latest);
+                    continue;
+                }
+                if ("plans".equals(planCollection(latest)) && bool(latest, "includeImages")) {
+                    // Never silently reduce backup coverage or stop an application for an invalid plan.
+                    pausePlan(latest);
+                    latest.put("lastScheduledFor", due.toString());
+                    latest.remove("lastTaskId");
+                    latest.put("lastError", "计划已暂停。当前不支持打包容器镜像，请修改计划并另行保留离线包。");
+                    store.put("plans", text(latest, "id"), latest);
+                    platformLogs.publish(PlatformLogs.Level.WARN, "定时计划", text(latest, "lastError"), text(latest, "id"));
+                    continue;
+                }
                 if (minute.toString().equals(latest.get("lastScheduledFor"))) {
                     latest.put("nextRunAt", nextPlanRun(plan, minute).toString());
                     store.put(planCollection(plan), text(plan, "id"), latest);
@@ -7656,8 +7906,12 @@ public final class OperationsService {
             command.put("sourceRevision", number(request, "sourceRevision"));
             if (registered) command.put("instanceRevision", number(request, "instanceRevision"));
         }
-        if (kind.equals("migrate") && text(command, "sourceId").isBlank())
-            throw bad("请明确选择 V2 源实例。");
+        if (kind.equals("migrate")) {
+            if (text(command, "sourceId").isBlank()) throw bad("请明确选择 V2 源实例。");
+            // A migration cannot grant a new purpose through restore-only request fields.
+            command.remove("restorePurpose");
+            command.remove("purpose");
+        }
         if (sameHostMigration(command)) {
             if (!text(command, "targetId").isBlank() || text(command, "packageId").isBlank())
                 throw bad("同机新建 V3 需要选择离线安装包。");
@@ -7668,8 +7922,11 @@ public final class OperationsService {
                 throw bad("请先在 V2 实例详情的「维护环境组成」中补全实例名称和环境标识。");
             var requested = map(command, "config");
             var config = obj("name", name, "environment", environment);
+            if (migrationFromRehearsal(source, newestTasks())) config.put("environmentPurpose", "rehearsal");
             for (String key : List.of("path", "port"))
                 if (requested.containsKey(key)) config.put(key, requested.get(key));
+            if (!requested.containsKey("port")) config.put("port", "19080".equals(text(source, "port")) ? 19081 : 19080);
+            if (!validMigrationPort(text(config, "port"))) throw bad("V3 端口须为 1 到 65535 之间的整数。");
             command.put("config", config);
         }
         if (Set.of("upgrade", "backup", "check", "service", "plugin", "automation").contains(kind)
@@ -8482,6 +8739,7 @@ public final class OperationsService {
                                                 "peerproject", "peerdirectory",
                                                 "deploymentid",
                                                 "stagedmysqlcontainer",
+                                                "rebuildmysqlcontainer",
                                                 "internalpath",
                                                 "contentroot",
                                                 "packagefilestate", "verifiedfilestate",
@@ -8506,7 +8764,7 @@ public final class OperationsService {
         var result = cleanConfig(input);
         // A client may select a business entry, but cannot attest to host, service or database identity.
         result.keySet().removeAll(Set.of("readOnlyReason", "environmentPurpose", "databaseIdentity", "databaseRouteVerified",
-                "hostIdentity", "hostFingerprint", "privateMysql", "mysqlContainerIp", "mysqlPublication", "businessPorts",
+                "hostIdentity", "hostFingerprint", "privateMysql", "mysqlContainerIp", "mysqlPublication", "businessPorts", "applicationTargetPort",
                 "managedServiceCount", "auxiliaryServices", "supportedDeployment", "nativeInstallation",
                 "composeProject", "composeFiles", "composeFile", "applicationService", "databaseService", "reportedVersionImage"));
         return result;
@@ -8563,6 +8821,7 @@ public final class OperationsService {
                         "reportedVersionImage",
                         "mysqlContainerIp",
                         "businessPorts",
+                        "applicationTargetPort",
                         "businessProxy",
                         "mysqlPublication",
                         "privateMysql",

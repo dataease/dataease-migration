@@ -393,6 +393,9 @@ public class ComposeManager {
         }
         i.put("status", running ? "运行中" : "已停止");
         // The registered port is a preference, not proof that Compose still publishes it.
+        // Keep non-standard application mappings separate from the 8100
+        // mappings eligible for a same-host port takeover.
+        i.remove("applicationTargetPort");
         if (!enterprise)
             i.put("businessPorts", businessPorts(appCfg, "8100"));
         if (enterprise) {
@@ -410,7 +413,11 @@ public class ComposeManager {
                 i.remove("port");
             }
         } else if (appCfg.get("ports") instanceof List<?> ports && !ports.isEmpty()) {
-            i.put("port", publishedBusinessPort(ports, "8100", false).get("published").toString());
+            var mapping = publishedBusinessPort(ports, "8100", false);
+            i.put("port", mapping.get("published").toString());
+            String internal = text(mapping, "target", "");
+            if (internal.matches("[1-9][0-9]{0,4}") && Integer.parseInt(internal) <= 65535)
+                i.put("applicationTargetPort", internal);
         } else if (!i.containsKey("port")) {
             throw OperationDiagnostic.failure("识别 DataEase 业务端口", "读取应用的 Compose 端口映射",
                     "应用没有发布业务端口，也未识别到企业版 APISIX 网关。",
@@ -1242,6 +1249,22 @@ public class ComposeManager {
         bootPolicy(i, c, hold ? "hold" : "resume", "", log);
     }
 
+    // Unlike an ordinary manual stop, a destructive write also needs to pin
+    // the application containers on native and locally managed installations.
+    void holdForWrite(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        bootPolicy(i, c, "write", "", log);
+    }
+
+    void holdBeforeAbort(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        bootPolicy(i, c, "guard-stop", "", log);
+    }
+
+    void verifyWriteHold(Map<String, Object> i, Map<String, String> c) throws Exception {
+        if (bootPolicy(i, c, "check-write", "", ignored -> {}))
+            throw OperationDiagnostic.failure("现场核查", "核对目标自启保护", "应用或配套服务仍可能随主机启动。",
+                    "请核对该部署的容器重启策略和 dataease.service，暂停自启后再核查。无需停止 MySQL。");
+    }
+
     boolean migrationBootPending(Map<String, Object> i, Map<String, String> c, boolean source,
             boolean databaseOnly) throws Exception {
         String action = !source ? "check-retired" : databaseOnly ? "check-db" : "check-source";
@@ -1250,7 +1273,7 @@ public class ComposeManager {
 
     private boolean bootPolicy(Map<String, Object> i, Map<String, String> c, String action,
             String successor, Consumer<String> log) throws Exception {
-        boolean hold = Set.of("hold", "park", "retire").contains(action);
+        boolean hold = Set.of("hold", "write", "guard-stop", "rearm", "park", "retire").contains(action);
         String project = text(i, "composeProject", "");
         if (!project.matches("[a-z0-9][a-z0-9_-]*")) throw new IllegalArgumentException("无法核对实例的 Compose 项目。");
         try (var script = ComposeManager.class.getResourceAsStream("/operations/managed-boot.sh")) {
@@ -1262,6 +1285,7 @@ public class ComposeManager {
                     + " " + quote(successor.isEmpty() ? "" : path(successor)) + (managedLocal(i) ? " local" : " host")
                     + (isManagedEnterprise(i) ? " enterprise" : " standard");
             String result = host.capture(i, c, command).strip();
+            if ("rearm".equals(action) && result.isEmpty()) return false;
             if (action.startsWith("check-")) {
                 if ("pending".equals(result)) return true;
                 if (result.isEmpty()) return false;
@@ -1271,7 +1295,7 @@ public class ComposeManager {
             if (hold && "held".equals(result)) log.accept(name + " 已暂停开机自启，重启服务器后仍保持停服。");
             else if (!hold && "restored".equals(result)) log.accept(name + " 已恢复停服前的开机启动设置。");
             else if (hold && "containers".equals(result)) log.accept(name + " 已核对容器重启策略。主机自启不由平台管理，请核对主机配置。");
-            else if (hold && "unmanaged".equals(result)) log.accept(name + " 的开机启动由主机管理，请核对自启设置。");
+            else if ("hold".equals(action) && "unmanaged".equals(result)) log.accept(name + " 的开机启动由主机管理，请核对自启设置。");
             else if (hold || !result.isEmpty()) throw new IllegalStateException("未确认实例的开机启动设置。");
             return false;
         } catch (CommandFailure failure) {
@@ -1282,23 +1306,37 @@ public class ComposeManager {
         }
     }
 
-    private void stopAfterFailedStart(Map<String, Object> i, Map<String, String> c, Consumer<String> log,
+    void stopAfterFailedStart(Map<String, Object> i, Map<String, String> c, Consumer<String> log,
             Exception failure) {
         if (uncertainCompletion(failure)) return;
         try {
             stop(i, c, log);
+            bootPolicy(i, c, "rearm", "", log);
         } catch (Exception stopFailure) {
             failure.addSuppressed(stopFailure);
             var detail = OperationDiagnostic.find(stopFailure);
-            log.accept("未能确认应用已停止。" + (detail == null ? "请核对应用及配套容器状态。" : detail.logMessage()));
+            log.accept("未能确认应用停服和自启保护状态。" + (detail == null ? "请核对应用及配套容器状态。" : detail.logMessage()));
         }
     }
 
     void verifyStopped(Map<String, Object> i, Map<String, String> c) throws Exception {
-        var running = applicationStates(i, c);
-        if (running.containsValue(true))
+        verifyStopped(i, c, Set.of());
+    }
+
+    // After a Docker restart the gateway and screenshot service can be up before MySQL.
+    // Only a manual start may reuse them. Keep application and sync workers stopped.
+    void verifyBeforeDatabaseStart(Map<String, Object> i, Map<String, String> c) throws Exception {
+        if (isManagedEnterprise(i) && "dataease".equals(i.get("applicationService")))
+            verifyStopped(i, c, Set.of("api", "etcd", "apisix"));
+        else verifyStopped(i, c);
+    }
+
+    private void verifyStopped(Map<String, Object> i, Map<String, String> c, Set<String> allowed) throws Exception {
+        var states = applicationStates(i, c);
+        var running = states.keySet().stream().filter(states::get).filter(name -> !allowed.contains(name)).toList();
+        if (!running.isEmpty())
             throw OperationDiagnostic.failure("核对停服状态", "应用与配套服务",
-                    "服务仍在运行：" + String.join("、", running.keySet().stream().filter(running::get).toList()),
+                    "服务仍在运行：" + String.join("、", running),
                     "请停止上述服务，再重新核查。");
     }
 
@@ -1526,8 +1564,12 @@ public class ComposeManager {
                         && "/opt/apps/deops-isolation-guard.jar".equals(mount.get("Destination")));
     }
 
-    @SuppressWarnings("unchecked")
     public void startGuarded(Map<String, Object> i, Map<String, String> c, Consumer<String> log) throws Exception {
+        startGuarded(i, c, log, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    void startGuarded(Map<String, Object> i, Map<String, String> c, Consumer<String> log, boolean resumeBoot) throws Exception {
         if (!supportedDeployment(i) && !managedExternal(i))
             throw new IllegalArgumentException(deploymentIssue(i));
         var cfg = config(i, c);
@@ -1592,7 +1634,7 @@ public class ComposeManager {
                 host.run(i, c, "if grep -Fq '.ops-runtime/cli-open' " + quote(home + "/bin/dectl")
                         + "; then umask 077; touch -- " + quote(home + "/.ops-runtime/cli-open") + "; fi", line -> {});
             }
-            managedBoot(i, c, false, log);
+            if (resumeBoot) managedBoot(i, c, false, log);
             log.accept("已核对业务端口 " + text(i, "port", "") + "，自动任务保持暂停。");
         } catch (Exception failure) {
             stopAfterFailedStart(i, c, log, failure);
@@ -1628,7 +1670,9 @@ public class ComposeManager {
     }
 
     private static String publishedAddress(Map<String, Object> instance, Map<?, ?> published) {
-        String target = isManagedEnterprise(instance) ? "9080/tcp" : managedCommunity(instance) ? "8100/tcp" : "";
+        String application = text(instance, "applicationTargetPort", "");
+        String target = isManagedEnterprise(instance) ? "9080/tcp"
+                : !application.isBlank() ? application + "/tcp" : managedCommunity(instance) ? "8100/tcp" : "";
         for (var entry : published.entrySet()) {
             if (!target.isEmpty() && !target.equals(entry.getKey())) continue;
             if (!(entry.getValue() instanceof List<?> bindings)) continue;
@@ -1669,6 +1713,25 @@ public class ComposeManager {
             else if ("8100".equals(target)) return List.of(); // An ephemeral mapping cannot be handed back.
         }
         return List.copyOf(choices);
+    }
+
+    /** Read-only cross-host recovery uses the same mapping as registration. */
+    public static boolean matchesRegisteredPort(Map<String,Object> snapshot, Map<String,Object> observed) {
+        String port = text(snapshot, "port", "");
+        if (port.isBlank() || !port.equals(text(observed, "port", ""))) return false;
+        boolean listed = observed.get("businessPorts") instanceof List<?> ports && ports.contains(port);
+        if (isManagedEnterprise(observed))
+            return listed || Boolean.TRUE.equals(observed.get("businessProxy"))
+                    && Boolean.TRUE.equals(snapshot.get("businessProxy"));
+        String actual = text(observed, "applicationTargetPort", "");
+        String expected = text(snapshot, "applicationTargetPort", "");
+        // Older registrations recorded only standard mappings in businessPorts.
+        if (expected.isBlank() && snapshot.get("businessPorts") instanceof List<?> prior) {
+            if (prior.contains(port)) expected = "8100";
+            else if (listed || "8100".equals(actual)) return false;
+        }
+        if (actual.isBlank()) return listed && (expected.isBlank() || "8100".equals(expected));
+        return (expected.isBlank() || expected.equals(actual)) && (listed || !"8100".equals(actual));
     }
 
     public static void requireMigrationPort(Map<String, Object> observed) {

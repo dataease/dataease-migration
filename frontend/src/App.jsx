@@ -695,6 +695,27 @@ export default function App() {
       </>
     );
   const current = menus.find((item) => item[0] === page) || menus[0];
+  const planOwner = (plan) => state.instances.find((item) => item.id === (plan.instanceId || plan.sourceId));
+  const planActions = (plan, table = false) => {
+    const owner = planOwner(plan);
+    const destination = state.instances.find((item) => item.id === owner?.archivedByMigrationTo);
+    const plans = plan.kind === "check" ? state.healthPlans : state.plans;
+    const copied = destination && plans.some((item) => item.copyFromPlanId === plan.id && item.instanceId === destination.id);
+    const action = (title, onClick) => table
+      ? <button className="link" onClick={onClick}>{title}</button>
+      : <Button small onClick={onClick}>{title}</Button>;
+    return <>
+      {destination ? copied ? <small>已复制到 V3</small>
+        : action("复制到 V3", () => setDialog({ type: "plan", item: plan, destination }))
+        : <>
+          {action(plan.enabled ? "暂停" : "启用", () => !plan.enabled && needsImageChange(plan)
+            ? setDialog({ type: "plan", item: plan, enable: true })
+            : invoke(() => put(`/plans/${plan.id}`, { enabled: !plan.enabled })))}
+          {action("修改", () => setDialog({ type: "plan", item: plan }))}
+        </>}
+      {action("删除", () => setDialog({ type: "delete-plan", item: plan }))}
+    </>;
+  };
   const currentInstances = state.instances.filter((item) => !item.archivedByMigrationTo);
   const deployedInstances = currentInstances.filter((item) => !uninstalled(item));
   const runningCount = deployedInstances.filter((item) => item.status === "运行中").length;
@@ -1120,57 +1141,23 @@ export default function App() {
                           {state.plans.map((plan) => (
                             <tr key={plan.id}>
                               <td>
-                                {plan.instanceName ||
-                                  state.instances.find(
-                                    (item) =>
-                                      item.id ===
-                                      (plan.instanceId || plan.sourceId),
-                                  )?.name}
+                                <PlanOwner plan={plan} instance={planOwner(plan)} />
                               </td>
                               <td>{plan.scope === "整体备份" && plan.consistent === "online" &&
                                 state.instances.find((item) => item.id === (plan.instanceId || plan.sourceId))?.deploymentAdapter === VENDOR_ENTERPRISE_ADAPTER
                                 ? "在线归档（仅供导出）" : plan.scope || plan.kind}</td>
                               <td>{planFrequency(plan)} {plan.time}<NextRun plan={plan} /></td>
                               <td>
-                                <Badge tone={plan.enabled ? "green" : "gray"}>
-                                  {plan.enabled ? "已启用" : "已暂停"}
-                                </Badge>
+                                {needsImageChange(plan) && plan.enabled ? <Badge tone="amber">需修改</Badge>
+                                  : <Badge tone={plan.enabled ? "green" : "gray"}>
+                                      {plan.enabled ? "已启用" : "已暂停"}
+                                    </Badge>}
                               </td>
                               <td><PlanRun plan={plan} tasks={state.tasks}
                                 onTask={(id) => setDialog({ type: "task", id })} /></td>
                               <td>
                                 <div className="table-actions">
-                                  <button
-                                    className="link"
-                                    onClick={() =>
-                                      invoke(() =>
-                                        put(`/plans/${plan.id}`, {
-                                          enabled: !plan.enabled,
-                                        }),
-                                      )
-                                    }
-                                  >
-                                    {plan.enabled ? "暂停" : "启用"}
-                                  </button>
-                                  <button
-                                    className="link"
-                                    onClick={() =>
-                                      setDialog({ type: "plan", item: plan })
-                                    }
-                                  >
-                                    修改
-                                  </button>
-                                  <button
-                                    className="link"
-                                    onClick={() =>
-                                      setDialog({
-                                        type: "delete-plan",
-                                        item: plan,
-                                      })
-                                    }
-                                  >
-                                    删除
-                                  </button>
+                                  {planActions(plan, true)}
                                 </div>
                               </td>
                             </tr>
@@ -2041,7 +2028,7 @@ export default function App() {
             state.healthPlans.map((plan) => (
               <div className="live-plan-row" key={plan.id}>
                 <div>
-                  <strong>{plan.instanceName}</strong>
+                  <PlanOwner plan={plan} instance={planOwner(plan)} />
                   <p>
                     {planFrequency(plan)} {plan.time} · {plan.enabled ? "已启用" : "已暂停"}
                   </p>
@@ -2049,30 +2036,7 @@ export default function App() {
                   {(plan.lastScheduledFor || plan.lastRunAt || plan.lastError || plan.lastTaskId) &&
                     <PlanRun plan={plan} tasks={state.tasks} onTask={(id) => setDialog({ type: "task", id })} />}
                 </div>
-                <Button
-                  small
-                  onClick={() =>
-                    invoke(() =>
-                      put(`/plans/${plan.id}`, {
-                        enabled: !plan.enabled,
-                      }),
-                    )
-                  }
-                >
-                  {plan.enabled ? "暂停" : "启用"}
-                </Button>
-                <Button
-                  small
-                  onClick={() => setDialog({ type: "plan", item: plan })}
-                >
-                  修改
-                </Button>
-                <Button
-                  small
-                  onClick={() => setDialog({ type: "delete-plan", item: plan })}
-                >
-                  删除
-                </Button>
+                {planActions(plan)}
               </div>
             ))
           ) : (
@@ -2090,6 +2054,8 @@ export default function App() {
       {dialog?.type === "plan" && (
         <PlanDialog
           plan={dialog.item}
+          enable={dialog.enable}
+          destination={dialog.destination}
           onClose={() => setDialog(null)}
           onSaved={saved}
         />
@@ -2480,7 +2446,12 @@ function planFrequency(plan) {
   return day ? `每${day}` : "每周";
 }
 
+function needsImageChange(plan) {
+  return plan.kind !== "check" && plan.includeImages === true;
+}
+
 function NextRun({ plan }) {
+  if (needsImageChange(plan) && plan.enabled) return <small>不支持打包容器镜像</small>;
   return plan.enabled && plan.nextRunAt ? <small>下次 {plan.nextRunAt.replace("T", " ")}（北京时间）</small> : null;
 }
 
@@ -2494,13 +2465,21 @@ function PlanRun({ plan, tasks, onTask }) {
   </>;
 }
 
-function PlanDialog({ plan, onClose, onSaved }) {
-  const [value, setValue] = useState(plan),
+function PlanOwner({ plan, instance }) {
+  return <>
+    <strong>{instance?.name || plan.instanceName}</strong>
+    {instance && <small className="plan-deployment">{instance.version} · {instance.archivedByMigrationTo ? "已迁移" : statusLabel(instance.status)}</small>}
+  </>;
+}
+
+function PlanDialog({ plan, destination, enable, onClose, onSaved }) {
+  const changeImages = needsImageChange(plan);
+  const [value, setValue] = useState(destination || enable ? { ...plan, enabled: true } : plan),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   return (
     <Modal
-      title={plan.kind === "check" ? "修改巡检计划" : "修改备份计划"}
+      title={destination ? "复制计划到 V3" : plan.kind === "check" ? "修改巡检计划" : "修改备份计划"}
       helpTopic={plan.kind === "check" ? "health" : "backups"}
       onClose={onClose}
       busy={busy}
@@ -2515,9 +2494,23 @@ function PlanDialog({ plan, onClose, onSaved }) {
               try {
                 setBusy(true);
                 setError("");
-                const changes = Object.fromEntries(["time", "retention", "enabled"]
-                  .filter((key) => value[key] !== plan[key]).map((key) => [key, value[key]]));
-                await put(`/plans/${plan.id}`, changes);
+                if (destination) {
+                  await post("/plans", {
+                    copyFromPlanId: plan.id, instanceId: destination.id, instanceRevision: destination.revision,
+                    kind: plan.kind, scope: plan.scope, consistent: plan.consistent, includeImages: plan.includeImages,
+                    ...(changeImages && value.enabled && { copyWithoutImages: true }),
+                    frequency: plan.frequency, dayOfWeek: plan.dayOfWeek,
+                    time: value.time, retention: value.retention, enabled: value.enabled,
+                  });
+                } else {
+                  const changes = Object.fromEntries(["time", "retention", "enabled"]
+                    .filter((key) => value[key] !== plan[key]).map((key) => [key, value[key]]));
+                  if (changeImages && value.enabled) {
+                    changes.includeImages = false;
+                    changes.enabled = true;
+                  }
+                  await put(`/plans/${plan.id}`, changes);
+                }
                 await onSaved();
               } catch (error) {
                 setError(error);
@@ -2526,11 +2519,12 @@ function PlanDialog({ plan, onClose, onSaved }) {
               }
             }}
           >
-            保存计划
+            {destination ? "确认复制" : "保存计划"}
           </Button>
         </>
       }
     >
+      {destination && <Notice>将为 {destination.name}（{destination.version} · {destination.host}）新建{plan.kind === "check" ? "巡检" : plan.scope}计划。原 V2 计划保持暂停，历史记录和保留份数分开计算。</Notice>}
       <Field label={`${planFrequency(plan)}执行时间（北京时间）`}>
         <TimeSelect
           label="计划执行时间"
@@ -2550,11 +2544,18 @@ function PlanDialog({ plan, onClose, onSaved }) {
           }
         />
       )}
+      {changeImages && (
+        <Notice tone="amber">
+          旧计划要求打包容器镜像，当前不支持。{value.enabled
+            ? `确认${destination ? "复制" : "保存"}后，${destination ? "V3 " : ""}计划将不再打包镜像。请另行保留对应版本的离线包。`
+            : "保持暂停可保留原设置。"}
+        </Notice>
+      )}
       <Check
         checked={value.enabled}
         onChange={(enabled) => setValue({ ...value, enabled })}
       >
-        启用计划
+        {changeImages ? "启用计划（不含容器镜像）" : "启用计划"}
       </Check>
       <ErrorNotice error={error} />
     </Modal>
