@@ -11,6 +11,7 @@ import java.nio.file.*;
 import java.sql.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /** Uses the application's permission/license checks and verifies its persisted registration. */
@@ -38,14 +39,13 @@ final class PluginInstaller {
             throws Exception {
         Map<String, Object> verified = compatible(plugin, i);
         prefix(prefix);
-        if (registered(i, c, text(verified, "module", "")) != null)
-            throw new IllegalArgumentException("此模块已在目标登记；请使用DataEase自身的插件更新流程");
+        requireFirstInstall(i, c, verified);
         checkPluginStorage(i, c, media.getPath(plugin));
         try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
             String session = session(transport, prefix, operationCredentials);
             requireLicense(transport, prefix, session);
             JsonNode rows =
-                    request(transport, prefix, "/plugin/query", session, null, null);
+                    query(transport, prefix, session);
             if (!rows.isArray()) throw new IllegalArgumentException("目标插件查询接口返回格式不受支持");
         }
     }
@@ -62,12 +62,9 @@ final class PluginInstaller {
         Map<String, Object> verified = compatible(plugin, i);
         Path jar = media.getPath(plugin);
         String module = text(verified, "module", ""), version = text(verified, "version", "");
-        String filename = module + "-" + version.replaceAll("[^A-Za-z0-9._-]", "_") + ".jar";
-        if (registered(i, c, module) != null) throw new IllegalArgumentException("插件模块已存在，已阻止覆盖安装");
+        String filename = requireFirstInstall(i, c, verified);
         String file = path(text(i, "path", "")) + "/data/plugin/" + filename;
-        if (!host.capture(i, c, "if [ -e " + quote(file) + " ]; then printf yes; fi").isBlank())
-            throw new IllegalArgumentException("目标存在同名插件文件，请先在DataEase核对其归属");
-        boolean submitted = false;
+        var submitted = new AtomicBoolean();
         try (var transport = new ContainerApplicationHttp(host, compose, i, c)) {
             long deadline = System.nanoTime() + Duration.ofMinutes(3).toNanos();
             String session;
@@ -75,20 +72,25 @@ final class PluginInstaller {
                 try {
                     session = session(transport, prefix, operationCredentials);
                     requireLicense(transport, prefix, session);
-                    request(transport, prefix, "/plugin/query", session, null, null);
+                    if (!query(transport, prefix, session).isArray())
+                        throw new IllegalArgumentException("目标插件查询接口返回格式不受支持");
                     break;
                 } catch (SocketException | ApiUnavailable unavailable) {
                     if (System.nanoTime() >= deadline) throw unavailable;
                     Thread.sleep(1000);
                 }
             }
-            // Storage can change during the protection backup and restart.
-            checkPluginStorage(i, c, jar);
-            beforeWrite.run();
-            submitted = true;
-            request(transport, prefix, "/plugin/install", session, jar, filename);
+            // Staging in the private bridge directory does not change DataEase.
+            // Recheck the real destination immediately before invoking the API.
+            var response = transport.upload(prefix(prefix) + "/plugin/install", session, jar, filename, () -> {
+                checkPluginStorage(i, c, jar);
+                requireFirstInstall(i, c, verified);
+                beforeWrite.run();
+                submitted.set(true);
+            });
+            checkResponse(response, true);
             JsonNode rows =
-                    request(transport, prefix, "/plugin/query", session, null, null);
+                    query(transport, prefix, session);
             Map<String, Object> record = registered(i, c, module);
             if (record == null
                     || !version.equals(record.get("version"))
@@ -114,7 +116,7 @@ final class PluginInstaller {
             if (!digest.equals(verified.get("sha256")))
                 throw new IllegalStateException("安装后的插件文件摘要不一致");
         } catch (IOException failure) {
-            if (!submitted) throw failure;
+            if (!submitted.get()) throw failure;
             SocketException unknown = new SocketException("DataEase插件接口连接中断，安装结果尚未确认");
             unknown.initCause(failure);
             throw unknown;
@@ -129,6 +131,24 @@ final class PluginInstaller {
                 verified.get("sha256"),
                 "registrationVerified",
                 true);
+    }
+
+    private String requireFirstInstall(Map<String, Object> instance, Map<String, String> credentials,
+            Map<String, Object> plugin) throws Exception {
+        String module = text(plugin, "module", "");
+        if (registered(instance, credentials, module) != null)
+            throw new IllegalArgumentException("该插件已安装。请在目标 DataEase 的插件管理中更新。");
+        String filename = module + "-" + text(plugin, "version", "").replaceAll("[^A-Za-z0-9._-]", "_") + ".jar";
+        String data = path(text(instance, "path", "")) + "/data";
+        String result = host.capture(instance, credentials, "dir=" + quote(data) + "; file=" + quote(data + "/plugin/" + filename)
+                + "; if [ ! -x \"$dir\" ] || [ -L \"$dir/plugin\" ]"
+                + " || { [ -e \"$dir/plugin\" ] && { [ ! -d \"$dir/plugin\" ] || [ ! -x \"$dir/plugin\" ]; }; };"
+                + " then printf unknown; elif [ -e \"$file\" ] || [ -L \"$file\" ]; then printf exists; else printf absent; fi").strip();
+        if ("exists".equals(result))
+            throw new IllegalArgumentException("目标插件目录已有同名文件。请先在目标 DataEase 核对插件状态。");
+        if (!"absent".equals(result))
+            throw new IllegalArgumentException("无法确认目标插件文件是否存在。请检查 data/plugin 目录及运维账号的访问权限。");
+        return filename;
     }
 
     private void checkPluginStorage(Map<String, Object> instance, Map<String, String> credentials, Path jar)
@@ -187,17 +207,12 @@ final class PluginInstaller {
         return "";
     }
 
-    private JsonNode request(
-            ContainerApplicationHttp transport,
-            String prefix,
-            String route,
-            String token,
-            Path upload,
-            String filename)
-            throws Exception {
-        var response =
-                transport.request(prefix(prefix) + route, token, upload, filename);
-        if (upload == null && Set.of(502, 503).contains(response.status()))
+    private JsonNode query(ContainerApplicationHttp transport, String prefix, String token) throws Exception {
+        return checkResponse(transport.request(prefix(prefix) + "/plugin/query", token, null, null), false);
+    }
+
+    private JsonNode checkResponse(ContainerApplicationHttp.Response response, boolean installing) throws Exception {
+        if (!installing && Set.of(502, 503).contains(response.status()))
             throw new ApiUnavailable();
         if (response.status() < 200 || response.status() >= 300) {
             String advice = switch (response.status()) {
@@ -205,13 +220,13 @@ final class PluginInstaller {
                 case 404 -> "请核对 API 前缀和目标版本的插件接口。";
                 case 413 -> "请求超过上传大小限制，请检查插件包大小及网关限制。";
                 case 502, 503, 504 -> "请检查 DataEase 服务及网关是否就绪。";
-                default -> upload == null ? "请检查目标应用日志中的插件查询错误。"
+                default -> !installing ? "请检查目标应用日志中的插件查询错误。"
                         : "请检查插件包兼容性、目标插件目录的空间和写入权限，并核对 DataEase 应用日志。";
             };
-            throw new IllegalArgumentException((upload == null ? "DataEase 插件查询" : "DataEase 插件安装")
+            throw new IllegalArgumentException((!installing ? "DataEase 插件查询" : "DataEase 插件安装")
                     + "失败（HTTP " + response.status() + "）。" + advice);
         }
-        if (response.body().length == 0 && upload != null) return json.nullNode();
+        if (response.body().length == 0 && installing) return json.nullNode();
         JsonNode result;
         try {
             result = json.readTree(response.body());
@@ -221,7 +236,7 @@ final class PluginInstaller {
         if (result == null) throw new IllegalArgumentException("DataEase插件接口返回空内容");
         if (result.isObject() && result.has("code")) {
             if (!result.path("code").isIntegralNumber() || result.path("code").intValue() != 0)
-                throw new IllegalArgumentException(upload == null ? "DataEase 插件查询失败，请核对授权及目标应用日志。"
+                throw new IllegalArgumentException(!installing ? "DataEase 插件查询失败，请核对授权及目标应用日志。"
                         : "DataEase 未确认插件安装成功，请核对插件兼容性、目录写入权限和应用日志。");
             return result.path("data");
         }

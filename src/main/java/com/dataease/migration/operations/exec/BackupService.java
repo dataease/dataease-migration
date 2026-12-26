@@ -353,7 +353,7 @@ public class BackupService {
             manifest.put("instanceId", i.get("id"));
             manifest.put("instanceName", i.get("name"));
             manifest.put("instanceSnapshot", snapshot(i));
-            if (restorable && i.containsKey("deploymentId"))
+            if (i.containsKey("deploymentId"))
                 manifest.put("deploymentId", i.get("deploymentId"));
             manifest.put("environmentConfig", i.getOrDefault("environmentConfig", Map.of()));
             manifest.put("recoveryPoint", Instant.now().toString());
@@ -703,6 +703,16 @@ public class BackupService {
         return sameDatabase ? "目标与备份来源共用数据库。请选择原登记或独立数据库。" : "";
     }
 
+    public static boolean rehearsalBackup(Map<String, Object> backup) {
+        return backup.get("instanceSnapshot") instanceof Map<?, ?> source
+                && ("rehearsal".equals(source.get("environmentPurpose")) || "演练".equals(source.get("tag")));
+    }
+
+    public static void requireRestorePurpose(Map<String, Object> backup, String purpose) {
+        if (rehearsalBackup(backup) && !"rehearsal".equals(purpose))
+            throw new IllegalArgumentException("这份备份来自演练实例，仅可用于恢复演练。故障恢复请选择业务实例的备份。");
+    }
+
     private void validateIdentity(
             Map<String, Object> manifest,
             Map<String, Object> target,
@@ -715,13 +725,10 @@ public class BackupService {
         boolean freshTarget = Boolean.TRUE.equals(target.get("freshRestoreTarget"));
         if (freshTarget && !"整体备份".equals(manifest.get("scope")))
             throw new IllegalArgumentException("目标服务器未安装 DataEase，请选择整体备份重建。");
-        boolean rehearsal =
-                "rehearsal"
-                        .equals(
-                                text(
-                                        target,
-                                        "restorePurpose",
-                                        text(target, "operationPurpose", "")));
+        String purpose = text(target, "restorePurpose", text(target, "operationPurpose", ""));
+        // The authenticated manifest, including after export/import, is authoritative.
+        requireRestorePurpose(manifest, purpose);
+        boolean rehearsal = "rehearsal".equals(purpose);
         Map<?, ?> snapshot = manifest.get("instanceSnapshot") instanceof Map<?, ?> s ? s : Map.of();
         boolean sameId = !freshTarget && Objects.equals(manifest.get("instanceId"), target.get("id"));
         if (!sameId && !freshTarget && !imported && !Boolean.TRUE.equals(target.get("restoreToExisting"))
@@ -729,7 +736,7 @@ public class BackupService {
             sameId = uniqueReadoption(manifest, store.list("instances"))
                     .filter(candidate -> target.get("id").equals(candidate.get("id"))).isPresent();
         String originalHost = text(snapshot, "hostIdentity", "");
-        if (rehearsal && !(sameId && "rehearsal".equals(snapshot.get("environmentPurpose")))
+        if (rehearsal && !(sameId && rehearsalBackup(manifest))
                 && matchesSourceHost(snapshot, target))
             throw new IllegalArgumentException("恢复演练不能使用来源主机，请选择另一台服务器。");
         if (ORIGINAL_ENTERPRISE.equals(mode)) {
@@ -787,7 +794,7 @@ public class BackupService {
                 && text(manifest, "databaseIdentity", "").equals(identity(target, credentials)))
             sameId = true;
 
-        if (rehearsal && sameId && !"rehearsal".equals(text(snapshot, "environmentPurpose", "")))
+        if (rehearsal && sameId && !rehearsalBackup(manifest))
             throw new IllegalArgumentException("恢复演练不能覆盖来源生产实例");
         if (text(target, "applicationService", "").isBlank())
             return; // The new host is rechecked after installation, before restore writes.

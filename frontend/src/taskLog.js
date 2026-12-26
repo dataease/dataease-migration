@@ -91,6 +91,10 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
       summary: "V2 恢复结果待确认，两端仍锁定。",
       action: "确认没有遗留命令或 SQL 后，点击「核查执行状态」。已恢复原状的服务无需停服。",
     };
+    if (task.checkMigrationLauncher) return {
+      summary: "同机迁移中断，需核对 dectl 和开机自启。",
+      action: "停止两端应用和配套服务，暂停自启，保持 MySQL 现状。确认原命令结束后点击「核查执行状态」。",
+    };
     if (task.checkReturnedPort) return {
       summary: task.temporaryPortSaved ? "V3 已退回临时端口，V2 恢复结果待确认。" : "端口切换中断，需要核对 V2 和 V3 的实际状态。",
       action: "确认原命令已结束，点击「核查执行状态」。无需停止已恢复的 V2。",
@@ -161,6 +165,13 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
   if (task.targetUnchanged && task.reconciliation?.status === "resolved")
     return { summary: task.error, action: task.canStartSource ? "如需恢复业务，点击「启动原 V2」。" : undefined };
   if (recoveryProgress) return { summary: recoveryProgress };
+  if (canRecover && task.kind === "migrate" && task.reconciliation?.status === "resolved"
+      && task.reconciliation.applicationChecks?.some(item => item.instanceId === task.targetId && item.migrationDatabaseStopped === true)) {
+    return {
+      summary: "现场核查时，V3 的 MySQL 已停止。",
+      action: "如需回退，保持两端应用停止，仅启动 V3 的 MySQL，再点击「还原目标保护备份」。",
+    };
+  }
   if (task.kind === "install" && task.installRollbackError) {
     return {
       summary: "安装回退未完成。" + task.installRollbackError,

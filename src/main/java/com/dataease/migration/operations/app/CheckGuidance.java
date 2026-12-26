@@ -182,8 +182,8 @@ final class CheckGuidance {
             if (detail.contains("登录") || detail.contains("admin 账号")) return null;
             if (detail.contains("授权"))
                 return new String[] {"manual", "", "", "在目标 DataEase 更新企业授权后重试。"};
-            if (detail.contains("已在目标登记"))
-                return new String[] {"manual", "", "", "请在目标 DataEase 的插件管理中更新已有插件。"};
+            if (detail.contains("已在目标登记") || detail.contains("该插件已安装") || detail.contains("插件模块已存在"))
+                return new String[] {"manual", "", "", "运维中心仅支持首次安装。请在目标 DataEase 的插件管理中更新已有插件。"};
             if (detail.contains("空间") || detail.contains("目录"))
                 return new String[] {"manual", "", "", "请检查目标插件目录的权限与可用空间。"};
         }

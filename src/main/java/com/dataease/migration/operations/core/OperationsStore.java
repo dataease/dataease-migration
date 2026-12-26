@@ -390,6 +390,9 @@ public final class OperationsStore {
                     for (var plan : list(collection))
                         if (id.equals(plan.get("instanceId"))) {
                             plan.put("enabled", false);
+                            plan.put("requiresRebind", true);
+                            plan.remove("nextRunAt");
+                            plan.remove("submitting");
                             put(collection, String.valueOf(plan.get("id")), plan);
                         }
                 put("tasks", String.valueOf(task.get("id")), task);

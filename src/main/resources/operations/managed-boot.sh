@@ -7,6 +7,19 @@ app=${5:-dataease} db=${6:-} successor=${7:-} location=${8:-host}
 unit=/etc/systemd/system/dataease.service
 state=.ops-runtime/boot-hold
 cd -- "$root"
+# During a launcher handback neither deployment may start at boot. Even a
+# customized unit we must never edit can still launch the global dectl.
+if [[ "$action" == check-pair ]]; then
+    if command -v systemctl >/dev/null || [[ -e "$unit" || -L "$unit" || -d /run/systemd/system ]]; then
+        boot=$(systemctl is-enabled dataease.service 2>/dev/null || true)
+        case "$boot" in
+            disabled|masked) ;;
+            not-found) [[ ! -e "$unit" && ! -L "$unit" ]] || { echo pending; exit 0; } ;;
+            *) echo pending; exit 0 ;;
+        esac
+    fi
+    action=check-write
+fi
 case "$action" in hold|write|guard-stop|rearm|park|retire|resume|resume-db|handoff|check-source|check-db|check-retired|check-write) ;; *) exit 1 ;; esac
 [[ "$(pwd -P)" == "$root" && ! -L .ops-runtime && ! -L "$state" ]] || exit 1
 [[ ! -e "$state" || -f "$state" ]] || exit 1

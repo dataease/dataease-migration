@@ -71,6 +71,9 @@ final class ExternalMySql {
             if (connection != null) try { connection.close(); } catch (SQLException ignored) {}
             if (failure instanceof SQLException sql) {
                 String reason = switch (sql.getErrorCode()) {
+                    case -1, 0 -> sql.getSQLState() != null && sql.getSQLState().startsWith("08")
+                            ? "运维中心无法连接外部 MySQL。请确认运维中心和目标服务器都能访问该地址和端口。"
+                            : "无法完成外部 MySQL 核验。请检查运维中心到数据库的连接和账号权限。";
                     case 1044, 1045, 1130 -> "外部 MySQL 拒绝访问，请检查账号、密码、来源地址授权和库权限。";
                     case 1049 -> "外部 MySQL 找不到该库。请先创建 utf8mb4 空库并授权。";
                     case 1193 -> "外部数据库缺少 MySQL 实例标识或系统参数，请使用 MySQL 8.x。";

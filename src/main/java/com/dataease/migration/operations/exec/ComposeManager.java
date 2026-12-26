@@ -1259,8 +1259,8 @@ public class ComposeManager {
         bootPolicy(i, c, "guard-stop", "", log);
     }
 
-    void verifyWriteHold(Map<String, Object> i, Map<String, String> c) throws Exception {
-        if (bootPolicy(i, c, "check-write", "", ignored -> {}))
+    void verifyWriteHold(Map<String, Object> i, Map<String, String> c, boolean bothStopped) throws Exception {
+        if (bootPolicy(i, c, bothStopped ? "check-pair" : "check-write", "", ignored -> {}))
             throw OperationDiagnostic.failure("现场核查", "核对目标自启保护", "应用或配套服务仍可能随主机启动。",
                     "请核对该部署的容器重启策略和 dataease.service，暂停自启后再核查。无需停止 MySQL。");
     }
