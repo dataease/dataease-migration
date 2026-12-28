@@ -560,10 +560,8 @@ final class OfflineComposeInstaller {
                     enterprise.forEach((name, image) -> expectedImages.put(name, image.get("reference")));
                     compose.validateVendorDeployment(config, credentials, expectedImages);
                     installVendorDectl(config, credentials, target);
-                } else if (config.containsKey("installClaim")) {
-                    compose.validateIndependentCommunity(config, credentials);
-                } else if (config.containsKey("sameHostSourceProject")) {
-                    host.run(config, credentials, "umask 077; mkdir -p -- " + quote(target + "/bin"), line -> {});
+                } else if (config.containsKey("installClaim") || config.containsKey("sameHostSourceProject")) {
+                    if (config.containsKey("installClaim")) compose.validateIndependentCommunity(config, credentials);
                     installVendorDectl(config, credentials, target);
                 }
             }
@@ -768,17 +766,23 @@ final class OfflineComposeInstaller {
 
     private void installVendorDectl(Map<String, Object> config, Map<String, String> credentials,
             String target) throws Exception {
-        boolean sameHost = config.containsKey("sameHostSourceProject");
-        boolean stale = !sameHost && compose.checkVendorDectlDestination(config, credentials);
+        // A second project always owns its directory command only, even if
+        // the neighbouring deployment was discovered without a registered peer.
+        boolean privateLauncher = config.containsKey("sameHostSourceProject")
+                || Boolean.TRUE.equals(config.get("independentInstall")) || config.containsKey("peerDirectory");
+        boolean stale = (!privateLauncher || config.containsKey("peerDirectory"))
+                && compose.checkVendorDectlDestination(config, credentials);
         String launcher = target + "/bin/dectl";
-        host.run(config, credentials, "umask 077; mkdir -p " + quote(target + "/.ops-runtime"), line -> {});
+        String bin = quote(target + "/bin"), runtime = quote(target + "/.ops-runtime");
+        host.run(config, credentials, "umask 077; test ! -L " + bin + " && test ! -L " + runtime
+                + " && mkdir -p -- " + bin + " " + runtime, line -> {});
         if (stale) uploadText(config, credentials, target, ".ops-runtime/dectl-link.bak", launcher + "\n");
-        if (config.containsKey("installClaim") && !stale && !config.containsKey("peerDirectory"))
+        if (config.containsKey("installClaim") && !privateLauncher && !stale)
             config.put("installDectl", true);
         updateVendorDectl(config, credentials, target);
         uploadText(config, credentials, target, ".ops-runtime/compose-project", text(config, "composeProject", "") + "\n");
         host.run(config, credentials, "chmod 700 " + quote(launcher)
-                + (sameHost || config.containsKey("peerDirectory") ? "" : HostCommands.managedLocal(config)
+                + (privateLauncher ? "" : HostCommands.managedLocal(config)
                         ? " && " + HostCommands.localDectl(target, stale ? "verify-link" : "link")
                         : stale ? " && test \"$(readlink -- /usr/local/bin/dectl)\" = " + quote(launcher)
                         : " && ln -s -- " + quote(launcher) + " /usr/local/bin/dectl"), line -> {});

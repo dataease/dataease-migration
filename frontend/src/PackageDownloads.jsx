@@ -113,7 +113,12 @@ export function OnlinePackageDialog({ defaultKind, onClose, onCreated, onUpload 
     catch (failure) { if (seq === generation.current) setError(failure); }
     finally { if (seq === generation.current) setLoading(false); }
   };
-  useEffect(() => { if (source === "market" && catalogue === null) load(); return () => { generation.current++; }; }, [source]);
+  useEffect(() => {
+    if (source === "market" && catalogue === null) load();
+    // Switching tabs invalidates the pending refresh, including its finally block.
+    else setLoading(false);
+    return () => { generation.current++; };
+  }, [source]);
   const selected = catalogue?.find((item) => item.id === appId), version = selected?.versions.find((item) => item.id === versionId);
   const note = version ? version.notes : selected?.notes;
   const notes = typeof note === "string" ? note.trim() : "";

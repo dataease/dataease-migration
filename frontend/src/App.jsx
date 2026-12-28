@@ -319,7 +319,7 @@ export default function App() {
   const active = (instance) => taskByInstance.has(instance.id);
   const needsRollback = (item) => item.requiresComponentRollback || item.canResumeV2Rollback;
   const removalBlock = (item) => item.portReturnTaskId ? "请先交还 V2 业务端口"
-    : needsRollback(item) ? "请先完成 V2 升级回退" : active(item) ? "先处理未完成的任务" : "";
+    : needsRollback(item) ? "请先完成升级回退" : active(item) ? "先处理未完成的任务" : "";
   const showInstance = (id, taskId) => setDialog({ type: "instance", id, taskId });
   const start = (
     kind,
@@ -450,9 +450,9 @@ export default function App() {
       .toLowerCase()
       .includes(query.trim().toLowerCase()) &&
     (filter === "全部" ||
-      (page === "health" && filter === "未检查" && !item.health) ||
-      [page === "tasks" ? taskResult(item) : statusLabel(item.status), item.health, item.scope].includes(filter) ||
-      (filter === "执行中" && taskInProgress(item)));
+      (page === "health" ? (item.health || "未检查") === filter :
+        [page === "tasks" ? taskResult(item) : statusLabel(item.status), item.health, item.scope].includes(filter) ||
+        (filter === "执行中" && taskInProgress(item))));
   const toolbar = (label, options = ["全部"], optionLabel = (option) => option, actions = null, variant = "pd-toolbar") => (
     <div className={actions ? "toolbar inner " + variant : "toolbar inner"}>
       <div className="search">
@@ -709,7 +709,8 @@ export default function App() {
         : action("复制到 V3", () => setDialog({ type: "plan", item: plan, destination }))
         : !owner ? <small>{plan.ownerUninstalled ? "原部署已卸载" : "原实例已移除"}</small>
         : uninstalled(owner) ? <small>安装后可启用</small>
-        : ["待安装", "恢复准备中"].includes(owner?.status) ? <small>部署完成后可设置</small>
+        : owner.planUnavailableReason || ["待安装", "恢复准备中"].includes(owner.status)
+          ? <small title={owner.planUnavailableReason}>部署完成后可设置</small>
         : <>
           {action(plan.enabled ? "暂停" : "启用", () => !plan.enabled && (needsImageChange(plan) || plan.requiresRebind)
             ? setDialog({ type: "plan", item: plan, owner, enable: true })
@@ -1196,7 +1197,7 @@ export default function App() {
                       icon="clock"
                       onClick={() => setDialog({ type: "health-plans" })}
                     >
-                      巡检计划
+                      巡检计划<span aria-hidden="true">（{state.healthPlans.length}）</span>
                     </Button>
                     <Button
                       primary
@@ -1220,13 +1221,14 @@ export default function App() {
                   },
                   {
                     label: "建议关注",
-                    value: deployedInstances.filter(
-                      (item) =>
-                        item.health === "关注" || item.health === "异常",
-                    ).length,
+                    value: deployedInstances.filter((item) => item.health === "关注").length,
                     tone: "amber",
                   },
-                  { label: "定时巡检", value: state.healthPlans.length },
+                  {
+                    label: "检查异常",
+                    value: deployedInstances.filter((item) => item.health === "异常").length,
+                    tone: "red",
+                  },
                 ]}
               />
               <section className="panel">
@@ -1715,7 +1717,8 @@ export default function App() {
             {!checkingResult && (handback || (!acceptingRestore && item.recoveryTaskId)) && (
               <Notice tone="amber">
                 {handback ? "请先在原迁移任务交还 V2 业务端口，再变更两端实例。"
-                  : needsRollback(item) ? "V2 升级回退未完成，暂不能移除或卸载。请查看原任务。"
+                  : item.gatewayRestoreBlocked ? "网关回退尚未核验，重新接入后不能再次覆盖。请核对原任务，或在其他空机重建。"
+                  : needsRollback(item) ? "升级回退未完成，暂不能移除或卸载。请查看原任务。"
                     : "上次变更未完成，请查看失败任务中的恢复方式。"}
                 <button className="link" onClick={() => setDialog({ type: "task", id: item.portReturnTaskId || item.recoveryTaskId, originInstanceId: id })}>查看失败任务</button>
               </Notice>
@@ -2154,7 +2157,9 @@ export default function App() {
               : <>请检查{[...new Set([dialog.item.instanceName, confirmationTarget].filter(Boolean))].join("、") || "相关服务器"}
                 的后台进程和数据库会话，确认应用已停止。</>}
             {dialog.item.kind === "upgrade" && !dialog.item.v2ComponentUpgrade && "保留 MySQL 运行。"}
-            {dialog.item.v2ComponentUpgrade && dialog.item.dataChanged
+            {dialog.item.resumeOnly
+              ? "核查后请从原任务继续回退，仅核验已还原的服务，不会再次覆盖数据。"
+              : dialog.item.v2ComponentUpgrade && dialog.item.dataChanged
               ? "保持 MySQL 和数据目录现状。核查通过后，请在原任务继续回退升级。"
               : dialog.item.canResumeArchive || dialog.item.checkReturnedPort || dialog.item.recheckBackupId ? "核查通过后解除任务锁。" :
               dialog.item.targetBackupId && dialog.item.dataChanged
@@ -2165,15 +2170,18 @@ export default function App() {
       {dialog?.type === "abort" && (
         <ConfirmDialog
           title={dialog.returnPort ? portReturnLabel(dialog.item)
-            : dialog.item.canResumeV2Rollback ? "继续回退升级"
+            : dialog.item.canResumeRollback || dialog.item.canResumeV2Rollback ? "继续回退升级"
             : dialog.item.v2ComponentUpgrade || dialog.item.apisixUpgrade ? "回退升级" : "停止目标并结束任务"}
-          confirmCheckLabel={dialog.returnPort ? "已停止向 V3 写入，并已处理需要保留的新增数据" : undefined}
+          confirmCheckLabel={dialog.returnPort ? "已停止向 V3 写入，并已处理需要保留的新增数据"
+            : dialog.item.requiresRollbackBootConfirmation ? "已核对宿主机的 dataease.service 和启动脚本，确认重启时不会自行拉起已停服的本机实例" : undefined}
           confirmName={confirmationTarget}
           onClose={() => setDialog({ type: "task", id: dialog.item.id, originInstanceId: dialog.originInstanceId })}
           action={async () => {
             await post(`/tasks/${dialog.item.id}/abort`, {
               ...(dialog.returnPort ? { returnPort: true, writesStopped: true } : {}),
               ...(dialog.item.canResumeV2Rollback ? { resumeV2Rollback: true } : {}),
+              ...(dialog.item.canResumeRollback ? { resumeRollback: true } : {}),
+              ...(dialog.item.requiresRollbackBootConfirmation ? { hostBootChecked: true } : {}),
               confirmTargetName: confirmationTarget,
             });
             await refresh();
@@ -2187,6 +2195,8 @@ export default function App() {
                 : <>{dialog.item.temporaryPortSaved ? `将复核 V3 已停止且使用临时端口 ${dialog.item.temporaryPort}。` : `将停止 V3，恢复临时端口 ${dialog.item.temporaryPort}。`}{dialog.item.restartSource ? "按迁移前清单启动 V2。" : "V2 保持停止，可稍后手动启动。"}V3 新增数据不会写回 V2。</>
               : dialog.item.canReturnPort
                 ? "仅停止 V3，V2 保持停止，业务端口仍配置在 V3。如需恢复原入口，请选择交还端口。"
+              : dialog.item.resumeOnly
+              ? "仅启动并核验已还原的应用和网关，不再覆盖数据库和资源。自动任务保持暂停。"
               : dialog.item.apisixUpgrade
               ? "恢复升级前的 DataEase、APISIX 和整体备份，自动任务保持暂停。"
               : dialog.item.v2ComponentUpgrade

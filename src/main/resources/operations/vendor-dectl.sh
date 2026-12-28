@@ -24,7 +24,7 @@ else
     [[ -f .ops-runtime/compose-project ]]
     project=$(cat .ops-runtime/compose-project)
     if grep -qx 'DE_INSTALL_MODE=community' .env; then
-        [[ "$project" =~ ^deops-(v3-[a-f0-9]{12}|[a-f0-9]{8}-[a-f0-9]{3})$ && "${1:-}" != uninstall ]] || exit 1
+        [[ "$project" =~ ^deops-([a-f0-9]{8}-[a-f0-9]{3}|(extra|v3)-[a-f0-9]{12})$ && "${1:-}" != uninstall ]] || exit 1
         community=true
     fi
 fi

@@ -59,11 +59,15 @@ OPERATIONS_HOST_ADDRESS=127.0.0.1
 OPERATIONS_HOST_PORT=8080
 ```
 
-1. 等任务结束。在**任务中心**检查失败、待核查和待验收的 V2 升级任务。如已更换 MySQL，先在原运维中心完成验收或回退。若已更新中心且回退受阻，见[旧版 V2 回退](upgrade.md)。记录原部署目录、项目名、模式、端口和实际数据卷名。后续命令沿用原来的 `-p`、`-f` 和 `--env-file` 参数。
+在**任务中心**等运行中的任务结束。如果 DataEase 升级涉及 MySQL 或 APISIX，且仍待核查、验收或回退，请保留两版离线包和升级前整体备份，先在原运维中心[完成核验或回退](upgrade.md)。
+
+1. 记录原部署目录、项目名、模式、端口和实际数据卷名。后续命令沿用原来的 `-p`、`-f` 和 `--env-file` 参数。
 2. 用原配置执行 `docker compose stop`，备份整个运维数据卷、Compose 文件和 `.env`。从旧双容器升级或切换模式时，再用原配置执行 `docker compose down`。**不要加 `-v`，它会删除数据卷。**
 3. 在原目录替换配置，保留项目名、卷名和本机安装目录。执行 `docker compose config --quiet` 检查语法，再用 `docker compose config --images` 核对最终镜像。若设置了 `OPERATIONS_IMAGE`，同步更新它。
-4. 执行 `docker compose pull` 和 `docker compose up -d`。用 `docker compose ps` 核对状态，在服务器用 `ss -lnt` 核对实际监听地址和端口。用原账号登录，核对实例、备份和软件包。纯远程模式暂停本机计划，切回默认模式后恢复。
+4. 执行 `docker compose pull` 和 `docker compose up -d`。用 `docker compose ps` 核对状态，在服务器用 `ss -lnt` 核对实际监听地址和端口。用原账号登录，核对实例、备份、软件包和计划。
 5. 如需回退，停止新服务，保留当前卷副本，再使用原配置、原镜像和升级前的卷备份恢复。不要用旧程序直接写入升级后的数据卷。
+
+纯远程模式会暂停本机计划，切回默认模式后恢复。若实例曾在原位置重装，请检查旧备份和巡检计划，按需[核对目标后启用](backups.md)。
 
 ## 直接运行 JAR
 

@@ -2,7 +2,7 @@
 
 管理 DataEase 实例的安装、升级、备份、还原和巡检，支持将 V2 迁入已有 V3，或在同一台服务器上新建 V3 后迁入。
 
-[使用手册](docs/index.md) · [安装 DataEase](docs/install-dataease.md) · [V2 迁移到 V3](docs/migration.md) · [备份与还原](docs/backups.md) · [故障排查](docs/troubleshooting.md)
+[使用手册](docs/index.md) · [安装与同机另装](docs/install-dataease.md) · [V2 迁移到 V3](docs/migration.md) · [升级与回退](docs/upgrade.md) · [备份](docs/backups.md) · [还原](docs/restore.md) · [故障排查](docs/troubleshooting.md)
 
 ## Docker 部署
 

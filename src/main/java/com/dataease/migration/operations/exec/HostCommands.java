@@ -162,6 +162,7 @@ public class HostCommands {
     }
 
     static final Set<String> PREVIOUS_DECTL_SHA256 = Set.of(
+            "e0fa8a48f8f6785a43f69852d90d3e7915c5dac270896467b7d0ca5e8ebc9026",
             "708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7",
             "f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09",
             "af4ba769a8ce4fb76041873f06c20e63a6d91cba0069b629b3903d36d90c8585",

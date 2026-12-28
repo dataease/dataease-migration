@@ -124,6 +124,10 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
         action: [failure?.advice, "确认卸载和归档进程均已结束后，点击「核查执行状态」。"].filter(Boolean).join(" "),
       };
     }
+    if (task.resumeOnly) return {
+      summary: "网关回退核验中断，实例仍锁定。",
+      action: "停止应用及配套服务，保留 MySQL 运行。核查执行状态后从原任务继续核验，无需再次还原。",
+    };
     if (task.v2ComponentUpgrade && task.dataChanged) return {
       summary: "V2 组件升级或回退中断，实例仍锁定。",
       action: "停止应用及配套服务，保持 MySQL 和数据目录现状。确认遗留进程和 SQL 已结束后核查，再从原任务继续回退升级。",
@@ -193,6 +197,10 @@ export function recoveryGuide(task, { backup, canRecover, recoveryProgress, targ
   const version = backup?.version ? ` ${backup.version}` : "升级前版本";
   if (task.upgradeRecovered) return { summary: upgradeRecoverySummary(task, version) };
   if (task.rollbackBlockReason) return { summary: "回退条件尚未满足，请先处理上方提示。" };
+  if (task.resumeOnly && task.state === "failed" && task.currentTarget !== false && target?.recoveryRequired)
+    return { summary: "网关回退仍需核验，不要重新还原。",
+      action: task.canResumeRollback ? "点击「继续回退升级」，核验已恢复的应用和网关。"
+        : "请核对原任务、实例登记、备份和两版离线包。" };
   if (task.v2ComponentUpgrade && task.state === "failed" && task.dataChanged && target?.recoveryRequired && task.currentTarget !== false)
     return { summary: "V2 升级未完成，需同时恢复应用和 MySQL。",
       action: task.canResumeV2Rollback ? "排除故障后，点击「继续回退升级」。"

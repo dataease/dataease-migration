@@ -493,8 +493,10 @@ export default function Workflow({
     "upgrade",
     "plugin",
   ].includes(kind);
-  const checkHostBoot = kind === "migrate" &&
-    (source?.requiresHostBootConfirmation || (existingMigration && target?.requiresHostBootConfirmation));
+  const checkHostBoot = kind === "migrate"
+    ? source?.requiresHostBootConfirmation || (existingMigration && target?.requiresHostBootConfirmation)
+    : (kind === "upgrade" || (kind === "restore" && targetMode === "managed"))
+      && operationTarget?.requiresHostBootConfirmation;
   const confirmationField = confirmRequired && (
     <Field
       label={`输入“${targetName || "目标名称"}”确认目标`}
@@ -503,8 +505,10 @@ export default function Workflow({
       autoComplete="off"
     />
   );
+  const scheduleIssue = scheduled && ["backup", "check"].includes(kind) && source?.planUnavailableReason;
   const next = async () => {
     setError("");
+    if (scheduleIssue) return setError(scheduleIssue);
     if (targetError) return setError(targetError);
     if (step === 0) {
       if (!["install", "restore"].includes(kind) && !source)
@@ -584,6 +588,7 @@ export default function Workflow({
       setStep(step + 1);
       return;
     }
+    if (checkHostBoot && !hostBootChecked) return setError("请先核对宿主机的开机启动设置。");
     if (confirmRequired && confirm !== targetName)
       return setError(`请输入“${targetName}”确认目标。`);
     setBusy(true);
@@ -955,7 +960,7 @@ export default function Workflow({
       >
         每天定时执行
       </Check>
-      {scheduled && (
+      {scheduleIssue ? <Notice tone="amber">{scheduleIssue}</Notice> : scheduled && (
         <>
           <div className="form-grid">
             <Field label="每天执行时间（北京时间）">
@@ -1030,7 +1035,7 @@ export default function Workflow({
           invalidate();
         }}
         onNext={next}
-        nextDisabled={progress?.state === "uncertain" || !!(kind === "upgrade" && limits.upgrade) || needsVerification || Boolean(step === 0 && rollbackIssue) || Boolean(flow.protectionTaskId && protectionPackageIssue)
+        nextDisabled={!!scheduleIssue || progress?.state === "uncertain" || !!(kind === "upgrade" && limits.upgrade) || needsVerification || Boolean(step === 0 && rollbackIssue) || Boolean(flow.protectionTaskId && protectionPackageIssue)
           || (kind === "restore" && !!targetError) || (kind === "plugin" && Boolean(limitation || targetError))
           || (step === 0 && existingMigration && !v3Targets.some(item => !rehearsalTarget(item)))
           || (step === steps.length - 1 && confirmRequired && (!targetName || confirm !== targetName || !!targetError || (checkHostBoot && !hostBootChecked)))}

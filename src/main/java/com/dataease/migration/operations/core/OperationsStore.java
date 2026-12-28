@@ -294,7 +294,12 @@ public final class OperationsStore {
 
     public synchronized void saveInstanceTaskAndPlans(Map<String, Object> instance, Map<String, Object> task,
             List<Map<String,Object>> pausedPlans) {
-        saveInstancesAndTasks(List.of(instance), List.of(task), null, pausedPlans);
+        saveInstanceTaskAndPlans(instance, task, pausedPlans, null);
+    }
+
+    public synchronized void saveInstanceTaskAndPlans(Map<String, Object> instance, Map<String, Object> task,
+            List<Map<String, Object>> pausedPlans, String consumedPrecheckId) {
+        saveInstancesAndTasks(List.of(instance), List.of(task), consumedPrecheckId, pausedPlans);
     }
 
     private void saveInstancesAndTasks(List<Map<String, Object>> instances, List<Map<String, Object>> tasks,

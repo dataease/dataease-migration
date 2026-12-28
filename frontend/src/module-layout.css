@@ -64,6 +64,9 @@ html {
 .module-summary-item.tone-amber > strong {
   color: #b38433;
 }
+.module-summary-item.tone-red > strong {
+  color: #c72e2e;
+}
 .module-page .task-stats {
   height: 80px;
   gap: 18px;
