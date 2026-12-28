@@ -1,7 +1,7 @@
 services:
   migration:
     container_name: "${OPERATIONS_CONTAINER_NAME:-dataease-migration}"
-    image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1}"
+    image: "${OPERATIONS_IMAGE:-registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.2}"
     restart: unless-stopped
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]

@@ -16,9 +16,12 @@
 在部署目录执行以下命令，确认 `migration` 服务处于运行状态。
 
 ```bash
+docker compose config --images
 docker compose up -d
 docker compose ps
 ```
+
+若提示 `manifest unknown`，先核对第一条命令输出的镜像地址和标签。目标版本尚未发布时，可在源码根目录执行 `docker build -t dataease-migration:local .`。回到部署目录，在 `.env` 中设置 `OPERATIONS_IMAGE=dataease-migration:local`，再执行 `docker compose up -d --pull never migration`。
 
 浏览器打开 `http://服务器IP:8080`，将服务器 IP 和端口换成实际值。若保留了纯远程配置的原文件名，命令改为 `docker compose -f docker-compose.remote.yml up -d`，后续 Compose 命令也需带上相同的 `-f` 参数。
 
@@ -61,16 +64,18 @@ OPERATIONS_HOST_PORT=8080
 
 在**任务中心**等运行中的任务结束。如果 DataEase 升级涉及 MySQL 或 APISIX，且仍待核查、验收或回退，请保留两版离线包和升级前整体备份，先在原运维中心[完成核验或回退](upgrade.md)。
 
-1. 记录原部署目录、项目名、模式、端口和实际数据卷名。后续命令沿用原来的 `-p`、`-f` 和 `--env-file` 参数。
+记录原部署目录、项目名、模式、端口和实际数据卷名。操作原部署时，沿用原来的 `-p`、`-f` 和 `--env-file` 参数。保留原镜像供回退，本地构建时请为新镜像使用不同的标签。
+
+1. **停服前先准备好新镜像**。在新配置目录设置好需要的 `OPERATIONS_IMAGE` 覆盖值，执行 `docker compose config --images` 核对目标版本。使用仓库镜像时执行 `docker compose pull migration`。本地构建时执行 `docker image inspect --format '{{.Id}}' "$(docker compose config --images)"` 确认镜像存在。若镜像不可用，保持原服务运行。
 2. 用原配置执行 `docker compose stop`，备份整个运维数据卷、Compose 文件和 `.env`。从旧双容器升级或切换模式时，再用原配置执行 `docker compose down`。**不要加 `-v`，它会删除数据卷。**
-3. 在原目录替换配置，保留项目名、卷名和本机安装目录。执行 `docker compose config --quiet` 检查语法，再用 `docker compose config --images` 核对最终镜像。若设置了 `OPERATIONS_IMAGE`，同步更新它。
-4. 执行 `docker compose pull` 和 `docker compose up -d`。用 `docker compose ps` 核对状态，在服务器用 `ss -lnt` 核对实际监听地址和端口。用原账号登录，核对实例、备份、软件包和计划。
+3. 在原目录替换配置，保留项目名、卷名和本机安装目录。若设置了 `OPERATIONS_IMAGE`，同步更新它。执行 `docker compose config --quiet` 检查语法，再用 `docker compose config --images` 核对镜像与第一步一致。
+4. 执行 `docker compose up -d --pull never`。用 `docker compose ps` 核对状态，在服务器用 `ss -lnt` 核对实际监听地址和端口。用原账号登录，核对实例、备份、软件包和计划。
 5. 如需回退，停止新服务，保留当前卷副本，再使用原配置、原镜像和升级前的卷备份恢复。不要用旧程序直接写入升级后的数据卷。
 
 纯远程模式会暂停本机计划，切回默认模式后恢复。若实例曾在原位置重装，请检查旧备份和巡检计划，按需[核对目标后启用](backups.md)。
 
 ## 直接运行 JAR
 
-使用 JDK 17 或以上，在含 `plugins/` 的发行目录执行 `java -jar dataease-migration-1.1.jar`。如单独存放插件，用 `MIGRATION_PLUGINS_DIRECTORY` 指定目录。Docker 和 JAR 均通过内置 JDBC 驱动迁移 MySQL。
+使用 JDK 17 或以上，在含 `plugins/` 的发行目录执行 `java -jar dataease-migration-1.2.jar`。如单独存放插件，用 `MIGRATION_PLUGINS_DIRECTORY` 指定目录。Docker 和 JAR 均通过内置 JDBC 驱动迁移 MySQL。
 
 首次远程访问时，在启动 JAR 的工作目录执行 `cat data/operations/setup-code`。若配置了 `OPERATIONS_DATA_DIRECTORY`，读取该目录中的 `setup-code`。
