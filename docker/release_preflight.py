@@ -9,7 +9,6 @@ from release_gate import SUITES
 
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 REGRESSION = "operations-regression"
-REGISTRY_SECRETS = ("ALIYUN_REGISTRY_HOST", "ALIYUN_REGISTRY_USERNAME", "ALIYUN_REGISTRY_PASSWORD")
 
 
 def github(path, query="."):
@@ -64,16 +63,22 @@ def check_regression(path, repo, errors):
 
 
 def check(repo, recovery=False):
+    errors = []
     if not recovery:
         names = github(f"repos/{repo}/actions/secrets?per_page=100", "[.secrets[].name]")
-        return [f"缺少仓库密钥 {name}。" for name in REGISTRY_SECRETS if name not in names]
+        if "ALIYUN_REGISTRY_HOST" not in names:
+            errors.append("缺少镜像仓库地址 ALIYUN_REGISTRY_HOST。")
+        if "ALIYUN_REGISTRY_USERNAME" not in names:
+            errors.append("缺少镜像仓库用户名 ALIYUN_REGISTRY_USERNAME。")
+        if "ALIYUN_REGISTRY_PASSWORD" not in names:
+            errors.append("缺少镜像仓库密码 ALIYUN_REGISTRY_PASSWORD。")
+        return errors
 
     base = f"repos/{repo}/environments"
     result = github(base + "?per_page=100")
     if not any(item["name"] == REGRESSION for item in result["environments"]):
         return [f"缺少 {REGRESSION} 环境。"]
     path = base + "/" + REGRESSION
-    errors = []
     if not restricted(github(path), path, "dev"):
         errors.append(f"{REGRESSION} 需仅允许 dev 分支。")
     check_regression(path, repo, errors)
@@ -95,7 +100,7 @@ def main():
     if args.recovery:
         print("已核对独立恢复回归环境、分支限制、密钥名称和套件路径。")
     else:
-        print("已核对镜像仓库的三个仓库级密钥名称，未测试登录或推送。")
+        print("已核对三个镜像推送密钥的名称，未测试登录或推送。")
 
 
 if __name__ == "__main__":
