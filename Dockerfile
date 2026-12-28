@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/root/.m2/repository,sharing=locked \
     mvn -s /tmp/maven-settings.xml -B -ntp -Dfrontend.skip=true -Dassembly.skipAssembly=true package
 
 FROM ${JAVA_BASE_IMAGE}
-ARG APP_VERSION=1.1
+ARG APP_VERSION=1.2
 LABEL org.opencontainers.image.version="v${APP_VERSION}" io.dataease.migration="true"
 STOPSIGNAL SIGTERM
 

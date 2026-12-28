@@ -2,7 +2,7 @@
 
 管理 DataEase 实例的安装、升级、备份、还原和巡检，支持将 V2 迁入已有 V3，或在同一台服务器上新建 V3 后迁入。
 
-[使用手册](docs/index.md) · [安装 DataEase](docs/install-dataease.md) · [V2 迁移到 V3](docs/migration.md) · [备份与还原](docs/backups.md) · [故障排查](docs/troubleshooting.md)
+[使用手册](docs/index.md) · [安装与同机另装](docs/install-dataease.md) · [V2 迁移到 V3](docs/migration.md) · [升级与回退](docs/upgrade.md) · [备份](docs/backups.md) · [还原](docs/restore.md) · [故障排查](docs/troubleshooting.md)
 
 ## Docker 部署
 
@@ -16,8 +16,11 @@ Linux 服务器推荐使用 **Docker Compose**。按管理范围选一份配置�
 Compose 默认监听 `0.0.0.0:8080`。**公网部署请先限制管理端口的访问来源，并通过 HTTPS 反向代理访问。** 在部署目录启动服务。
 
 ```bash
+docker compose config --images
 docker compose up -d
 ```
+
+第一条命令显示实际使用的镜像。若启动时提示 `manifest unknown`，请核对镜像地址和标签。目标版本尚未发布时，可[从源码构建](#从源码运行)。升级已有环境前，请先[确认新镜像可用并备份数据卷](docs/installation.md)。
 
 默认访问地址为 `http://服务器IP:8080`。两份配置的服务名均为 `migration`，默认容器名为 `dataease-migration`。首次远程访问时，在运维中心服务器的**任意目录**执行以下命令，将一次性初始化码填回页面，设置 `admin` 密码（8–256 个字符）。
 
@@ -49,14 +52,14 @@ docker run -d --name dataease-migration \
   -e OPERATIONS_ALLOWED_ORIGINS \
   -e OPERATIONS_DOWNLOAD_PRIVATE_ORIGINS \
   -v dataease-migration-data:/opt/apps/data/operations \
-  registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.1
+  registry.cn-qingdao.aliyuncs.com/dataease/dataease-migration:v1.2
 ```
 
 应用启动和调度保护默认等待 240 秒。大库或启动较慢时，可设置 `OPERATIONS_STARTUP_TIMEOUT_SECONDS=600`（30 至 3600 秒），然后重新创建运维中心容器。
 
 ## 从源码运行
 
-在 Linux 源码根目录构建并启动本地镜像。在同一终端继续执行 Compose 命令，长期使用请将 `OPERATIONS_IMAGE=dataease-migration:local` 写入该项目的 `.env`。
+首次部署可在 Linux 源码根目录构建并启动本地镜像。更新已有部署时，请用新标签构建镜像，再回到原部署目录按[更新步骤](docs/installation.md)操作，保留旧镜像供回退。
 
 ```bash
 docker build -t dataease-migration:local .
@@ -64,11 +67,13 @@ export OPERATIONS_IMAGE=dataease-migration:local
 docker compose up -d --pull never migration
 ```
 
+若要在新终端继续使用本地镜像，请在部署目录的 `.env` 中设置 `OPERATIONS_IMAGE=dataease-migration:local`。
+
 直接运行 JAR 需要 JDK 17 或以上。自行构建还需要 Maven、Node.js 22.12 或以上和 npm。
 
 ```bash
 mvn -B -ntp clean package
-java -jar target/dataease-migration-1.1.jar
+java -jar target/dataease-migration-1.2.jar
 ```
 
 在包含 `plugins/` 的目录运行 JAR，或用 `MIGRATION_PLUGINS_DIRECTORY` 指定插件目录。Docker 和 JAR 均通过内置 JDBC 驱动迁移 MySQL。

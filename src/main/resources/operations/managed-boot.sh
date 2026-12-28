@@ -54,7 +54,7 @@ owns_unit() {
         [[ ( "$dir" == "$owner/bin" || "$dir" == "$owner/.ops-runtime" ) &&
            "$file" == "$dir/dectl" && ! -L "$dir" && -f "$file" && ! -L "$file" ]] || return 1
         digest=$(sha256sum -- "$file" | cut -d' ' -f1) || exit 1
-        [[ "$digest" == "$launcher" || "$digest" == 708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7 || "$digest" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]] || return 1
+        [[ "$digest" == "$launcher" || "$digest" == e0fa8a48f8f6785a43f69852d90d3e7915c5dac270896467b7d0ca5e8ebc9026 || "$digest" == 708a6452aee6e132428fe4c743200885c2902d21097d20100ae24b7bb7c6a7d7 || "$digest" == f92cfd957be02cd72b554c0b98171b6c4319830015ac433cb920ad5ff3535f09 ]] || return 1
         if [[ "$owner" == "$root" ]]; then
             local marker=.ops-runtime/compose-project
             if [[ "$dir" == "$root/.ops-runtime" ]]; then marker=.ops-runtime/native-project; fi

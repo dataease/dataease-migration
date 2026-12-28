@@ -1220,7 +1220,8 @@ function TaskDialogContent({
   const needsPortCheck = task.portReturnBlocked || task.canReturnPort || task.portReturnPending
     || (failedCheck && task.sameHostMigration && ["taking_over", "taken_over"].includes(task.portPhase));
   const ambiguous = task.ambiguousRecovery || registeredTarget?.ambiguousRecovery;
-  const canRecover = !ambiguous && !activeTargetTask && !needsPortCheck && !task.rollbackBlockReason && protectionTask
+  const resumeRollback = task.canResumeV2Rollback || task.canResumeRollback;
+  const canRecover = !task.resumeOnly && !ambiguous && !activeTargetTask && !needsPortCheck && !task.rollbackBlockReason && protectionTask
     && currentProtection(state, protectionTask.id, registeredTarget, protection);
   const recovering = registeredTarget && protectionTask && activeTargetTask?.kind === "restore"
     && activeTargetTask.targetId === task.targetId && activeTargetTask.protectionTaskId === protectionTask.id;
@@ -1240,7 +1241,7 @@ function TaskDialogContent({
   const requiresReconciliation = task.state === "reconciliation_required" || !!task.recheckBackupId;
   const blockers = blockedAcceptance(task);
   const showIssue = blockers.length > 0 || failedCheck || requiresReconciliation || task.state === "failed"
-    && (task.failureDiagnostic || task.failureReason || task.failureStage === "任务已终止" || task.migrationImpact || task.requiresPortReturn || task.canResumeV2Rollback
+    && (task.failureDiagnostic || task.failureReason || task.failureStage === "任务已终止" || task.migrationImpact || task.requiresPortReturn || resumeRollback
       || (registeredTarget?.requiresComponentRollback && registeredTarget.recoveryTaskId === task.id)
       || task.portReturnBlocked || task.upgradeRollbackError || recoveryProgress || task.upgradeRecovered);
   const resources = [];
@@ -1268,7 +1269,7 @@ function TaskDialogContent({
   const stoppedSource = task.canStartSource && state.instances.find((item) =>
     item.id === task.instanceId && item.status === "已停止" && !item.recoveryRequired);
   const verifyPlugin = task.canVerifyPluginRuntime && currentChange && registeredTarget;
-  const contextActions = (verifyPlugin || stoppedSource || originalFailure || task.canResumeV2Rollback
+  const contextActions = (verifyPlugin || stoppedSource || originalFailure || resumeRollback
     || task.canReleaseProtection || task.canCleanArchive || canRecover || recovering || restored || requiresReconciliation || awaitingDecision || task.canReturnPort || showAdminPassword || showAdminSave || showAdminReset) ? (
     <>
       {task.canCleanArchive && <Button icon="trash" disabled={busy || !!activeTargetTask}
@@ -1276,7 +1277,7 @@ function TaskDialogContent({
       {recovering && <Button onClick={() => onOpenTask(activeTargetTask.id)}>查看恢复进度</Button>}
       {restored && !recovering && <Button onClick={() => onOpenTask(restored.id)}>查看还原任务</Button>}
       {originalFailure && <Button onClick={() => onOpenTask(originalFailure)}>查看首次失败任务</Button>}
-      {task.canResumeV2Rollback && !task.rollbackBlockReason && (
+      {resumeRollback && !task.rollbackBlockReason && (
         <Button disabled={busy || !!loadError || !!activeTargetTask} onClick={() => onAbort(task)}>继续回退升级</Button>
       )}
       {canRecover && (

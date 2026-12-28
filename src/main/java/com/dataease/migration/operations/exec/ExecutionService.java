@@ -739,7 +739,8 @@ public class ExecutionService {
                             runtime.arch().equals(config.get("arch")) ? "实际架构：" + runtime.arch()
                                     : "服务器架构为 " + runtime.arch() + "，所选架构为 " + text(config, "arch", "未指定")
                                             + "。请按实际架构选择离线包。"));
-            if (ComposeManager.isVendorEnterprise(config) || VendorInstaller.ordinary(config) || config.containsKey("sameHostSourceProject")) {
+            if (ComposeManager.isVendorEnterprise(config) || VendorInstaller.ordinary(config)
+                    || config.containsKey("sameHostSourceProject") || config.containsKey("peerDirectory")) {
                 starting.accept("dectl 命令安装位置");
                 boolean sameHost = config.containsKey("sameHostSourceProject");
                 if (sameHost) checkMigrationDectl(config, creds);
@@ -1209,7 +1210,10 @@ public class ExecutionService {
 
     // Saved on the original task. Directory layout alone cannot tell whether the
     // logical restore finished before the application was reopened for writes.
-    public enum RollbackPhase { SWITCHING, WRITING, RESTORED, VERIFIED }
+    public enum RollbackPhase {
+        SWITCHING, WRITING, RESTORED, VERIFIED;
+        public boolean restored() { return this == RESTORED || this == VERIFIED; }
+    }
 
     public record UpgradeRecovery(Map<String, Object> instance, boolean backupRestored) {}
 
@@ -1249,7 +1253,7 @@ public class ExecutionService {
                     || (!DataEaseOfflinePackage.v2GatewayRelease(after) && !roots.contains("data/driver"))
                     || !compose.gatewayBackupBinding(runtime, credentials, false).matches(manifest.get("gatewayBinding")))
                 throw new IllegalStateException("网关配置与升级前不符，或整体备份缺少必要的恢复文件，已停止回退。");
-            if (phase == RollbackPhase.RESTORED || phase == RollbackPhase.VERIFIED) {
+            if (phase != null && phase.restored()) {
                 validateRestoreTarget(original, live);
                 installer.verifyGatewayResume(before, after, runtime, credentials);
                 return finishRestore(before, original, live, installer, true, true, checkpoint, log);
@@ -1281,7 +1285,7 @@ public class ExecutionService {
             var oldImage = installer.prepareV2RollbackMysql(before, runtime, credentials, log);
             boolean upgradedContainer = installer.upgradedMysql(after, runtime, container, oldImage);
             log.accept("已核对两版离线包、原 MySQL 身份和镜像、主机架构及升级前整体备份。");
-            if (phase == RollbackPhase.RESTORED || phase == RollbackPhase.VERIFIED) {
+            if (phase != null && phase.restored()) {
                 if (upgradedContainer || layout.hasOriginal() || container.restartDisabled() && !container.running())
                     throw new IllegalStateException("还原后的 MySQL 容器或目录已变化，请核对原库和自启策略。未重复还原。");
                 installer.verifyV2MysqlImage(runtime, credentials, oldImage);

@@ -21,7 +21,7 @@ export function currentProtection(state, taskId, target, backup) {
       || backup.scope !== "整体备份" || backup.instanceId !== target.id) return false;
   const task = state.tasks.find((item) => item.id === taskId);
   if (task?.protectionReleased || target.requiresPortReturn || task?.requiresPortReturn || (task?.portReturnPending && !task.portReturned)) return false;
-  return task?.state === "failed" && !task.ambiguousRecovery && !task.upgradeRecovered && !task.v2ComponentUpgrade
+  return task?.state === "failed" && !task.ambiguousRecovery && !task.upgradeRecovered && !task.v2ComponentUpgrade && !task.resumeOnly
     && !!task.dataChanged && task.currentTarget !== false && ["upgrade", "migrate", "restore", "plugin"].includes(task.kind)
     && task.targetId === target.id && task.targetBackupId === backup.id;
 }
@@ -96,7 +96,8 @@ export function restoreConflict(backup, instances) {
 export function restoreMismatch(backup, item, purpose) {
   if (item.ambiguousRecovery) return ambiguousRecoveryHint;
   if (item.requiresPortReturn || item.portReturnTaskId) return "请先在原迁移任务交还 V2 业务端口";
-  if (item.requiresComponentRollback) return "请从原升级任务继续回退应用和 MySQL";
+  if (item.gatewayRestoreBlocked) return "网关回退尚未核验。请核对原升级任务，或在其他空机重建";
+  if (item.requiresComponentRollback) return "请从原升级任务继续回退";
   const conflict = backup?.restoreConflicts?.[item.id];
   if (conflict) return conflict;
   const rehearsal = rehearsalMismatch(backup, item, purpose);
@@ -176,7 +177,7 @@ function matchesBackupSource(backup, instance) {
     || (source?.host && source.host.toLowerCase() === instance.host?.trim().toLowerCase()));
 }
 
-export function rehearsalMismatch(backup, item, purpose) {
+export function rehearsalMismatch(backup, item, purpose = rehearsalTarget(backup?.instanceSnapshot) ? "rehearsal" : "disaster") {
   if (item?.requiresBusinessRecovery) return "请从首次失败任务还原目标保护备份";
   if (purpose !== "rehearsal" && !rehearsalTarget(item)) return "";
   if (!rehearsalTarget(item) && (item?.recoveryRequired || item?.recoveryTaskId))
@@ -194,19 +195,23 @@ export function backupProtection(instance, backups) {
   const verified = backups.filter(
     (backup) => !backupCopyLabel(backup) && backupInstanceId(backup) === instance.id && backup.status === "已校验",
   );
-  const version = (value) => String(value || "").replace(/^v/i, "");
   const deployment = verified.filter((backup) => backup.currentInstanceDeployment !== false);
-  const current = deployment.filter((backup) => !backup.restoreResourceCopy && !backup.beforeRestore
+  // A resources-only drill changes the purpose without changing the database or deployment.
+  const samePurpose = deployment.filter((backup) =>
+    rehearsalTarget(backup.instanceSnapshot) === rehearsalTarget(instance));
+  if (!samePurpose.length && deployment.length)
+    return { protected: false, label: rehearsalTarget(instance) ? "演练后暂无备份" : "暂无业务备份", detail: "请创建整体备份" };
+  const current = samePurpose.filter((backup) => !backup.restoreResourceCopy && !backup.beforeRestore
     && (!backup.beforeMigration || backup.restoredProtection));
-  if (!current.length && deployment.some((backup) => backup.beforeRestore))
+  if (!current.length && samePurpose.some((backup) => backup.beforeRestore))
     return { protected: false, label: "还原后暂无备份", detail: "请创建整体备份" };
-  if (!current.length && deployment.some((backup) => backup.beforeMigration))
+  if (!current.length && samePurpose.some((backup) => backup.beforeMigration))
     return { protected: false, label: "迁移后暂无备份", detail: "请创建整体备份" };
-  if (!current.length && deployment.length)
+  if (!current.length && samePurpose.length)
     return { protected: false, label: "仅有恢复前副本", detail: "请创建整体备份" };
   const compatible = current.filter(
     (backup) =>
-      version(backup.version) === version(instance.version) &&
+      sameVersion(backup.version, instance.version) &&
       backup.dbType === instance.dbType &&
       backup.arch === instance.arch,
   );
@@ -239,7 +244,7 @@ export function backupProtection(instance, backups) {
   if (compatible.length)
     return { protected: false, label: "仅有可导出归档", backup: compatible[0] };
   if (current.length) {
-    const otherVersion = current.every((backup) => backup.version && version(backup.version) !== version(instance.version));
+    const otherVersion = current.every((backup) => backup.version && !sameVersion(backup.version, instance.version));
     return {
       protected: false,
       label: otherVersion ? "当前版本暂无备份" : "暂无匹配的备份",
