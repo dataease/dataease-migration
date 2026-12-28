@@ -1,0 +1,56 @@
+name: Operations recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    if: github.ref == 'refs/heads/dev'
+    environment: operations-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: product
+          persist-credentials: false
+      - name: Check private suite reference
+        env:
+          REPO: ${{ vars.OPERATIONS_QA_REPOSITORY }}
+          REV: ${{ vars.OPERATIONS_QA_REVISION }}
+        run: |
+          if [[ ! "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ || ! "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::请在 operations-regression 环境指定回归仓库和经过审核的完整提交号'
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.OPERATIONS_QA_REPOSITORY }}
+          ref: ${{ vars.OPERATIONS_QA_REVISION }}
+          token: ${{ secrets.OPERATIONS_QA_READ }}
+          path: qa
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify independent recovery suites
+        env:
+          REV: ${{ vars.OPERATIONS_QA_REVISION }}
+        run: |
+          set -euo pipefail
+          test "$(git -C qa rev-parse HEAD)" = "$REV"
+          test "$(git -C product rev-parse HEAD)" = "$GITHUB_SHA"
+          docker compose version
+          base=src/test/java/com/dataease/migration/operations
+          for suite in app/OperationsRecoveryIT exec/AutomationReadbackIT app/ReleaseRecoveryIT; do
+            file="$base/$suite.java"
+            install -D -m 600 "qa/$file" "product/$file"
+          done
+          cd product
+          mvn -B -ntp -Dfrontend.skip=true -Dtest=OperationsRecoveryIT,AutomationReadbackIT,ReleaseRecoveryIT clean test
+          python3 docker/release_gate.py --reports target/surefire-reports >> "$GITHUB_STEP_SUMMARY"
+          echo "提交 $GITHUB_SHA · 回归套件 $REV" >> "$GITHUB_STEP_SUMMARY"

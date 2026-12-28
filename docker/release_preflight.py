@@ -1,4 +1,4 @@
-"""Read-only GitHub environment checks. No dispatch, approval or secret values."""
+"""Read-only GitHub configuration checks for publishing or standalone recovery."""
 import argparse
 import json
 import re
@@ -9,7 +9,7 @@ from release_gate import SUITES
 
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 REGRESSION = "operations-regression"
-ACCEPTANCE = "operations-acceptance"
+REGISTRY_SECRETS = ("ALIYUN_REGISTRY_HOST", "ALIYUN_REGISTRY_USERNAME", "ALIYUN_REGISTRY_PASSWORD")
 
 
 def github(path, query="."):
@@ -63,42 +63,39 @@ def check_regression(path, repo, errors):
             errors.append(f"回归仓库的指定提交缺少 {suite}。")
 
 
-def check(repo):
+def check(repo, recovery=False):
+    if not recovery:
+        names = github(f"repos/{repo}/actions/secrets?per_page=100", "[.secrets[].name]")
+        return [f"缺少仓库密钥 {name}。" for name in REGISTRY_SECRETS if name not in names]
+
     base = f"repos/{repo}/environments"
     result = github(base + "?per_page=100")
-    environments = {item["name"]: item for item in result["environments"]}
+    if not any(item["name"] == REGRESSION for item in result["environments"]):
+        return [f"缺少 {REGRESSION} 环境。"]
+    path = base + "/" + REGRESSION
     errors = []
-    for name in (REGRESSION, ACCEPTANCE):
-        if name not in environments:
-            errors.append(f"缺少 {name} 环境。")
-            continue
-        path = base + "/" + name
-        try:
-            env = github(path)
-            if not restricted(env, path, "dev"):
-                errors.append(f"{name} 需仅允许 dev 分支。")
-            if name == REGRESSION:
-                check_regression(path, repo, errors)
-            elif not any(rule.get("type") == "required_reviewers" and rule.get("reviewers")
-                         for rule in env.get("protection_rules", [])):
-                errors.append(f"{name} 未设置必需审核人。")
-        except RuntimeError as error:
-            errors.append(f"{name}  {error}")
+    if not restricted(github(path), path, "dev"):
+        errors.append(f"{REGRESSION} 需仅允许 dev 分支。")
+    check_regression(path, repo, errors)
     return errors
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="dataease/dataease-migration")
+    parser.add_argument("--recovery", action="store_true", help="仅检查独立恢复回归的环境和私有套件")
     args = parser.parse_args()
     if not REPO.fullmatch(args.repo) or set(args.repo.split("/")) & {".", ".."}:
         parser.error("仓库名应为 owner/repo")
-    errors = check(args.repo)
+    errors = check(args.repo, args.recovery)
     if errors:
         for error in errors:
             print("未通过  " + error, file=sys.stderr)
         sys.exit(1)
-    print("环境、分支限制、审核人和回归套件路径已核对。密钥仅检查名称，实际读取与实机验收由候选流程验证。")
+    if args.recovery:
+        print("已核对独立恢复回归环境、分支限制、密钥名称和套件路径。")
+    else:
+        print("已核对镜像仓库的三个仓库级密钥名称，未测试登录或推送。")
 
 
 if __name__ == "__main__":

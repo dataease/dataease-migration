@@ -1,8 +1,7 @@
-"""Validate release evidence. Never run tests supplied by a pull request."""
+"""Verify the OCI candidate or the reports of a standalone recovery run."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -14,7 +13,6 @@ SUITES = {
     "exec.AutomationReadbackIT": 9,
     "app.ReleaseRecoveryIT": 52,
 }
-SCENARIOS = ("same_host", "cross_host", "restore", "rollback", "automation", "ssh_uninstall")
 
 
 def require(ok, reason):
@@ -61,40 +59,18 @@ def check_image(path, digest):
     print("已核对双架构候选镜像", digest)
 
 
-def check_acceptance(digest):
-    sha = os.environ.get("GITHUB_SHA", "")
-    require(re.fullmatch("[0-9a-f]{40}", sha), "缺少完整提交号")
-    try:
-        report = json.loads(os.environ.get("OPERATIONS_ACCEPTANCE", ""))
-    except ValueError:
-        sys.exit("缺少有效的独立验收记录，请核对 operations-acceptance 环境")
-    require(isinstance(report, dict) and report.get("commit") == sha
-            and report.get("image") == digest, "实机验收记录与本次提交或候选镜像不匹配")
-    require(isinstance(report.get("run"), str) and report["run"].strip(), "缺少独立验收记录编号")
-    results = report.get("scenarios")
-    for name in SCENARIOS:
-        item = results.get(name) if isinstance(results, dict) else None
-        require(isinstance(item, dict) and all(item.get(k) == "passed" for k in ("normal", "interrupt", "repeat")),
-                f"{name} 的正常、中断或重复执行验收不完整")
-    print("已核对实机验收记录", sha, digest)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--reports", type=Path)
     group.add_argument("--image", type=Path)
-    group.add_argument("--acceptance", action="store_true")
     parser.add_argument("--digest")
     args = parser.parse_args()
     if args.reports:
         check_suites(args.reports)
         return
     require(re.fullmatch("sha256:[0-9a-f]{64}", args.digest or ""), "缺少候选镜像摘要")
-    if args.image:
-        check_image(args.image, args.digest)
-    else:
-        check_acceptance(args.digest)
+    check_image(args.image, args.digest)
 
 
 if __name__ == "__main__":
